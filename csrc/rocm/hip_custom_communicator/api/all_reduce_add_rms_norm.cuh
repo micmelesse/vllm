@@ -227,8 +227,24 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
       : quantize_int4 ? block_x / s.world * kInt4Group
                       : (tile_n + elems - 1) / elems * elems;
+  // A block's tiles a phase, as the kernel walks them: rows a block times
+  // the one-shot's spans a row, or the two-shot's chunks of a share.
+  int64_t tiles_a_block = 0;
+  {
+    const int64_t rows = m;
+    const int64_t rows_a_block = (rows + grid_x - 1) / grid_x;
+    if (algorithm == AllReduceAddRmsNormKernelAlgorithm::one_shot) {
+      tiles_a_block = rows_a_block * ((n + span - 1) / span);
+    } else {
+      const int64_t unit = quantize_int4 ? kInt4Group : elems;
+      const int64_t units = quantize_int4 ? int4_groups(n) : n / elems;
+      const int64_t slice = (units + s.world - 1) / s.world * unit;
+      tiles_a_block = rows_a_block * ((slice + span - 1) / span);
+    }
+    tiles_a_block = std::max<int64_t>(1, tiles_a_block);
+  }
   const std::optional<ProtocolBuffers> protocol_buffers =
-      layout_protocol_buffers(s, protocol, grid_x, span, e, pack_bytes,
+      layout_protocol_buffers(s, protocol, grid_x, grid_x * tiles_a_block, span, e, pack_bytes,
                               quantize_int4);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {

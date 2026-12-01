@@ -131,9 +131,34 @@ ErrorCode hip_custom_communicator_all_reduce(
       : simple_protocol
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
           : tile_n;
+  // A block's tiles (chunks, the two-shot's) a phase, as the kernel walks
+  // them: K rows a block for the Simple protocols; ll and lamport have a tile a
+  // block a phase.
+  int64_t tiles = 0;
+  if (two_shot) {
+    const int64_t unit = quantize_int4 ? kInt4Group : elems;
+    const int64_t total = m * n;
+    const int64_t units = (total + unit - 1) / unit;
+    const int64_t slice = (units + s.world - 1) / s.world * unit;
+    tiles = (slice + row_elems - 1) / row_elems;
+  } else {
+    const int64_t unit =
+        quantize_int4 ? kInt4Group
+        : protocol == Protocol::ll
+            ? std::min<int64_t>(pack_bytes, kLinePayloadBytes) / e
+            : elems;
+    const int64_t tile_cols = (tile_n + unit - 1) / unit * unit;
+    tiles = (m + tile_m - 1) / tile_m * ((n + tile_cols - 1) / tile_cols);
+  }
+  const int64_t tiles_a_block = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
+  if (!simple_protocol && tiles_a_block > 1)
+    return error_code(Error::unfenced_too_small);
+  const int64_t tile_rows = two_shot ? 1 : tile_m;
   const std::optional<ProtocolBuffers> protocol_buffers =
-      layout_protocol_buffers(s, protocol, two_shot ? grid_x : grid_x * tile_m,
-                              row_elems, e, pack_bytes, quantize_int4);
+      layout_protocol_buffers(
+          s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
+          int64_t{grid_x} * tiles_a_block * tile_rows, row_elems, e,
+          pack_bytes, quantize_int4);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 

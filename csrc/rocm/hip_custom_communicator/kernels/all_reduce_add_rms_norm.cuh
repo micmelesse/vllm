@@ -2,11 +2,14 @@
 
 // All-reduce fused with RMSNorm, with or without a residual add.
 
-#include "all_gather.cuh"
+#include "common/dequantize.cuh"
 #include "common/load.cuh"
+#include "common/quantize.cuh"
 #include "common/recv.cuh"
+#include "common/reduce.cuh"
 #include "common/send.cuh"
 #include "common/store.cuh"
+#include "common/sync.cuh"
 #include "common/types.cuh"
 #include "rms_normalize.cuh"
 
@@ -170,9 +173,8 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
     int64_t residual_output_stride_n, const ProtocolBuffers& protocol_buffers,
     float eps) {
-  // A tile is a round: this rank's tile to every rank, every rank's from
-  // each, through the protocol's inbox (the block's row), summed and
-  // normalized.
+  // One phase: this rank's tiles to every rank, a sync, every rank's from
+  // each, summed and normalized.
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "the Simple protocols' fused one-shot is exact, a row a tile");
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
@@ -184,30 +186,38 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
   if constexpr (!CHUNKED)
     load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
         weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, n, 1, n, w, 0, 0, 1);
-  for (int row = blockIdx.x * TILE_M; row < m; row += gridDim.x * TILE_M) {
-    for (int c = 0; c < n; c += kSpan) {
+  // Each of the block's tiles to every rank (the k-th its k), a sync, then
+  // every rank's copy of each, summed.
+  int k = 0;
+  for (int row = blockIdx.x * TILE_M; row < m; row += gridDim.x * TILE_M)
+    for (int c = 0; c < n; c += kSpan, ++k) {
       DTYPE mine[TILE_M][kPacks][kPackElems];
       load<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
           input_ptr, 0, 0, input_stride_m, input_stride_n, 1, m, n, m, n, mine,
           row, c, 1);
       send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
            Layout::tile>(mine, protocol_buffers, 0, WORLD, 1,
-                         min(kSpan, n - c));
+                         min(kSpan, n - c), k);
+    }
+  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+  k = 0;
+  for (int row = blockIdx.x * TILE_M; row < m; row += gridDim.x * TILE_M) {
+    for (int c = 0; c < n; c += kSpan, ++k) {
       DTYPE copies[WORLD][TILE_M][kPacks][kPackElems];
       recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-           Layout::tile>(protocol_buffers, 0, 1, min(kSpan, n - c), copies);
+           Layout::tile>(protocol_buffers, 0, 1, min(kSpan, n - c), k, copies);
       DTYPE sum[TILE_M][kPacks][kPackElems];
 #pragma unroll
       for (int i = 0; i < TILE_M; ++i)
 #pragma unroll
-        for (int k = 0; k < kPacks; ++k)
+        for (int p = 0; p < kPacks; ++p)
 #pragma unroll
           for (int j = 0; j < kPackElems; ++j) {
-            float acc = static_cast<float>(copies[0][i][k][j]);
+            float acc = static_cast<float>(copies[0][i][p][j]);
 #pragma unroll
             for (int r = 1; r < WORLD; ++r)
-              acc += static_cast<float>(copies[r][i][k][j]);
-            sum[i][k][j] = static_cast<DTYPE>(acc);
+              acc += static_cast<float>(copies[r][i][p][j]);
+            sum[i][p][j] = static_cast<DTYPE>(acc);
           }
 
       if constexpr (CHUNKED)
@@ -244,10 +254,10 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
     int64_t residual_output_stride_n, const ProtocolBuffers& protocol_buffers,
     int rank, float eps) {
-  // A row's columns are WORLD shares, share w rank w's. A chunk of the
-  // shares is two rounds: the reduce-scatter (share w's chunk to rank w,
-  // this rank's from every rank, summed) and the all-gather (the sum to
-  // every rank, share w's chunk from rank w). Each lane group talks to one
+  // A row's columns are WORLD shares, share w rank w's. Two phases, each a
+  // sync: the reduce-scatter (share w's chunks to rank w, this rank's from
+  // every rank, summed) and the all-gather (the sums to every rank, share w's
+  // chunks from rank w). Each lane group talks to one
   // peer, w. The gathered row is stored and
   // normalized there, a chunk at a time.
   // INT4: a share is whole groups, and a lane holds a group a
@@ -276,16 +286,14 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  for (int row = blockIdx.x; row < m; row += gridDim.x) {
-    for (int lo = 0; lo < slice; lo += kChunkN) {
+  // Each of the block's chunks (the k-th its k) through the reduce-scatter, a
+  // sync, the sums through the all-gather, a sync, then each row stored and
+  // normalized.
+  int k = 0;
+  for (int row = blockIdx.x; row < m; row += gridDim.x)
+    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+      const int end_w = min(share_w, lo + kChunkN);
       if constexpr (QUANTIZE_INT4) {
-        const int end_w = min(share_w, lo + kChunkN);
-        const int end_me = min(share_me, lo + kChunkN);
-        // A recv reads at least a group, past the end when the share is
-        // empty here: those values go nowhere.
-        const int read_w = max(end_w - lo, kInt4Group);
-        const int read_me = max(end_me - lo, kInt4Group);
-
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
         if (end_w > lo)
           load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, Layout::group_flat,
@@ -293,56 +301,76 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
                      m, n, m, end_w, part, row, lo, 1);
         send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
              Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
-                                      max(end_w - lo, 0));
-        uint32_t got[1][1][kInt4GroupPacks][2];
-        recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me, got);
-        DTYPE parts[kInt4GroupPacks][kPackElems];
-#pragma unroll
-        for (int k = 0; k < kInt4GroupPacks; ++k)
-          dequantize(got[0][0][k], parts[k]);
-        float sum[1][kInt4GroupPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
-
-        send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(sum, protocol_buffers, w, 1, 1,
-                                      max(end_me - lo, 0));
-        uint32_t words[1][1][kInt4GroupPacks][2];
-        recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, words);
-        DTYPE out[1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-        for (int k = 0; k < kInt4GroupPacks; ++k)
-          dequantize(words[0][0][k], out[0][k]);
-        store<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, Layout::group_flat,
-              TAIL>(out, output_ptr, w, slice, output_stride_m, output_stride_n,
-                    WORLD, m, n, m, end_w, row, lo, 1);
+                                      max(end_w - lo, 0), k);
       } else {
-        const int end_w = min(share_w, lo + kChunkN);
-        const int end_me = min(share_me, lo + kChunkN);
-        // A recv reads at least a pack, past the end when the share is empty
-        // here: those values go nowhere.
-        const int read_w = max(end_w - lo, kPackElems);
-        const int read_me = max(end_me - lo, kPackElems);
-
         DTYPE part[1][kPacks][kPackElems] = {};
         if (end_w > lo)
           load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
               input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, m, n,
               m, end_w, part, row, lo, 1);
         send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0));
+             Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
+                          k);
+      }
+    }
+  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+  k = 0;
+  for (int row = blockIdx.x; row < m; row += gridDim.x)
+    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+      const int end_me = min(share_me, lo + kChunkN);
+      if constexpr (QUANTIZE_INT4) {
+        // A recv reads at least a group, past the end when the share is
+        // empty here: those values go nowhere.
+        const int read_me = max(end_me - lo, kInt4Group);
+        uint32_t got[1][1][kInt4GroupPacks][2];
+        recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me, k, got);
+        DTYPE parts[kInt4GroupPacks][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize(got[0][0][p], parts[p]);
+        float sum[1][kInt4GroupPacks][kPackElems];
+        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+        send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+             Layout::group_run, TAIL>(sum, protocol_buffers, w, 1, 1,
+                                      max(end_me - lo, 0), k);
+      } else {
+        // A recv reads at least a pack, past the end when the share is empty
+        // here: those values go nowhere.
+        const int read_me = max(end_me - lo, kPackElems);
         DTYPE got[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_me, got);
+             Layout::run>(protocol_buffers, w, 1, read_me, k, got);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-
         send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0));
+             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+                          k);
+      }
+    }
+  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+  k = 0;
+  for (int row = blockIdx.x; row < m; row += gridDim.x) {
+    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+      const int end_w = min(share_w, lo + kChunkN);
+      if constexpr (QUANTIZE_INT4) {
+        const int read_w = max(end_w - lo, kInt4Group);
+        uint32_t words[1][1][kInt4GroupPacks][2];
+        recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, k,
+                                      words);
+        DTYPE out[1][kInt4GroupPacks][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize(words[0][0][p], out[0][p]);
+        store<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, Layout::group_flat,
+              TAIL>(out, output_ptr, w, slice, output_stride_m, output_stride_n,
+                    WORLD, m, n, m, end_w, row, lo, 1);
+      } else {
+        const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_w, out);
+             Layout::run>(protocol_buffers, w, 1, read_w, k, out);
         store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             m, n, m, end_w, row, lo, 1);
