@@ -1,0 +1,126 @@
+#pragma once
+
+// sync: where a stage's sends must be visible before its recvs read, by its
+// protocol (sync_simple; ll and lamport carry the signal in their data and
+// need none).
+
+#include "types.cuh"
+
+namespace hip_custom_communicator {
+
+namespace internal {
+
+// A Simple sync: the block's sends landed, the step posted to every peer's
+// counters (their tail from this rank), every peer's post waited for, and the
+// step advanced. Blocks of one index pair across ranks. The step's bank is the
+// inbox's: a send writes the next step's, a recv reads the step's, so a bank is
+// written again only after the sync that follows its reads.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
+DINLINE void sync_simple(
+    int self, uint32_t* const* counters_ptr_array, int counters_ptr_array_size,
+    int64_t counters_stride_kind, int64_t counters_stride_block,
+    int64_t counters_stride_peer, int counters_size_block,
+    int counters_size_peer, uint32_t* step_at, uint32_t* block_steps,
+    int64_t steps_stride_wave, uint32_t* status_ptr,
+    int64_t status_stride_field, int status_size_field,
+    uint64_t timeout_ticks) {
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
+  const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
+  const uint32_t last =
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  const uint32_t next = last == kLastStep ? 3u : last + 1u;
+  const auto offset = [&](int peer) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int>(blockIdx.x) >= counters_size_block || peer < 0 ||
+         peer >= counters_size_peer))
+      internal::check_failed();
+    return static_cast<int64_t>(Counter::tail) * counters_stride_kind +
+           int64_t{blockIdx.x} * counters_stride_block +
+           int64_t{peer} * counters_stride_peer;
+  };
+  // The block's stores and loads, then the step to each peer, a lane a peer.
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  if constexpr (kWaves > 1) __syncthreads();
+  if (tid < WORLD) {
+    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
+        counters_ptr_array, counters_ptr_array_size, tid);
+    __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELEASE,
+                            __MEMORY_SCOPE_SYSTEM);
+    // Each peer's step, in this rank's counters.
+    const uint32_t* const mine =
+        ptr_array_at(counters_ptr_array, counters_ptr_array_size, self) +
+        offset(tid);
+    const uint64_t t0 = wall_clock64();
+    for (uint32_t n = 1;; ++n) {
+      const uint32_t seen =
+          __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && seen != next)
+        internal::check_failed();
+      if (__builtin_amdgcn_ballot_w64(seen != next) == 0) break;
+      if ((n & 255u) != 0) continue;
+      const uint64_t waited = wall_clock64() - t0;
+      const bool aborted =
+          __scoped_atomic_load_n(
+              status_ptr + static_cast<int64_t>(StatusField::abort) *
+                               status_stride_field,
+              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
+      if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
+        continue;
+      if (!aborted && seen != next)
+        give_up(status_ptr, status_stride_field, status_size_field,
+                Where::peer_barrier, self, static_cast<uint32_t>(tid), seen,
+                next, waited);
+      __builtin_amdgcn_endpgm();
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  }
+  if constexpr (kWaves > 1) __syncthreads();
+  // This wave's step, and wave 0 the slots of the waves the block does not
+  // have (STEPS).
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
+  __scoped_atomic_store_n(step_at, next, __ATOMIC_RELAXED,
+                          __MEMORY_SCOPE_SYSTEM);
+  if constexpr (kWaves < kStepWaves) {
+    const int lane = tid % WAVE_SIZE;
+    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
+      __scoped_atomic_store_n(block_steps + int64_t{lane} * steps_stride_wave,
+                              next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+}  // namespace internal
+
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          Protocol PROTOCOL>
+DINLINE void sync(const ProtocolBuffers& protocol_buffers) {
+  if constexpr (PROTOCOL == Protocol::simple_write ||
+                PROTOCOL == Protocol::simple_read) {
+    constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+    static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                  "a block's waves have their steps");
+    const int wave = __builtin_amdgcn_readfirstlane(
+        static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
+         protocol_buffers.steps_size_wave != kStepWaves))
+      internal::check_failed();
+    uint32_t* const block_steps =
+        protocol_buffers.steps_ptr +
+        int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
+    internal::sync_simple<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(
+        protocol_buffers.rank, protocol_buffers.counters_ptr_array,
+        protocol_buffers.counters_ptr_array_size,
+        protocol_buffers.counters_stride_kind,
+        protocol_buffers.counters_stride_block,
+        protocol_buffers.counters_stride_peer,
+        protocol_buffers.counters_size_block,
+        protocol_buffers.counters_size_peer,
+        block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave,
+        block_steps, protocol_buffers.steps_stride_wave,
+        protocol_buffers.status_ptr, protocol_buffers.status_stride_field,
+        protocol_buffers.status_size_field, protocol_buffers.timeout_ticks);
+  }
+}
+
+}  // namespace hip_custom_communicator

@@ -44,15 +44,17 @@ inline std::optional<std::vector<std::string>> all_gathered(
 }
 
 // A launch's protocol buffers (ProtocolBuffers, kernels/common/types.cuh): the
-// protocol's inbox laid out for a message of `rows` rows of `row_elems`
-// elements of `elem_bytes` each (a block's rows are its own), its counters and
-// its steps; none when the inbox cannot hold the message. Each protocol
-// has one layout. LL's and Lamport's are fixed lines, a row a block, so a row
-// keeps its place from launch to launch (their arrival signal is in the
-// data); the Simple protocols' are packed, a slot a writer, a row a block.
+// protocol's inbox laid out for `blocks` blocks and a message of `rows` rows of
+// `row_elems` elements of `elem_bytes` each, its counters and its steps; none
+// when the inbox cannot hold the message. Each protocol has one layout. LL's
+// and Lamport's are fixed lines, a row a block, so a row keeps its place from
+// launch to launch (their arrival signal is in the data); the Simple protocols'
+// are packed, a slot a writer, the message's rows in each of kSimpleBanks banks
+// (a phase a bank, sync).
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
-    const CommsState& s, Protocol protocol, int64_t rows, int64_t row_elems,
-    int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4) {
+    const CommsState& s, Protocol protocol, int64_t blocks, int64_t rows,
+    int64_t row_elems, int64_t elem_bytes, int64_t pack_bytes,
+    bool quantize_int4) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0;
@@ -67,11 +69,11 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
               ? (row_elems + kInt4Group - 1) / kInt4Group * kInt4GroupPacks
               : (row_elems * e + line_pack - 1) / line_pack;
       if (row_lines > m.unfenced_slot_bytes / kLinePayloadBytes ||
-          rows > m.unfenced_blocks)
+          blocks > m.unfenced_blocks)
         return std::nullopt;
     } else if ((row_elems * e + pack_bytes - 1) / pack_bytes * pack_bytes >
                    m.unfenced_slot_bytes ||
-               rows > m.lamport_blocks) {
+               blocks > m.lamport_blocks) {
       return std::nullopt;
     }
     const int64_t blocks = ll ? m.unfenced_blocks : m.lamport_blocks;
@@ -80,11 +82,11 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     stride_m = m.unfenced_slot_bytes / e;
     size_m = banks * blocks, size_n = m.unfenced_slot_bytes / e;
   } else {
-    if (s.world * rows * row_elems * e > m.inbox_bytes ||
-        rows > s.step_blocks || rows > m.max_blocks)
+    if (s.world * kSimpleBanks * rows * row_elems * e > m.inbox_bytes ||
+        blocks > s.step_blocks || blocks > m.max_blocks)
       return std::nullopt;
-    stride_slot = rows * row_elems, stride_m = row_elems;
-    size_m = rows, size_n = row_elems;
+    stride_slot = kSimpleBanks * rows * row_elems, stride_m = row_elems;
+    size_m = kSimpleBanks * rows, size_n = row_elems;
   }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll             ? m.unfenced_ptr_array

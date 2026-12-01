@@ -112,7 +112,13 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   symmetric.lamport_blocks = lamport_blocks;
   symmetric.unfenced_bytes = unfenced_bytes;
   symmetric.lamport_bytes = lamport_bytes;
-  symmetric.inbox_bytes = lamport_blocks * world * unfenced_slot_bytes;
+  // A Simple inbox holds a phase in each of its banks (sync): every writer's
+  // share of the widest message (2-byte elements; INT4 payloads are smaller),
+  // a chunk of rounding a writer, and no less than a row a block's rounds.
+  const int64_t simple_phase_bytes =
+      std::max(max_rows * max_cols * 2 + world * int64_t{64 << 10},
+               lamport_blocks * world * unfenced_slot_bytes);
+  symmetric.inbox_bytes = kSimpleBanks * simple_phase_bytes;
   symmetric.counters_bytes = counters_bytes;
   s->step_blocks = lamport_blocks;
 

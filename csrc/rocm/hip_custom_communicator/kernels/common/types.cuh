@@ -62,6 +62,7 @@ using Connection = int32_t[1][1][kConnectionWords];
 constexpr int kStepWaves = 16;
 constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
+constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
 
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));

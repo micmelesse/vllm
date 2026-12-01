@@ -1372,12 +1372,7 @@ DINLINE void recv_simple_write(
     int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
     int64_t input_stride_n, int input_size_slot, int input_size_m,
     int input_size_n, int clip_m, int clip_n, OUTPUT& output, int offs_m,
-    int offs_n, int row_step, Connection& connection,
-    uint32_t* const* counters_ptr_array, int counters_ptr_array_size,
-    int64_t counters_stride_kind, int64_t counters_stride_block,
-    int64_t counters_stride_peer, int counters_size_block,
-    int counters_size_peer, uint32_t* status_ptr, int64_t status_stride_field,
-    int status_size_field, uint64_t timeout_ticks) {
+    int offs_n, int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's input_slot its group's
     // writer; this rank is input_rank.
@@ -1389,43 +1384,6 @@ DINLINE void recv_simple_write(
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
-    // The round: the next after the block's last (CONNECTION).
-    const uint32_t last = static_cast<uint32_t>(connection[0][0][0]);
-    const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const int64_t at_block = int64_t{blockIdx.x} * counters_stride_block;
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= counters_size_block ||
-         input_slot < 0 || input_slot >= counters_size_peer))
-      internal::check_failed();
-    // Each lane waits for its group's writer's round (its tail, in this
-    // rank's counters).
-    uint32_t* const tail =
-        ptr_array_at(counters_ptr_array, counters_ptr_array_size, input_rank) +
-        static_cast<int64_t>(Counter::tail) * counters_stride_kind + at_block +
-        int64_t{input_slot} * counters_stride_peer;
-    const uint64_t t0 = wall_clock64();
-    for (uint32_t n = 1;; ++n) {
-      const uint32_t seen =
-          __scoped_atomic_load_n(tail, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && seen != next)
-        internal::check_failed();
-      if (__builtin_amdgcn_ballot_w64(seen != next) == 0) break;
-      if ((n & 255u) != 0) continue;
-      const uint64_t waited = wall_clock64() - t0;
-      const bool aborted =
-          __scoped_atomic_load_n(
-              status_ptr + static_cast<int64_t>(StatusField::abort) *
-                               status_stride_field,
-              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-      if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
-        continue;
-      if (!aborted)
-        give_up(status_ptr, status_stride_field, status_size_field,
-                Where::start, input_rank, static_cast<uint32_t>(input_slot),
-                seen, next, waited);
-      __builtin_amdgcn_endpgm();
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     // The data from this rank's inbox, at the writer's slot.
     recv_simple<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
                 LAYOUT, TAIL>(input_ptr_array, input_ptr_array_size, input_rank,
@@ -1433,18 +1391,6 @@ DINLINE void recv_simple_write(
                               input_stride_n, input_size_slot, input_size_m,
                               input_size_n, clip_m, clip_n, output, offs_m,
                               offs_n, row_step);
-    // The block's reads, then each group's writer told (its head from this
-    // rank), by the group's first lane.
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if constexpr (BLOCK_X > WAVE_SIZE) __syncthreads();
-    if (static_cast<int>(threadIdx.x) % kLanes == 0)
-      __scoped_atomic_store_n(
-          lane_ptr_array_at<uint32_t, WORLD>(
-              counters_ptr_array, counters_ptr_array_size, input_slot) +
-              static_cast<int64_t>(Counter::head) * counters_stride_kind +
-              at_block + int64_t{input_rank} * counters_stride_peer,
-          next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-    connection[0][0][0] = static_cast<int32_t>(next);
   } else {
     static_assert(
         LAYOUT == Layout::tile && !QUANTIZE_INT4 && TILE_M == 1 && BLOCK_Y == 1,
@@ -1488,51 +1434,6 @@ DINLINE void recv_simple_write(
       const int n = offs_n / kPackElems + tid % kThreadsN + k * kThreadsN;
       return n < clip_n / kPackElems ? n : clip_n / kPackElems - 1;
     };
-    // The round: the next after the block's last (CONNECTION).
-    const uint32_t last = static_cast<uint32_t>(connection[0][0][0]);
-    const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const auto offset = [&](Counter kind, int peer) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-          (static_cast<int>(blockIdx.x) >= counters_size_block || peer < 0 ||
-           peer >= counters_size_peer))
-        internal::check_failed();
-      return static_cast<int64_t>(kind) * counters_stride_kind +
-             int64_t{blockIdx.x} * counters_stride_block +
-             int64_t{peer} * counters_stride_peer;
-    };
-    // Each wave waits for every writer's round (their tails, in this rank's
-    // counters).
-    uint32_t* const mine =
-        ptr_array_at(counters_ptr_array, counters_ptr_array_size, owner);
-    const uint64_t t0 = wall_clock64();
-    for (uint32_t n = 1;; ++n) {
-      bool missing = false;
-      uint32_t seen = next;
-#pragma unroll
-      for (int c = 0; c < kCopies; ++c) {
-        const uint32_t v =
-            __scoped_atomic_load_n(mine + offset(Counter::tail, input_slot + c),
-                                   __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && v != last && v != next)
-          internal::check_failed();
-        if (v != next) missing = true, seen = v;
-      }
-      if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
-      if ((n & 255u) != 0) continue;
-      const uint64_t waited = wall_clock64() - t0;
-      const bool aborted =
-          __scoped_atomic_load_n(
-              status_ptr + static_cast<int64_t>(StatusField::abort) *
-                               status_stride_field,
-              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-      if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
-        continue;
-      if (!aborted)
-        give_up(status_ptr, status_stride_field, status_size_field,
-                Where::start, owner, kCopies, seen, next, waited);
-      __builtin_amdgcn_endpgm();
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     const char* const first =
         reinterpret_cast<const char*>(input) +
         int64_t{input_slot} * input_stride_slot * int64_t{sizeof(U)};
@@ -1557,19 +1458,6 @@ DINLINE void recv_simple_write(
           __builtin_memcpy(output[c][i][k], &w, sizeof(V));
         }
       }
-    // The block's reads, then each writer told it may write the next round
-    // (its head from this rank, in its counters).
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if constexpr (BLOCK_X > WAVE_SIZE) __syncthreads();
-    if (threadIdx.x < kCopies) {
-      const int writer = input_slot + static_cast<int>(threadIdx.x);
-      uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
-          counters_ptr_array, counters_ptr_array_size, writer);
-      __scoped_atomic_store_n(theirs + offset(Counter::head, owner), next,
-                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-    }
-    // The block's next tile starts from this one's step (CONNECTION).
-    connection[0][0][0] = static_cast<int32_t>(next);
   }
 }
 
@@ -1584,12 +1472,7 @@ DINLINE void recv_simple_read(
     int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
     int64_t input_stride_n, int input_size_slot, int input_size_m,
     int input_size_n, int clip_m, int clip_n, OUTPUT& output, int offs_m,
-    int offs_n, int row_step, Connection& connection,
-    uint32_t* const* counters_ptr_array, int counters_ptr_array_size,
-    int64_t counters_stride_kind, int64_t counters_stride_block,
-    int64_t counters_stride_peer, int counters_size_block,
-    int counters_size_peer, uint32_t* status_ptr, int64_t status_stride_field,
-    int status_size_field, uint64_t timeout_ticks) {
+    int offs_n, int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's input_slot its group's
     // writer; this rank is input_rank.
@@ -1601,43 +1484,6 @@ DINLINE void recv_simple_read(
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
-    // The round: the next after the block's last (CONNECTION).
-    const uint32_t last = static_cast<uint32_t>(connection[0][0][0]);
-    const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const int64_t at_block = int64_t{blockIdx.x} * counters_stride_block;
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= counters_size_block ||
-         input_slot < 0 || input_slot >= counters_size_peer))
-      internal::check_failed();
-    // Each lane waits for its group's writer's round (its tail, in this
-    // rank's counters).
-    uint32_t* const tail =
-        ptr_array_at(counters_ptr_array, counters_ptr_array_size, input_rank) +
-        static_cast<int64_t>(Counter::tail) * counters_stride_kind + at_block +
-        int64_t{input_slot} * counters_stride_peer;
-    const uint64_t t0 = wall_clock64();
-    for (uint32_t n = 1;; ++n) {
-      const uint32_t seen =
-          __scoped_atomic_load_n(tail, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && seen != next)
-        internal::check_failed();
-      if (__builtin_amdgcn_ballot_w64(seen != next) == 0) break;
-      if ((n & 255u) != 0) continue;
-      const uint64_t waited = wall_clock64() - t0;
-      const bool aborted =
-          __scoped_atomic_load_n(
-              status_ptr + static_cast<int64_t>(StatusField::abort) *
-                               status_stride_field,
-              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-      if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
-        continue;
-      if (!aborted)
-        give_up(status_ptr, status_stride_field, status_size_field,
-                Where::start, input_rank, static_cast<uint32_t>(input_slot),
-                seen, next, waited);
-      __builtin_amdgcn_endpgm();
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     // The data from the writer's own inbox, at this rank's slot.
     recv_simple<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
                 LAYOUT, TAIL>(input_ptr_array, input_ptr_array_size, input_slot,
@@ -1645,18 +1491,6 @@ DINLINE void recv_simple_read(
                               input_stride_n, input_size_slot, input_size_m,
                               input_size_n, clip_m, clip_n, output, offs_m,
                               offs_n, row_step);
-    // The block's reads, then each group's writer told (its head from this
-    // rank), by the group's first lane.
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if constexpr (BLOCK_X > WAVE_SIZE) __syncthreads();
-    if (static_cast<int>(threadIdx.x) % kLanes == 0)
-      __scoped_atomic_store_n(
-          lane_ptr_array_at<uint32_t, WORLD>(
-              counters_ptr_array, counters_ptr_array_size, input_slot) +
-              static_cast<int64_t>(Counter::head) * counters_stride_kind +
-              at_block + int64_t{input_rank} * counters_stride_peer,
-          next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-    connection[0][0][0] = static_cast<int32_t>(next);
   } else {
     static_assert(
         LAYOUT == Layout::tile && !QUANTIZE_INT4 && TILE_M == 1 && BLOCK_Y == 1,
@@ -1698,51 +1532,6 @@ DINLINE void recv_simple_read(
       const int n = offs_n / kPackElems + tid % kThreadsN + k * kThreadsN;
       return n < clip_n / kPackElems ? n : clip_n / kPackElems - 1;
     };
-    // The round: the next after the block's last (CONNECTION).
-    const uint32_t last = static_cast<uint32_t>(connection[0][0][0]);
-    const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const auto offset = [&](Counter kind, int peer) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-          (static_cast<int>(blockIdx.x) >= counters_size_block || peer < 0 ||
-           peer >= counters_size_peer))
-        internal::check_failed();
-      return static_cast<int64_t>(kind) * counters_stride_kind +
-             int64_t{blockIdx.x} * counters_stride_block +
-             int64_t{peer} * counters_stride_peer;
-    };
-    // Each wave waits for every writer's round (their tails, in this rank's
-    // counters).
-    uint32_t* const mine =
-        ptr_array_at(counters_ptr_array, counters_ptr_array_size, owner);
-    const uint64_t t0 = wall_clock64();
-    for (uint32_t n = 1;; ++n) {
-      bool missing = false;
-      uint32_t seen = next;
-#pragma unroll
-      for (int c = 0; c < kCopies; ++c) {
-        const uint32_t v =
-            __scoped_atomic_load_n(mine + offset(Counter::tail, input_slot + c),
-                                   __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && v != last && v != next)
-          internal::check_failed();
-        if (v != next) missing = true, seen = v;
-      }
-      if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
-      if ((n & 255u) != 0) continue;
-      const uint64_t waited = wall_clock64() - t0;
-      const bool aborted =
-          __scoped_atomic_load_n(
-              status_ptr + static_cast<int64_t>(StatusField::abort) *
-                               status_stride_field,
-              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-      if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
-        continue;
-      if (!aborted)
-        give_up(status_ptr, status_stride_field, status_size_field,
-                Where::start, owner, kCopies, seen, next, waited);
-      __builtin_amdgcn_endpgm();
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     const uint32_t slot_bytes =
         static_cast<uint32_t>(input_stride_slot * int64_t{sizeof(U)});
     const uint32_t row_bytes =
@@ -1769,19 +1558,6 @@ DINLINE void recv_simple_read(
         }
       }
     }
-    // The block's reads, then each writer told it may write the next round
-    // (its head from this rank, in its counters).
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if constexpr (BLOCK_X > WAVE_SIZE) __syncthreads();
-    if (threadIdx.x < kCopies) {
-      const int writer = input_slot + static_cast<int>(threadIdx.x);
-      uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
-          counters_ptr_array, counters_ptr_array_size, writer);
-      __scoped_atomic_store_n(theirs + offset(Counter::head, owner), next,
-                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-    }
-    // The block's next tile starts from this one's step (CONNECTION).
-    connection[0][0][0] = static_cast<int32_t>(next);
   }
 }
 
@@ -1791,15 +1567,17 @@ template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
           bool TAIL = false, typename OUTPUT>
 DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
-                  int rows, int cols, OUTPUT& output) {
+                  int rows, int cols, int k, OUTPUT& output) {
   // The writers from input_rank on, read as this rank (`self`; a leaf takes
-  // the reader, then the first writer), at the block's own rows: a tile's
-  // TILE_M from the block's first, a flat walk's one. Of them, `rows` exist,
-  // of `cols` columns.
+  // the reader, then the first writer), at the rows the tile is: ll's and
+  // lamport's the block's own (a tile's TILE_M from the block's first, a flat
+  // walk's one), the Simple protocols' the block's k-th tile of the phase, in the
+  // step's bank (sync); ll and lamport have a tile a block a phase (k 0). Of them, `rows` exist, of `cols` columns.
   const int self = protocol_buffers.rank;
-  const int offs_m =
+  constexpr bool kSimple = PROTOCOL == Protocol::simple_write ||
+                           PROTOCOL == Protocol::simple_read;
+  int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
-  const int clip_m = offs_m + rows, clip_n = cols, offs_n = 0, row_step = 1;
   // The protocol's values, as the leaves take them.
   char* const* const input_ptr_array = protocol_buffers.inbox_ptr_array;
   const int input_ptr_array_size = protocol_buffers.inbox_ptr_array_size;
@@ -1814,14 +1592,6 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
                                          protocol_buffers.inbox_size_m
                                    : protocol_buffers.inbox_size_m,
             input_size_n = protocol_buffers.inbox_size_n;
-  uint32_t* const* const counters_ptr_array =
-      protocol_buffers.counters_ptr_array;
-  const int counters_ptr_array_size = protocol_buffers.counters_ptr_array_size;
-  const int64_t counters_stride_kind = protocol_buffers.counters_stride_kind,
-                counters_stride_block = protocol_buffers.counters_stride_block,
-                counters_stride_peer = protocol_buffers.counters_stride_peer;
-  const int counters_size_block = protocol_buffers.counters_size_block,
-            counters_size_peer = protocol_buffers.counters_size_peer;
   uint32_t* const status_ptr = protocol_buffers.status_ptr;
   const int64_t status_stride_field = protocol_buffers.status_stride_field;
   const int status_size_field = protocol_buffers.status_size_field;
@@ -1845,6 +1615,21 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
   step[0][0][0] = static_cast<int32_t>(
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
   Connection* const connection = &step;
+  if constexpr (kSimple)
+  {
+    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
+    const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
+    const int rows_a_block = bank_rows / static_cast<int>(gridDim.x);
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (k + 1) * tile_rows > rows_a_block)
+      internal::check_failed();
+    offs_m = static_cast<int>(static_cast<uint32_t>(step[0][0][0]) %
+                              kSimpleBanks) *
+                 bank_rows +
+             static_cast<int>(blockIdx.x) * rows_a_block + k * tile_rows;
+  }
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && !kSimple && k != 0)
+    internal::check_failed();
+  const int clip_m = offs_m + rows, clip_n = cols, offs_n = 0, row_step = 1;
   if constexpr (PROTOCOL == Protocol::ll) {
     internal::recv_ll<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
                       LAYOUT, TAIL>(
@@ -1859,20 +1644,14 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
         input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
-        row_step, *connection, counters_ptr_array, counters_ptr_array_size,
-        counters_stride_kind, counters_stride_block, counters_stride_peer,
-        counters_size_block, counters_size_peer, status_ptr,
-        status_stride_field, status_size_field, timeout_ticks);
+        row_step);
   } else if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::recv_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL>(
         input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
-        row_step, *connection, counters_ptr_array, counters_ptr_array_size,
-        counters_stride_kind, counters_stride_block, counters_stride_peer,
-        counters_size_block, counters_size_peer, status_ptr,
-        status_stride_field, status_size_field, timeout_ticks);
+        row_step);
   } else {
     internal::recv_lamport<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                            QUANTIZE_INT4, LAYOUT, TAIL>(
@@ -1882,17 +1661,20 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
         row_step, *connection, status_ptr, status_stride_field,
         status_size_field, timeout_ticks);
   }
-  // This wave's slot, and wave 0 the slots of the waves the block does not
-  // have (a lane each: no wave reads them in this launch).
-  const uint32_t advanced = static_cast<uint32_t>(step[0][0][0]);
-  __scoped_atomic_store_n(step_at, advanced, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
-  if constexpr (kWaves < kStepWaves) {
-    const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
-    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
-      __scoped_atomic_store_n(
-          block_steps + int64_t{lane} * protocol_buffers.steps_stride_wave,
-          advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // ll and lamport advance the step a tile: this wave's slot, and wave 0 the
+  // slots of the waves the block does not have (a lane each: no wave reads
+  // them in this launch). The Simple protocols' advances at sync.
+  if constexpr (!kSimple) {
+    const uint32_t advanced = static_cast<uint32_t>(step[0][0][0]);
+    __scoped_atomic_store_n(step_at, advanced, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_SYSTEM);
+    if constexpr (kWaves < kStepWaves) {
+      const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
+      if (wave == 0 && lane >= kWaves && lane < kStepWaves)
+        __scoped_atomic_store_n(
+            block_steps + int64_t{lane} * protocol_buffers.steps_stride_wave,
+            advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    }
   }
 }
 
