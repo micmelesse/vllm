@@ -2,7 +2,7 @@
 
 // sync: where a stage's sends must be visible before its recvs read, by its
 // protocol (sync_simple; ll and lamport carry the signal in their data and
-// need none).
+// need none); tiles_a_phase, how many tiles a block sends before one.
 
 #include "types.cuh"
 
@@ -124,6 +124,22 @@ DINLINE void sync(const ProtocolBuffers& protocol_buffers) {
         block_steps, protocol_buffers.steps_stride_wave,
         protocol_buffers.status_ptr, protocol_buffers.status_stride_field,
         protocol_buffers.status_size_field, protocol_buffers.timeout_ticks);
+  }
+}
+
+// How many of a block's tiles (of TILE_ROWS inbox rows each) a phase holds,
+// at least one: a stage sends that many, syncs, then receives them. ll and
+// lamport have a tile a phase (their inbox is a row a block); the Simple
+// protocols' inbox holds as many as the host laid out a block.
+template <int TILE_ROWS, Protocol PROTOCOL>
+DINLINE int tiles_a_phase(const ProtocolBuffers& protocol_buffers) {
+  if constexpr (PROTOCOL == Protocol::simple_write ||
+                PROTOCOL == Protocol::simple_read) {
+    const int rows = protocol_buffers.inbox_size_m / kSimpleBanks /
+                     static_cast<int>(gridDim.x) / TILE_ROWS;
+    return rows > 1 ? rows : 1;
+  } else {
+    return 1;
   }
 }
 

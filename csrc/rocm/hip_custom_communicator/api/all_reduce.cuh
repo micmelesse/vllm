@@ -152,10 +152,15 @@ ErrorCode hip_custom_communicator_all_reduce(
     const int64_t tile_cols = (tile_n + unit - 1) / unit * unit;
     tiles = (m + tile_m - 1) / tile_m * ((n + tile_cols - 1) / tile_cols);
   }
-  const int64_t tiles_a_block = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
-  if (!simple_protocol && tiles_a_block > 1)
-    return error_code(Error::unfenced_too_small);
+  int64_t tiles_a_block = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
   const int64_t tile_rows = two_shot ? 1 : tile_m;
+  // A phase is as many of a block's tiles as the inbox holds (tiles_a_phase).
+  {
+    const int64_t fits = s.symmetric.inbox_bytes /
+                         (int64_t{s.world} * kSimpleBanks * layout_row_elems * e *
+                          int64_t{grid_x} * tile_rows);
+    tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
+  }
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,

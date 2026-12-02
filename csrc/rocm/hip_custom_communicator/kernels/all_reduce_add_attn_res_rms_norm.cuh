@@ -102,11 +102,18 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
       (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
   constexpr int kSpan = kPacks * kPackElems * BLOCK_X;
   const int m = input_size_m, n = input_size_n;
-  // Each of the block's tiles to every rank (the k-th its k), a sync, then
-  // every rank's copy of each, summed.
-  int k = 0;
-  for (int row = blockIdx.x * TILE_M; row < m; row += gridDim.x * TILE_M)
-    for (int c = 0; c < n; c += kSpan, ++k) {
+  // A phase at a time (tiles_a_phase): each of its tiles to every rank (the
+  // k-th its k), a sync, then every rank's copy of each, summed.
+  const int spans = (n + kSpan - 1) / kSpan;
+  const int stride_m = static_cast<int>(gridDim.x) * TILE_M;
+  const int first_m = static_cast<int>(blockIdx.x) * TILE_M;
+  const int tiles =
+      first_m < m ? (m - first_m + stride_m - 1) / stride_m * spans : 0;
+  const int per_phase = tiles_a_phase<TILE_M, PROTOCOL>(protocol_buffers);
+  for (int first = 0; first < tiles; first += per_phase) {
+    const int last = min(tiles, first + per_phase);
+    for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int row = first_m + q / spans * stride_m, c = q % spans * kSpan;
       DTYPE mine[TILE_M][kPacks][kPackElems];
       load<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
           input_ptr, 0, 0, input_stride_m, input_stride_n, 1, m, n, m, n, mine,
@@ -115,10 +122,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
            Layout::tile>(mine, protocol_buffers, 0, WORLD, 1,
                          min(kSpan, n - c), k);
     }
-  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-  k = 0;
-  for (int row = blockIdx.x * TILE_M; row < m; row += gridDim.x * TILE_M) {
-    for (int c = 0; c < n; c += kSpan, ++k) {
+    sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+    for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int row = first_m + q / spans * stride_m, c = q % spans * kSpan;
       DTYPE copies[WORLD][TILE_M][kPacks][kPackElems];
       recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
            Layout::tile>(protocol_buffers, 0, 1, min(kSpan, n - c), k, copies);
@@ -152,20 +158,21 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
             output_stride_m, output_stride_n, block_output_ptr,
             block_output_stride_m, block_output_stride_n, num_blocks, eps,
             output_eps);
+      if constexpr (CHUNKED)
+        if (q % spans == spans - 1)
+        all_reduce_add_attn_res_rms_norm_rows<DTYPE, TILE_M, TILE_N, TILE_K,
+                                              BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                              PACK_BYTES, CHUNKED>(
+            row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
+            prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
+            blocks_stride_r, blocks_stride_n, norm_weight_ptr,
+            norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
+            output_norm_weight_ptr, output_norm_weight_stride_n,
+            prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
+            output_ptr, output_stride_m, output_stride_n, block_output_ptr,
+            block_output_stride_m, block_output_stride_n, num_blocks, eps,
+            output_eps);
     }
-    if constexpr (CHUNKED)
-      all_reduce_add_attn_res_rms_norm_rows<DTYPE, TILE_M, TILE_N, TILE_K,
-                                            BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                            PACK_BYTES, CHUNKED>(
-          row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
-          prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
-          blocks_stride_r, blocks_stride_n, norm_weight_ptr,
-          norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
-          output_norm_weight_ptr, output_norm_weight_stride_n,
-          prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
-          output_ptr, output_stride_m, output_stride_n, block_output_ptr,
-          block_output_stride_m, block_output_stride_n, num_blocks, eps,
-          output_eps);
   }
 }
 
@@ -218,12 +225,21 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  // Each of the block's chunks (the k-th its k) through the reduce-scatter, a
-  // sync, the sums through the all-gather, a sync, then each row stored and
-  // normalized.
-  int k = 0;
-  for (int row = blockIdx.x; row < m; row += gridDim.x)
-    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+  // A phase at a time (tiles_a_phase): each of its chunks (the k-th its k)
+  // through the reduce-scatter, a sync, the sums through the all-gather, a
+  // sync, then each stored, a row normalized at its last chunk.
+  const int chunks_a_row = (slice + kChunkN - 1) / kChunkN;
+  const int first_m = static_cast<int>(blockIdx.x);
+  const int stride_m = static_cast<int>(gridDim.x);
+  const int tiles = first_m < m
+                        ? (m - first_m + stride_m - 1) / stride_m * chunks_a_row
+                        : 0;
+  const int per_phase = tiles_a_phase<1, PROTOCOL>(protocol_buffers);
+  for (int first = 0; first < tiles; first += per_phase) {
+    const int last = min(tiles, first + per_phase);
+    for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int row = first_m + q / chunks_a_row * stride_m;
+      const int lo = q % chunks_a_row * kChunkN;
       const int end_w = min(share_w, lo + kChunkN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
@@ -245,10 +261,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                           k);
       }
     }
-  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-  k = 0;
-  for (int row = blockIdx.x; row < m; row += gridDim.x)
-    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+    sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+    for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int lo = q % chunks_a_row * kChunkN;
       const int end_me = min(share_me, lo + kChunkN);
       if constexpr (QUANTIZE_INT4) {
         // A recv reads at least a group, past the end when the share is
@@ -280,10 +295,10 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                           k);
       }
     }
-  sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-  k = 0;
-  for (int row = blockIdx.x; row < m; row += gridDim.x) {
-    for (int lo = 0; lo < slice; lo += kChunkN, ++k) {
+    sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+    for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int row = first_m + q / chunks_a_row * stride_m;
+      const int lo = q % chunks_a_row * kChunkN;
       const int end_w = min(share_w, lo + kChunkN);
       if constexpr (QUANTIZE_INT4) {
         const int read_w = max(end_w - lo, kInt4Group);
@@ -307,20 +322,22 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             m, n, m, end_w, row, lo, 1);
       }
+      // A row's last chunk: the row is in output, each share stored by its
+      // lane group; the norm reads it a tile at a time.
+      if (q % chunks_a_row == chunks_a_row - 1) {
+        __syncthreads();
+      all_reduce_add_attn_res_rms_norm_rows<DTYPE, 1, TILE_N, TILE_K, BLOCK_X,
+                                            BLOCK_Y, WAVE_SIZE, PACK_BYTES, true>(
+          row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
+          prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
+          blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
+          qk_weight_ptr, qk_weight_stride_n, output_norm_weight_ptr,
+          output_norm_weight_stride_n, prefix_output_ptr, prefix_output_stride_m,
+          prefix_output_stride_n, output_ptr, output_stride_m, output_stride_n,
+          block_output_ptr, block_output_stride_m, block_output_stride_n,
+          num_blocks, eps, output_eps);
+      }
     }
-    // The row is in output, each share stored by its lane group; the norm
-    // reads it a tile at a time.
-    __syncthreads();
-    all_reduce_add_attn_res_rms_norm_rows<DTYPE, 1, TILE_N, TILE_K, BLOCK_X,
-                                          BLOCK_Y, WAVE_SIZE, PACK_BYTES, true>(
-        row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
-        prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
-        blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
-        qk_weight_ptr, qk_weight_stride_n, output_norm_weight_ptr,
-        output_norm_weight_stride_n, prefix_output_ptr, prefix_output_stride_m,
-        prefix_output_stride_n, output_ptr, output_stride_m, output_stride_n,
-        block_output_ptr, block_output_stride_m, block_output_stride_n,
-        num_blocks, eps, output_eps);
   }
 }
 
