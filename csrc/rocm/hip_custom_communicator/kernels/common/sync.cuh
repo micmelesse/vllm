@@ -28,7 +28,7 @@ DINLINE void sync_simple(
   static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
   const uint32_t last =
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
   const uint32_t next = last == kLastStep ? 3u : last + 1u;
   const auto offset = [&](int peer) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
