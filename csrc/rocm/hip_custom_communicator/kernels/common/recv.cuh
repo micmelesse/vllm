@@ -1100,6 +1100,17 @@ DINLINE void recv_ll(PTR const* input_ptr_array, int input_ptr_array_size,
             into[c][i][k][0] = got[c][i][k][0][0];
             into[c][i][k][1] = got[c][i][k][0][2];
           } else if constexpr (QUANTIZE_INT4) {
+            // A line past the tile was not waited for and holds whatever the
+            // inbox last held: it goes nowhere, so it is not decoded (a checked
+            // build's dequantize rejects a scale no rank wrote).
+            if (!waits[i][k]) {
+#pragma unroll
+              for (int j = 0; j < std::extent_v<std::remove_reference_t<
+                                      decltype(into[c][i][k])>>;
+                   ++j)
+                into[c][i][k][j] = {};
+              continue;
+            }
             uint32_t line[4];
             // Copy the payload out whole. Reading it as vector elements decoded
             // the wrong word.
