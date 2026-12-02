@@ -14,16 +14,6 @@
 
 namespace hip_custom_communicator {
 
-// The elements a thread packs per access in the one-shot's tile. An LL line is half
-// data, so exact LL packs no wider than a line's payload; Lamport's is all
-// data.
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
-constexpr int kTilePackElems =
-    QUANTIZE_INT4 || PROTOCOL != Protocol::ll
-        ? traits<DTYPE, PACK_BYTES>::N
-        : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
-              static_cast<int>(sizeof(DTYPE));
-
 enum class AllReduceAlgorithm {
   one_shot,
   two_shot,

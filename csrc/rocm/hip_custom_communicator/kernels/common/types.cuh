@@ -65,6 +65,7 @@ constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
 
+
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 
 #ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
@@ -148,6 +149,16 @@ enum class Layout { tile, run, flat, group_run, group_flat, block };
 // the data in the receiver's inbox, then a counter (COUNTERS). simple_read:
 // the data in the sender's own inbox, then a counter; the receiver loads it.
 enum class Protocol { ll, lamport, simple_write, simple_read };
+
+// The elements a thread packs per access in the one-shot's tile. An LL line is half
+// data, so exact LL packs no wider than a line's payload; Lamport's is all
+// data.
+template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
+constexpr int kTilePackElems =
+    QUANTIZE_INT4 || PROTOCOL != Protocol::ll
+        ? traits<DTYPE, PACK_BYTES>::N
+        : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
+              static_cast<int>(sizeof(DTYPE));
 
 // COUNTERS: a Simple protocol's head and tail, a pair a block and peer, in
 // each rank's buffer of that protocol after its inbox, polled where they live.
