@@ -51,13 +51,17 @@ DINLINE void sync_simple(
     const uint32_t* const mine =
         ptr_array_at(counters_ptr_array, counters_ptr_array_size, self) +
         offset(tid);
+    // A peer that has passed this sync may already have posted the next one
+    // (it cannot pass that without this block's post), so either is here.
+    const uint32_t after = next == kLastStep ? 3u : next + 1u;
     const uint64_t t0 = wall_clock64();
     for (uint32_t n = 1;; ++n) {
       const uint32_t seen =
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && seen != next)
+      const bool here = seen == next || seen == after;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
         internal::check_failed();
-      if (__builtin_amdgcn_ballot_w64(seen != next) == 0) break;
+      if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
       const bool aborted =
@@ -67,7 +71,7 @@ DINLINE void sync_simple(
               __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
       if (__builtin_amdgcn_ballot_w64(aborted) == 0 && waited <= timeout_ticks)
         continue;
-      if (!aborted && seen != next)
+      if (!aborted && !here)
         give_up(status_ptr, status_stride_field, status_size_field,
                 Where::peer_barrier, self, static_cast<uint32_t>(tid), seen,
                 next, waited);

@@ -150,7 +150,8 @@ def _check_state(comm, group, where):
     blocks = steps.shape[1]
     for t, protocol in enumerate(("simple_write", "simple_read")):
         step = steps[2 + t][:, :1].expand(blocks, counters.shape[3])
-        for k, kind in enumerate(("tail", "head")):
+        # sync posts the step to tail; head is unused.
+        for k, kind in enumerate(("tail",)):
             assert torch.equal(counters[t][k][:blocks], step), (
                 where,
                 protocol,
