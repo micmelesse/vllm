@@ -102,14 +102,14 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
       (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
   constexpr int kSpan = kPacks * kPackElems * BLOCK_X;
   const int m = input_size_m, n = input_size_n;
-  // A phase at a time (tiles_a_phase): each of its tiles to every rank (the
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to every rank (the
   // k-th its k), a sync, then every rank's copy of each, summed.
   const int spans = (n + kSpan - 1) / kSpan;
   const int stride_m = static_cast<int>(gridDim.x) * TILE_M;
   const int first_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int tiles =
       first_m < m ? (m - first_m + stride_m - 1) / stride_m * spans : 0;
-  const int per_phase = tiles_a_phase<TILE_M, PROTOCOL>(protocol_buffers);
+  const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
     for (int q = first, k = 0; q < last; ++q, ++k) {
@@ -225,7 +225,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  // A phase at a time (tiles_a_phase): each of its chunks (the k-th its k)
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its chunks (the k-th its k)
   // through the reduce-scatter, a sync, the sums through the all-gather, a
   // sync, then each stored, a row normalized at its last chunk.
   const int chunks_a_row = (slice + kChunkN - 1) / kChunkN;
@@ -234,7 +234,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   const int tiles = first_m < m
                         ? (m - first_m + stride_m - 1) / stride_m * chunks_a_row
                         : 0;
-  const int per_phase = tiles_a_phase<1, PROTOCOL>(protocol_buffers);
+  const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
     for (int q = first, k = 0; q < last; ++q, ++k) {

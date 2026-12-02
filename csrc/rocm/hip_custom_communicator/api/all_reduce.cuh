@@ -154,7 +154,7 @@ ErrorCode hip_custom_communicator_all_reduce(
   }
   int64_t tiles_a_block = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
   const int64_t tile_rows = two_shot ? 1 : tile_m;
-  // A phase is as many of a block's tiles as the inbox holds (tiles_a_phase).
+  // A phase is as many of a block's tiles as the inbox holds.
   {
     const int64_t fits = s.symmetric.inbox_bytes /
                          (int64_t{s.world} * kSimpleBanks * layout_row_elems * e *
@@ -165,7 +165,8 @@ ErrorCode hip_custom_communicator_all_reduce(
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
           int64_t{grid_x} * tiles_a_block * tile_rows, layout_row_elems, e,
-          pack_bytes, quantize_int4);
+          pack_bytes, quantize_int4,
+          tiles_a_block);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 

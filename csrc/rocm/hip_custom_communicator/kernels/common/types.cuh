@@ -179,6 +179,8 @@ struct ProtocolBuffers {
   int64_t status_stride_field;
   int status_size_field;
   uint64_t timeout_ticks;
+  // How many of a block's tiles a phase holds (sync), the host's layout.
+  int tiles_a_phase;
 };
 
 namespace internal {

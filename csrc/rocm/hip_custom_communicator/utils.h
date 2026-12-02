@@ -50,11 +50,12 @@ inline std::optional<std::vector<std::string>> all_gathered(
 // and Lamport's are fixed lines, a row a block, so a row keeps its place from
 // launch to launch (their arrival signal is in the data); the Simple protocols'
 // are packed, a slot a writer, the message's rows in each of kSimpleBanks banks
-// (a phase a bank, sync).
+// (a phase a bank, sync), `tiles_a_phase` of a block's tiles a phase (ll's and
+// lamport's one).
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     const CommsState& s, Protocol protocol, int64_t blocks, int64_t rows,
     int64_t row_elems, int64_t elem_bytes, int64_t pack_bytes,
-    bool quantize_int4) {
+    bool quantize_int4, int64_t tiles_a_phase) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0;
@@ -122,7 +123,11 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                          s.status_device,
                          int64_t{1},
                          kStatusFields,
-                         s.timeout_ticks};
+                         s.timeout_ticks,
+                         protocol == Protocol::simple_write ||
+                                 protocol == Protocol::simple_read
+                             ? static_cast<int>(tiles_a_phase)
+                             : 1};
 }
 
 }  // namespace hip_custom_communicator::internal

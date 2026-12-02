@@ -307,7 +307,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
     }
     tiles_a_block = std::max<int64_t>(1, tiles_a_block);
   }
-  // A phase is as many of a block's tiles as the inbox holds (tiles_a_phase).
+  // A phase is as many of a block's tiles as the inbox holds.
   {
     const int64_t fits = s.symmetric.inbox_bytes /
                          (int64_t{s.world} * kSimpleBanks * row_elems * e *
@@ -316,7 +316,8 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   }
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(s, protocol, grid_x, grid_x * tiles_a_block, row_elems, e, pack,
-                              quantization == Quantization::int4);
+                              quantization == Quantization::int4,
+          tiles_a_block);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

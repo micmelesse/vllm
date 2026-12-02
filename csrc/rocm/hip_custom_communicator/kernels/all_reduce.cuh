@@ -52,9 +52,9 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
-  // A phase at a time (tiles_a_phase): each of its tiles to every rank, a
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to every rank, a
   // sync, then every rank's copy of each, summed.
-  const int per_phase = tiles_a_phase<TILE_M, PROTOCOL>(protocol_buffers);
+  const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = blockIdx.x; first < tiles;
        first += per_phase * static_cast<int>(gridDim.x)) {
     for (int t = first, k = 0; k < per_phase && t < tiles;
@@ -165,8 +165,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     // The payload's scales follow every slot's and row's values. Each chunk's
     // part to its rank, a sync; each chunk's parts summed and the sum to every
     // rank, a sync; each chunk's sums stored.
-    // A phase's worth of chunks at a time (tiles_a_phase).
-    const int per_phase = tiles_a_phase<1, PROTOCOL>(protocol_buffers);
+    // A phase's worth of chunks at a time (ProtocolBuffers' tiles_a_phase).
+    const int per_phase = protocol_buffers.tiles_a_phase;
     for (int first = blockIdx.x; first < chunks;
          first += per_phase * static_cast<int>(gridDim.x)) {
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -253,8 +253,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         max(int64_t{0}, min(int64_t{slice}, total - int64_t{rank} * slice)));
     // Each chunk's part to its rank, a sync; each chunk's parts summed and the
     // sum to every rank, a sync; each chunk's sums stored.
-    // A phase's worth of chunks at a time (tiles_a_phase).
-    const int per_phase = tiles_a_phase<1, PROTOCOL>(protocol_buffers);
+    // A phase's worth of chunks at a time (ProtocolBuffers' tiles_a_phase).
+    const int per_phase = protocol_buffers.tiles_a_phase;
     for (int first = blockIdx.x; first < chunks;
          first += per_phase * static_cast<int>(gridDim.x)) {
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
