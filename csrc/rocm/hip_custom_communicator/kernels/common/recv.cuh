@@ -1630,7 +1630,7 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
   step[0][0][0] = static_cast<int32_t>(
-      *step_at);  // EXPERIMENT C (timing only): a plain load
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
   Connection* const connection = &step;
   if constexpr (kSimple) {
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
