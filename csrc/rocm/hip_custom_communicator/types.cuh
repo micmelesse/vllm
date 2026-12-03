@@ -137,6 +137,9 @@ struct SymmetricMemory {
   char* const* simple_read_inbox_ptr_array = nullptr;
 
   std::vector<char*> peers;
+  // EXPERIMENT G: each region's every-rank addresses, as the device arrays
+  // hold them (unfenced, lamport, simple_write, simple_read).
+  std::vector<char*> addresses[4];
 };
 
 struct DeviceProperties {

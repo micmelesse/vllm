@@ -63,8 +63,9 @@ constexpr int kStepWaves = 16;
 constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
+// The most ranks a communicator has (EXPERIMENT G: ProtocolBuffers.inbox_ptrs).
+constexpr int kMaxWorld = 8;
 constexpr uint32_t kLastStep = 0xfffffffeu;
-
 
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 
@@ -150,8 +151,8 @@ enum class Layout { tile, run, flat, group_run, group_flat, block };
 // the data in the sender's own inbox, then a counter; the receiver loads it.
 enum class Protocol { ll, lamport, simple_write, simple_read };
 
-// The elements a thread packs per access in the one-shot's tile. An LL line is half
-// data, so exact LL packs no wider than a line's payload; Lamport's is all
+// The elements a thread packs per access in the one-shot's tile. An LL line is
+// half data, so exact LL packs no wider than a line's payload; Lamport's is all
 // data.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
 constexpr int kTilePackElems =
@@ -192,6 +193,12 @@ struct ProtocolBuffers {
   uint64_t timeout_ticks;
   // How many of a block's tiles a phase holds (sync), the host's layout.
   int tiles_a_phase;
+  // EXPERIMENT G (timing): the host's derivations, so a leaf does not redo
+  // them a call. Every rank's inbox by value (kernel-argument loads are
+  // invariant, so the compiler hoists them), and the Simple layout's rows: a
+  // bank's, and a block's within it.
+  char* inbox_ptrs[kMaxWorld];
+  int bank_rows, rows_a_block;
 };
 
 namespace internal {

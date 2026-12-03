@@ -99,35 +99,46 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                                         : m.simple_write_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
-  return ProtocolBuffers{s.rank,
-                         inbox_ptr_array,
-                         s.world,
-                         stride_slot,
-                         stride_m,
-                         int64_t{1},
-                         s.world,
-                         static_cast<int>(size_m),
-                         static_cast<int>(size_n),
-                         counters_ptr_array,
-                         s.world,
-                         m.max_blocks * s.world,
-                         int64_t{s.world},
-                         int64_t{1},
-                         static_cast<int>(m.max_blocks),
-                         s.world,
-                         steps,
-                         int64_t{kStepWaves},
-                         int64_t{1},
-                         static_cast<int>(s.step_blocks),
-                         kStepWaves,
-                         s.status_device,
-                         int64_t{1},
-                         kStatusFields,
-                         s.timeout_ticks,
-                         protocol == Protocol::simple_write ||
-                                 protocol == Protocol::simple_read
-                             ? static_cast<int>(tiles_a_phase)
-                             : 1};
+  ProtocolBuffers made{
+      s.rank,
+      inbox_ptr_array,
+      s.world,
+      stride_slot,
+      stride_m,
+      int64_t{1},
+      s.world,
+      static_cast<int>(size_m),
+      static_cast<int>(size_n),
+      counters_ptr_array,
+      s.world,
+      m.max_blocks * s.world,
+      int64_t{s.world},
+      int64_t{1},
+      static_cast<int>(m.max_blocks),
+      s.world,
+      steps,
+      int64_t{kStepWaves},
+      int64_t{1},
+      static_cast<int>(s.step_blocks),
+      kStepWaves,
+      s.status_device,
+      int64_t{1},
+      kStatusFields,
+      s.timeout_ticks,
+      protocol == Protocol::simple_write || protocol == Protocol::simple_read
+          ? static_cast<int>(tiles_a_phase)
+          : 1};
+  // EXPERIMENT G: the host's derivations (ProtocolBuffers).
+  const int region = protocol == Protocol::ll             ? 0
+                     : protocol == Protocol::lamport      ? 1
+                     : protocol == Protocol::simple_write ? 2
+                                                          : 3;
+  for (int r = 0; r < s.world && r < kMaxWorld; ++r)
+    made.inbox_ptrs[r] = m.addresses[region][r];
+  made.bank_rows = static_cast<int>(size_m / kSimpleBanks);
+  made.rows_a_block =
+      blocks > 0 ? static_cast<int>(size_m / kSimpleBanks / blocks) : 0;
+  return made;
 }
 
 }  // namespace hip_custom_communicator::internal
