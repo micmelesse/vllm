@@ -1105,8 +1105,9 @@ DINLINE void recv_ll(PTR const* input_ptr_array, int input_ptr_array_size,
             // build's dequantize rejects a scale no rank wrote).
             if (!waits[i][k]) {
 #pragma unroll
-              for (int j = 0; j < std::extent_v<std::remove_reference_t<
-                                      decltype(into[c][i][k])>>;
+              for (int j = 0;
+                   j < std::extent_v<
+                           std::remove_reference_t<decltype(into[c][i][k])>>;
                    ++j)
                 into[c][i][k][j] = {};
               continue;
@@ -1378,12 +1379,14 @@ DINLINE void recv_lamport(PTR const* input_ptr_array, int input_ptr_array_size,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename PTR,
           typename OUTPUT>
-DINLINE void recv_simple_write(
-    PTR const* input_ptr_array, int input_ptr_array_size, int input_rank,
-    int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
-    int64_t input_stride_n, int input_size_slot, int input_size_m,
-    int input_size_n, int clip_m, int clip_n, OUTPUT& output, int offs_m,
-    int offs_n, int row_step) {
+DINLINE void recv_simple_write(PTR const* input_ptr_array,
+                               int input_ptr_array_size, int input_rank,
+                               int input_slot, int64_t input_stride_slot,
+                               int64_t input_stride_m, int64_t input_stride_n,
+                               int input_size_slot, int input_size_m,
+                               int input_size_n, int clip_m, int clip_n,
+                               OUTPUT& output, int offs_m, int offs_n,
+                               int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's input_slot its group's
     // writer; this rank is input_rank.
@@ -1478,12 +1481,14 @@ DINLINE void recv_simple_write(
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename PTR,
           typename OUTPUT>
-DINLINE void recv_simple_read(
-    PTR const* input_ptr_array, int input_ptr_array_size, int input_rank,
-    int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
-    int64_t input_stride_n, int input_size_slot, int input_size_m,
-    int input_size_n, int clip_m, int clip_n, OUTPUT& output, int offs_m,
-    int offs_n, int row_step) {
+DINLINE void recv_simple_read(PTR const* input_ptr_array,
+                              int input_ptr_array_size, int input_rank,
+                              int input_slot, int64_t input_stride_slot,
+                              int64_t input_stride_m, int64_t input_stride_n,
+                              int input_size_slot, int input_size_m,
+                              int input_size_n, int clip_m, int clip_n,
+                              OUTPUT& output, int offs_m, int offs_n,
+                              int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's input_slot its group's
     // writer; this rank is input_rank.
@@ -1582,11 +1587,12 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
   // The writers from input_rank on, read as this rank (`self`; a leaf takes
   // the reader, then the first writer), at the rows the tile is: ll's and
   // lamport's the block's own (a tile's TILE_M from the block's first, a flat
-  // walk's one), the Simple protocols' the block's k-th tile of the phase, in the
-  // step's bank (sync); ll and lamport have a tile a block a phase (k 0). Of them, `rows` exist, of `cols` columns.
+  // walk's one), the Simple protocols' the block's k-th tile of the phase, in
+  // the step's bank (sync); ll and lamport have a tile a block a phase (k 0).
+  // Of them, `rows` exist, of `cols` columns.
   const int self = protocol_buffers.rank;
-  constexpr bool kSimple = PROTOCOL == Protocol::simple_write ||
-                           PROTOCOL == Protocol::simple_read;
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
@@ -1624,19 +1630,18 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
   step[0][0][0] = static_cast<int32_t>(
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+      *step_at);  // EXPERIMENT C (timing only): a plain load
   Connection* const connection = &step;
-  if constexpr (kSimple)
-  {
+  if constexpr (kSimple) {
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
     const int rows_a_block = bank_rows / static_cast<int>(gridDim.x);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (k + 1) * tile_rows > rows_a_block)
       internal::check_failed();
-    offs_m = static_cast<int>(static_cast<uint32_t>(step[0][0][0]) %
-                              kSimpleBanks) *
-                 bank_rows +
-             static_cast<int>(blockIdx.x) * rows_a_block + k * tile_rows;
+    offs_m =
+        static_cast<int>(static_cast<uint32_t>(step[0][0][0]) % kSimpleBanks) *
+            bank_rows +
+        static_cast<int>(blockIdx.x) * rows_a_block + k * tile_rows;
   }
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && !kSimple && k != 0)
     internal::check_failed();
