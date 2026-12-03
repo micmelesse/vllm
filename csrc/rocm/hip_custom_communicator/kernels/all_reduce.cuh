@@ -165,19 +165,14 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
            chunk += gridDim.x, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
-        // EXPERIMENT A (timing only, wrong results): no copy before the first
-        // sync; recv reads whatever the inbox holds.
-        if constexpr (false) {
-          DTYPE part[1][kK][kPackElems] = {};
-          if (end_w > lo)
-            load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-                input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-                input_size_m, input_size_n, input_size_m, end_w, part, 0, lo,
-                1);
-          send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-               Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
-                                        max(end_w - lo, 0), k);
-        }
+        DTYPE part[1][kK][kPackElems] = {};
+        if (end_w > lo)
+          load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
+              input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
+              input_size_m, input_size_n, input_size_m, end_w, part, 0, lo, 1);
+        send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+             Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
+                                      max(end_w - lo, 0), k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -258,19 +253,14 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
            chunk += gridDim.x, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
-        // EXPERIMENT A (timing only, wrong results): no copy before the first
-        // sync; recv reads whatever the inbox holds.
-        if constexpr (false) {
-          DTYPE part[1][kPacks][kPackElems] = {};
-          if (end_w > lo)
-            load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-                input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-                input_size_m, input_size_n, input_size_m, end_w, part, 0, lo,
-                1);
-          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-               Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
-                            k);
-        }
+        DTYPE part[1][kPacks][kPackElems] = {};
+        if (end_w > lo)
+          load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
+              input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
+              input_size_m, input_size_n, input_size_m, end_w, part, 0, lo, 1);
+        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+             Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
+                          k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
