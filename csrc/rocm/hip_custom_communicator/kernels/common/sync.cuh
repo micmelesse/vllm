@@ -16,14 +16,15 @@ namespace internal {
 // inbox's: a send writes the next step's, a recv reads the step's, so a bank is
 // written again only after the sync that follows its reads.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
-DINLINE void sync_simple(
-    int self, uint32_t* const* counters_ptr_array, int counters_ptr_array_size,
-    int64_t counters_stride_kind, int64_t counters_stride_block,
-    int64_t counters_stride_peer, int counters_size_block,
-    int counters_size_peer, uint32_t* step_at, uint32_t* block_steps,
-    int64_t steps_stride_wave, uint32_t* status_ptr,
-    int64_t status_stride_field, int status_size_field,
-    uint64_t timeout_ticks) {
+DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
+                         int counters_ptr_array_size,
+                         int64_t counters_stride_kind,
+                         int64_t counters_stride_block,
+                         int64_t counters_stride_peer, int counters_size_block,
+                         int counters_size_peer, uint32_t* step_at,
+                         uint32_t* block_steps, int64_t steps_stride_wave,
+                         uint32_t* status_ptr, int64_t status_stride_field,
+                         int status_size_field, uint64_t timeout_ticks) {
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
@@ -39,13 +40,15 @@ DINLINE void sync_simple(
            int64_t{blockIdx.x} * counters_stride_block +
            int64_t{peer} * counters_stride_peer;
   };
-  // The block's stores and loads, then the step to each peer, a lane a peer.
+  // The block's stores and loads landed, then the step to each peer, a lane a
+  // peer. The inboxes are uncached, so a store that landed is in memory: the
+  // post needs no release (an L2 writeback a sync a block).
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   if constexpr (kWaves > 1) __syncthreads();
   if (tid < WORLD) {
     uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
         counters_ptr_array, counters_ptr_array_size, tid);
-    __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELEASE,
+    __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELAXED,
                             __MEMORY_SCOPE_SYSTEM);
     // Each peer's step, in this rank's counters.
     const uint32_t* const mine =
@@ -95,8 +98,7 @@ DINLINE void sync_simple(
 
 }  // namespace internal
 
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          Protocol PROTOCOL>
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL>
 DINLINE void sync(const ProtocolBuffers& protocol_buffers) {
   if constexpr (PROTOCOL == Protocol::simple_write ||
                 PROTOCOL == Protocol::simple_read) {
