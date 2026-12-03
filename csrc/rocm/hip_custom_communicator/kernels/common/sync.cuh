@@ -80,7 +80,10 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                 next, waited);
       __builtin_amdgcn_endpgm();
     }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    // The peers' stores are in uncached memory: the acquire need only drop
+    // what this agent's caches hold (a system acquire also invalidates L2, a
+    // cost each sync of each block).
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
   }
   if constexpr (kWaves > 1) __syncthreads();
   // This wave's step, and wave 0 the slots of the waves the block does not
