@@ -88,6 +88,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
   __scoped_atomic_store_n(step_at, next, __ATOMIC_RELAXED,
                           __MEMORY_SCOPE_SYSTEM);
+  *lds_step(wave) = next;  // EXPERIMENT I
   if constexpr (kWaves < kStepWaves) {
     const int lane = tid % WAVE_SIZE;
     if (wave == 0 && lane >= kWaves && lane < kStepWaves)

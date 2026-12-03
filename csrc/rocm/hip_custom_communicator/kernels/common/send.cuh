@@ -1075,7 +1075,9 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  step[0][0][0] = static_cast<int32_t>(*step_at);  // EXPERIMENT H: a plain load
+  step[0][0][0] =
+      static_cast<int32_t>(*internal::lds_step(wave));  // EXPERIMENT I
+  (void)step_at;
   Connection* const connection = &step;
   if constexpr (kSimple) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);

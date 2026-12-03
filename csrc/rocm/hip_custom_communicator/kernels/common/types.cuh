@@ -195,6 +195,13 @@ struct ProtocolBuffers {
 
 namespace internal {
 
+// EXPERIMENT I (timing): a wave's step, mirrored in shared memory by sync, so
+// send and recv read it there (still the protocol's memory, a slot a wave).
+DINLINE uint32_t* lds_step(int wave) {
+  __shared__ uint32_t steps[kStepWaves];
+  return &steps[wave];
+}
+
 // A checked build's failed check: it says where, from the wave's first active
 // lane, then ends the wave. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
