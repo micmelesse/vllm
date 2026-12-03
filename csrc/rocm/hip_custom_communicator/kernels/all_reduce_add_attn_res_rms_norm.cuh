@@ -102,8 +102,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
       (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
   constexpr int kSpan = kPacks * kPackElems * BLOCK_X;
   const int m = input_size_m, n = input_size_n;
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to every rank (the
-  // k-th its k), a sync, then every rank's copy of each, summed.
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
+  // every rank (the k-th its k), a sync, then every rank's copy of each,
+  // summed.
   const int spans = (n + kSpan - 1) / kSpan;
   const int stride_m = static_cast<int>(gridDim.x) * TILE_M;
   const int first_m = static_cast<int>(blockIdx.x) * TILE_M;
@@ -119,8 +120,8 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
           input_ptr, 0, 0, input_stride_m, input_stride_n, 1, m, n, m, n, mine,
           row, c, 1);
       send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-           Layout::tile>(mine, protocol_buffers, 0, WORLD, 1,
-                         min(kSpan, n - c), k);
+           Layout::tile>(mine, protocol_buffers, 0, WORLD, 1, min(kSpan, n - c),
+                         k);
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
     for (int q = first, k = 0; q < last; ++q, ++k) {
@@ -160,18 +161,19 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
             output_eps);
       if constexpr (CHUNKED)
         if (q % spans == spans - 1)
-        all_reduce_add_attn_res_rms_norm_rows<DTYPE, TILE_M, TILE_N, TILE_K,
-                                              BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                              PACK_BYTES, CHUNKED>(
-            row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
-            prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
-            blocks_stride_r, blocks_stride_n, norm_weight_ptr,
-            norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
-            output_norm_weight_ptr, output_norm_weight_stride_n,
-            prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
-            output_ptr, output_stride_m, output_stride_n, block_output_ptr,
-            block_output_stride_m, block_output_stride_n, num_blocks, eps,
-            output_eps);
+          all_reduce_add_attn_res_rms_norm_rows<DTYPE, TILE_M, TILE_N, TILE_K,
+                                                BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                                PACK_BYTES, CHUNKED>(
+              row, output_ptr, output_stride_m, output_stride_n, m, n,
+              prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
+              blocks_stride_m, blocks_stride_r, blocks_stride_n,
+              norm_weight_ptr, norm_weight_stride_n, qk_weight_ptr,
+              qk_weight_stride_n, output_norm_weight_ptr,
+              output_norm_weight_stride_n, prefix_output_ptr,
+              prefix_output_stride_m, prefix_output_stride_n, output_ptr,
+              output_stride_m, output_stride_n, block_output_ptr,
+              block_output_stride_m, block_output_stride_n, num_blocks, eps,
+              output_eps);
     }
   }
 }
@@ -225,15 +227,14 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its chunks (the k-th its k)
-  // through the reduce-scatter, a sync, the sums through the all-gather, a
-  // sync, then each stored, a row normalized at its last chunk.
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its chunks (the
+  // k-th its k) through the reduce-scatter, a sync, the sums through the
+  // all-gather, a sync, then each stored, a row normalized at its last chunk.
   const int chunks_a_row = (slice + kChunkN - 1) / kChunkN;
   const int first_m = static_cast<int>(blockIdx.x);
   const int stride_m = static_cast<int>(gridDim.x);
-  const int tiles = first_m < m
-                        ? (m - first_m + stride_m - 1) / stride_m * chunks_a_row
-                        : 0;
+  const int tiles =
+      first_m < m ? (m - first_m + stride_m - 1) / stride_m * chunks_a_row : 0;
   const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
@@ -304,8 +305,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         const int read_w = max(end_w - lo, kInt4Group);
         uint32_t words[1][1][kInt4GroupPacks][2];
         recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, k,
-                                      words);
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, k, words);
         DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
@@ -326,16 +326,18 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
       // lane group; the norm reads it a tile at a time.
       if (q % chunks_a_row == chunks_a_row - 1) {
         __syncthreads();
-      all_reduce_add_attn_res_rms_norm_rows<DTYPE, 1, TILE_N, TILE_K, BLOCK_X,
-                                            BLOCK_Y, WAVE_SIZE, PACK_BYTES, true>(
-          row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
-          prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
-          blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
-          qk_weight_ptr, qk_weight_stride_n, output_norm_weight_ptr,
-          output_norm_weight_stride_n, prefix_output_ptr, prefix_output_stride_m,
-          prefix_output_stride_n, output_ptr, output_stride_m, output_stride_n,
-          block_output_ptr, block_output_stride_m, block_output_stride_n,
-          num_blocks, eps, output_eps);
+        all_reduce_add_attn_res_rms_norm_rows<DTYPE, 1, TILE_N, TILE_K, BLOCK_X,
+                                              BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                              CHUNKED>(
+            row, output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
+            prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
+            blocks_stride_r, blocks_stride_n, norm_weight_ptr,
+            norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
+            output_norm_weight_ptr, output_norm_weight_stride_n,
+            prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
+            output_ptr, output_stride_m, output_stride_n, block_output_ptr,
+            block_output_stride_m, block_output_stride_n, num_blocks, eps,
+            output_eps);
       }
     }
   }
