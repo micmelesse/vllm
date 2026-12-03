@@ -68,6 +68,7 @@ enum class Error : int {
   inputs_overlap_outputs = 31,
   field_out_of_range = 32,
   view_past_region = 33,
+  tables_full = 34,
   ranks_disagree = 35,
   not_open = 36,
   field_missing = 37,
@@ -107,6 +108,33 @@ using AllReduceAddAttnResRmsNormKernel =
 
 #include "hip_custom_communicator_instances.inc"
 #include "hip_custom_communicator_builds.inc"
+
+// The captured inputs' tables (register_graph): a slot a captured zero-copy
+// launch, every rank's address of that launch's input, which the kernel reads
+// at the address the capture recorded. A launch's input is known on its own
+// rank when it is captured, its peers' only after the capture ends: one
+// exchange of every pending input's IPC handle and offset then fills the
+// slots, before any replay.
+struct InputTables {
+  // `slots` slots of world pointers, fixed at open: a slot's address is baked
+  // into the graph that captured it, and torch captures in global mode, where
+  // nothing may be allocated, so the slab cannot grow during a capture.
+  void** device = nullptr;
+  int64_t slots = 0;
+  // The next slot a capture reserves. A slot is never reused: the graph that
+  // recorded it keeps reading it.
+  int64_t next_slot = 0;
+  // The inputs the capture recorded since the last exchange, in launch order,
+  // the i-th in slot next_slot - pending.size() + i. Every captured zero-copy
+  // launch records its input, a repeated address too: the exchange is a
+  // collective, so every rank must record the same count in the same order,
+  // which deduplicating by address breaks when the caching allocator hands
+  // the ranks' graphs addresses differently (2026-08-19).
+  std::vector<const void*> pending;
+  // Each peer allocation the exchanges opened, by its IPC handle, once (a
+  // handle opened twice is not a second mapping), closed at close.
+  std::map<std::vector<char>, char*> opened;
+};
 
 struct SymmetricMemory {
   int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0,
@@ -164,6 +192,7 @@ struct CommsState {
   uint32_t* steps = nullptr;
   int64_t step_blocks = 0;
   uint32_t* status_device = nullptr;
+  InputTables input_tables;
 };
 
 }  // namespace hip_custom_communicator

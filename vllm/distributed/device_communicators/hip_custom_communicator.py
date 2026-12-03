@@ -153,6 +153,7 @@ class Error(IntEnum):
     inputs_overlap_outputs = 31
     field_out_of_range = 32
     view_past_region = 33
+    tables_full = 34
     ranks_disagree = 35
     not_open = 36
     field_missing = 37
@@ -871,6 +872,14 @@ class HipCustomCommunicator:
         capturing = torch.cuda.is_current_stream_capturing()
         if self.lifecycle.status == "capturing" and not capturing:
             return output
+        # A captured all-reduce may read its peers' inputs where they are,
+        # which capture() registers on exit: a graph captured outside it would
+        # replay reading inputs no one registered.
+        if capturing and self.lifecycle.status != "capturing":
+            raise RuntimeError(
+                f"{Error.capture_not_open.name}: an all_reduce captured outside "
+                "capture()"
+            )
 
         if config is None:
             rows, cols = input.shape
@@ -1197,7 +1206,7 @@ class HipCustomCommunicator:
     @final
     @contextmanager
     def capture(self) -> Iterator[None]:
-        """Wrap a CUDA graph capture."""
+        """Wrap a CUDA graph capture. Registers its inputs with the peers on exit."""
         with self.lifecycle.lock:
             if self.lifecycle.status != "open":
                 raise RuntimeError(
@@ -1217,6 +1226,13 @@ class HipCustomCommunicator:
             everyone, self.lifecycle.captured, group=self.arguments.cpu_group
         )
         disagree = any(theirs != everyone[0] for theirs in everyone)
+        # The captured launches' inputs exchanged and their tables filled
+        # before any replay, a collective every rank makes whatever its
+        # capture did; on an error their slots go back.
+        assert self.state is not None
+        error = torch.ops._rocm_C.hip_custom_communicator_register_graph(
+            state=self.state.handle
+        )
         refused = (
             isinstance(raised, RuntimeError)
             and str(raised).split(":")[0] in Error.__members__
@@ -1225,6 +1241,8 @@ class HipCustomCommunicator:
         why = (
             f"{Error.ranks_disagree.name}: the captured calls"
             if disagree
+            else f"{Error(error).name}: the captured inputs"
+            if error is not None
             else None
             if raised is None or refused
             else f"{type(raised).__name__}: {raised}"
@@ -1242,6 +1260,8 @@ class HipCustomCommunicator:
             raise raised
         if disagree:
             raise RuntimeError(f"{Error.ranks_disagree.name}: the captured calls")
+        if error is not None:
+            raise RuntimeError(f"{Error(error).name}: the captured inputs")
 
     @final
     def tuned(

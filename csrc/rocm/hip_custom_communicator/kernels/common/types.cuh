@@ -65,7 +65,6 @@ constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
 
-
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 
 #ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
@@ -150,8 +149,8 @@ enum class Layout { tile, run, flat, group_run, group_flat, block };
 // the data in the sender's own inbox, then a counter; the receiver loads it.
 enum class Protocol { ll, lamport, simple_write, simple_read };
 
-// The elements a thread packs per access in the one-shot's tile. An LL line is half
-// data, so exact LL packs no wider than a line's payload; Lamport's is all
+// The elements a thread packs per access in the one-shot's tile. An LL line is
+// half data, so exact LL packs no wider than a line's payload; Lamport's is all
 // data.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
 constexpr int kTilePackElems =
@@ -169,16 +168,25 @@ constexpr int kTilePackElems =
 enum class Counter : int { tail, head };
 
 // A launch's protocol buffers, read-only: this rank (its slot in every inbox),
-// the protocol's inbox (every rank's address, and its layout), its counters,
-// its steps (STEPS), and the status record and wait limit a send or recv waits
-// by. The host lays it out and passes it as one kernel argument; stages hand it
-// to send and recv unread.
+// the protocol's inbox (every rank's address, and its layout), the registered
+// inputs (ZERO_COPY's), its counters, its steps (STEPS), and the status record
+// and wait limit a send or recv waits by. The host lays it out and passes it
+// as one kernel argument; stages hand it to send and recv unread.
 struct ProtocolBuffers {
   int rank;
   char* const* inbox_ptr_array;
   int inbox_ptr_array_size;
   int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
   int inbox_size_slot, inbox_size_m, inbox_size_n;
+  // A zero-copy launch's source: every rank's address of the launch's input
+  // (its slot of the input tables, filled after the capture, before any
+  // replay) and the input's layout, in elements, every rank's the same; a
+  // ZERO_COPY recv reads a peer's tile there. Null (and size 0) when the launch
+  // is not zero-copy.
+  const void* const* inputs_ptr_array;
+  int inputs_ptr_array_size;
+  int64_t inputs_stride_m, inputs_stride_n;
+  int inputs_size_m, inputs_size_n;
   uint32_t* const* counters_ptr_array;
   int counters_ptr_array_size;
   int64_t counters_stride_kind, counters_stride_block, counters_stride_peer;

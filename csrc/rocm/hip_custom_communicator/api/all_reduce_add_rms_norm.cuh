@@ -247,15 +247,15 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   }
   // A phase is as many of a block's tiles as the inbox holds.
   {
-    const int64_t fits = s.symmetric.inbox_bytes /
-                         (int64_t{s.world} * kSimpleBanks * row_elems * e *
-                          int64_t{grid_x} * int64_t{1});
+    const int64_t fits =
+        s.symmetric.inbox_bytes / (int64_t{s.world} * kSimpleBanks * row_elems *
+                                   e * int64_t{grid_x} * int64_t{1});
     tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
   }
   const std::optional<ProtocolBuffers> protocol_buffers =
-      layout_protocol_buffers(s, protocol, grid_x, grid_x * tiles_a_block, row_elems, e, pack_bytes,
-                              quantize_int4,
-          tiles_a_block);
+      layout_protocol_buffers(s, protocol, grid_x, grid_x * tiles_a_block,
+                              row_elems, e, pack_bytes, quantize_int4,
+                              tiles_a_block, nullptr, 0, 0, 0, 0);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

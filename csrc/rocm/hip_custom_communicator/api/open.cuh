@@ -82,6 +82,15 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
 
   const int64_t scratch_shares = 16;
 
+  // The input tables' slots (InputTables): a slot a captured zero-copy
+  // launch, for the communicator's life. 16384 was too few for Kimi-K3 at
+  // InferenceX's c48 point (capture sizes to 48 and a speculative drafter's
+  // layers; run 2026-10-17T03-18-18Z, release, a slot a captured launch of
+  // every op); 262144 served it. Only the plain all-reduce's zero-copy
+  // launches take one here, fewer than release's, so it fits with room.
+  // world pointers a slot: 4 MiB at TP 2, 16 MiB at TP 8.
+  const int64_t input_table_slots = int64_t{1} << 18;
+
   auto* s = new CommsState();
   s->group = process_group;
   s->timeout_seconds = timeout_seconds;
@@ -121,6 +130,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   symmetric.inbox_bytes = kSimpleBanks * simple_phase_bytes;
   symmetric.counters_bytes = counters_bytes;
   s->step_blocks = lamport_blocks;
+  s->input_tables.slots = input_table_slots;
 
   bool made = true;
   const auto allocate = [&](auto*& buffer, int64_t bytes, bool exchanged) {
@@ -164,6 +174,8 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   allocate(s->steps,
            4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
+  allocate(s->input_tables.device,
+           input_table_slots * world * int64_t{sizeof(void*)}, false);
 
   constexpr int kRegions = 4;
   constexpr size_t kHandleBytes = sizeof(hipIpcMemHandle_t);

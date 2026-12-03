@@ -157,16 +157,30 @@ ErrorCode hip_custom_communicator_all_reduce(
   // A phase is as many of a block's tiles as the inbox holds.
   {
     const int64_t fits = s.symmetric.inbox_bytes /
-                         (int64_t{s.world} * kSimpleBanks * layout_row_elems * e *
-                          int64_t{grid_x} * tile_rows);
+                         (int64_t{s.world} * kSimpleBanks * layout_row_elems *
+                          e * int64_t{grid_x} * tile_rows);
     tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
   }
+  // A captured simple_read exact two-shot is zero-copy: its input takes the
+  // next slot of the input tables (InputTables), which the launch reads and
+  // register_graph fills after the capture, and the peers read it there. An
+  // eager call has no registered input, so it copies it into the inbox.
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
+    return error_code(Error::hip_failed);
+  const bool zero_copy = capture == hipStreamCaptureStatusActive && two_shot &&
+                         protocol == Protocol::simple_read && !quantize_int4;
+  InputTables& tables = s.input_tables;
+  if (zero_copy && tables.next_slot >= tables.slots)
+    return error_code(Error::tables_full);
+  const void* const* inputs_ptr_array =
+      zero_copy ? tables.device + tables.next_slot * s.world : nullptr;
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
           int64_t{grid_x} * tiles_a_block * tile_rows, layout_row_elems, e,
-          pack_bytes, quantize_int4,
-          tiles_a_block);
+          pack_bytes, quantize_int4, tiles_a_block, inputs_ptr_array,
+          input_stride_m, input_stride_n, input_size_m, input_size_n);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 
@@ -204,6 +218,12 @@ ErrorCode hip_custom_communicator_all_reduce(
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return error_code(Error::grid_not_resident);
 
+  // The slot is the launch's from here: every rank records every zero-copy
+  // launch it captures, in order (InputTables).
+  if (zero_copy) {
+    tables.pending.push_back(input_ptr);
+    ++tables.next_slot;
+  }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(

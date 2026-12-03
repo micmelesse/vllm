@@ -51,11 +51,15 @@ inline std::optional<std::vector<std::string>> all_gathered(
 // launch to launch (their arrival signal is in the data); the Simple protocols'
 // are packed, a slot a writer, the message's rows in each of kSimpleBanks banks
 // (a phase a bank, sync), `tiles_a_phase` of a block's tiles a phase (ll's and
-// lamport's one).
+// lamport's one). A zero-copy launch's registered inputs (`inputs_ptr_array`,
+// a slot of the input tables, and the input's layout) go beside the inbox;
+// null when the launch is not zero-copy.
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     const CommsState& s, Protocol protocol, int64_t blocks, int64_t rows,
     int64_t row_elems, int64_t elem_bytes, int64_t pack_bytes,
-    bool quantize_int4, int64_t tiles_a_phase) {
+    bool quantize_int4, int64_t tiles_a_phase,
+    const void* const* inputs_ptr_array, int64_t inputs_stride_m,
+    int64_t inputs_stride_n, int64_t inputs_size_m, int64_t inputs_size_n) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0;
@@ -99,35 +103,41 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                                         : m.simple_write_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
-  return ProtocolBuffers{s.rank,
-                         inbox_ptr_array,
-                         s.world,
-                         stride_slot,
-                         stride_m,
-                         int64_t{1},
-                         s.world,
-                         static_cast<int>(size_m),
-                         static_cast<int>(size_n),
-                         counters_ptr_array,
-                         s.world,
-                         m.max_blocks * s.world,
-                         int64_t{s.world},
-                         int64_t{1},
-                         static_cast<int>(m.max_blocks),
-                         s.world,
-                         steps,
-                         int64_t{kStepWaves},
-                         int64_t{1},
-                         static_cast<int>(s.step_blocks),
-                         kStepWaves,
-                         s.status_device,
-                         int64_t{1},
-                         kStatusFields,
-                         s.timeout_ticks,
-                         protocol == Protocol::simple_write ||
-                                 protocol == Protocol::simple_read
-                             ? static_cast<int>(tiles_a_phase)
-                             : 1};
+  return ProtocolBuffers{
+      s.rank,
+      inbox_ptr_array,
+      s.world,
+      stride_slot,
+      stride_m,
+      int64_t{1},
+      s.world,
+      static_cast<int>(size_m),
+      static_cast<int>(size_n),
+      inputs_ptr_array,
+      inputs_ptr_array == nullptr ? 0 : s.world,
+      inputs_stride_m,
+      inputs_stride_n,
+      static_cast<int>(inputs_size_m),
+      static_cast<int>(inputs_size_n),
+      counters_ptr_array,
+      s.world,
+      m.max_blocks * s.world,
+      int64_t{s.world},
+      int64_t{1},
+      static_cast<int>(m.max_blocks),
+      s.world,
+      steps,
+      int64_t{kStepWaves},
+      int64_t{1},
+      static_cast<int>(s.step_blocks),
+      kStepWaves,
+      s.status_device,
+      int64_t{1},
+      kStatusFields,
+      s.timeout_ticks,
+      protocol == Protocol::simple_write || protocol == Protocol::simple_read
+          ? static_cast<int>(tiles_a_phase)
+          : 1};
 }
 
 }  // namespace hip_custom_communicator::internal

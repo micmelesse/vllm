@@ -610,6 +610,98 @@ def test_hip_custom_communicator_capture(monkeypatch, tp_size, quantization):
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
+def test_all_reduce_capture(monkeypatch, tp_size, quantization):
+    """Many graphs captured on one communicator each replay to the eager call's
+    answer, bit for bit, and to the sum. The all-reduce on its own: its captured
+    launches can be zero-copy (a simple_read exact two-shot reads its peers'
+    registered inputs, InputTables), its eager ones never. At each shape the
+    tuned pick and the simple_read two-shot forced; shapes repeated, and every
+    other graph freed with its inputs after its replays, so the caching
+    allocator hands a later capture an earlier one's addresses while the kept
+    graphs hold theirs; one input twice in a graph. Every graph replays on new
+    input twice when captured and again at the end, after all the captures. The
+    fault (2026-08-19): ranks that skipped recording an address they had seen
+    recorded different counts, and the exchange after the capture paired the
+    wrong handles."""
+
+    def body(comm, group, device, rank):
+        world = comm.arguments.world
+        q = comm.arguments.quantization
+        dtype = torch.bfloat16
+        kept = []
+        seed = captured = 0
+        for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
+            forced = comm.kernel_config(
+                "all_reduce", "two_shot", "simple_read", rows, HIDDEN, q
+            )
+            for config in [None, *([forced] if forced is not None else [])]:
+                used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
+                x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+                y = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+                try:
+                    comm.all_reduce(x.normal_(), config=config)
+                except RuntimeError as e:
+                    if not str(e).startswith(REFUSED_AT_SIZE):
+                        raise
+                    continue
+                graph = torch.cuda.CUDAGraph()
+                with comm.capture(), torch.cuda.graph(graph):
+                    out_x = comm.all_reduce(x, config=config)
+                    out_again = comm.all_reduce(x, config=config)
+                    out_y = comm.all_reduce(y, config=config)
+                for _ in range(2):
+                    seed += 1
+                    xs = [
+                        torch.randn(
+                            (rows, HIDDEN),
+                            generator=torch.Generator(device=device).manual_seed(
+                                seed * world + r
+                            ),
+                            device=device,
+                        ).to(dtype)
+                        for r in range(world)
+                    ]
+                    x.copy_(xs[rank])
+                    y.copy_(xs[(rank + 1) % world])
+                    graph.replay()
+                    torch.accelerator.synchronize()
+                    where = (rows, used, "captured")
+                    _check_state(comm, group, where)
+                    want_x = comm.all_reduce(x, config=config)
+                    want_y = comm.all_reduce(y, config=config)
+                    _check_state(comm, group, (rows, used, "eager"))
+                    assert torch.equal(out_x, want_x), where
+                    assert torch.equal(out_again, want_x), where
+                    assert torch.equal(out_y, want_y), where
+                    if used.quantization == "int4":
+                        summed = _int4_sum(xs, used).to(dtype)
+                    else:
+                        summed = x.clone()
+                        dist.all_reduce(summed, group=group.device_group)
+                    _compare(out_x, summed, used, where)
+                captured += 1
+                if captured % 2 == 0:
+                    kept.append((graph, x, y, out_x, out_again, out_y, config, used))
+                del graph, x, y, out_x, out_again, out_y
+
+        for graph, x, y, out_x, out_again, out_y, config, used in kept:
+            x.normal_()
+            y.normal_()
+            graph.replay()
+            torch.accelerator.synchronize()
+            where = (tuple(x.shape), used, "replayed after every capture")
+            _check_state(comm, group, where)
+            want_x = comm.all_reduce(x, config=config)
+            want_y = comm.all_reduce(y, config=config)
+            assert torch.equal(out_x, want_x), where
+            assert torch.equal(out_again, want_x), where
+            assert torch.equal(out_y, want_y), where
+
+    _on_ranks(monkeypatch, tp_size, quantization, body)
+
+
+@pytest.mark.parametrize("tp_size", TP_SIZES)
+@pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization):
     """Outputs must not depend on what their memory held before."""
 
