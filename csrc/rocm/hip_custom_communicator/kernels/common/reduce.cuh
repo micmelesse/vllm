@@ -6,6 +6,16 @@
 
 namespace hip_custom_communicator {
 
+// EXPERIMENT H (timing): a barrier that orders shared memory alone. The
+// reduce's exchange is through LDS; a __syncthreads also fences global
+// memory, which stops the compiler keeping a send's or recv's loads (the
+// step, the inbox addresses) across it.
+DINLINE void internal_lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 namespace ReduceAxis {
 constexpr int all = 0;
 // m: the rows (groups of threads) summed, the sum in the first row's threads.
@@ -68,7 +78,7 @@ DINLINE void reduce(const T (&input)[K][P], U (&output)[K][P]) {
 #pragma unroll
       for (int n = 0; n < kValues; ++n) partial[n][wave] = v[n];
     }
-    __syncthreads();
+    internal_lds_barrier();
 #pragma unroll
     for (int n = 0; n < kValues; ++n) {
       float x = partial[n][0];
@@ -76,7 +86,7 @@ DINLINE void reduce(const T (&input)[K][P], U (&output)[K][P]) {
       for (int w = 1; w < kWaves; ++w) x = x + partial[n][w];
       output[n / P][n % P] = static_cast<U>(x);
     }
-    __syncthreads();
+    internal_lds_barrier();
   } else {
     using V = vec<T, P>;
     __shared__ V part[kThreadsM][K][kThreadsN];
@@ -86,7 +96,7 @@ DINLINE void reduce(const T (&input)[K][P], U (&output)[K][P]) {
       __builtin_memcpy(
           &part[static_cast<int>(threadIdx.x) / kThreadsN][k][mine], input[k],
           sizeof(V));
-    __syncthreads();
+    internal_lds_barrier();
 
     if (AXIS == ReduceAxis::m_all || kThreadsM == 1 ||
         static_cast<int>(threadIdx.x) < kThreadsN) {
@@ -108,7 +118,7 @@ DINLINE void reduce(const T (&input)[K][P], U (&output)[K][P]) {
         for (int j = 0; j < P; ++j) output[k][j] = static_cast<U>(x[j]);
       }
     }
-    __syncthreads();
+    internal_lds_barrier();
   }
 }
 

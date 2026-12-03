@@ -99,7 +99,7 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                                         : m.simple_write_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
-  ProtocolBuffers made{
+  return ProtocolBuffers{
       s.rank,
       inbox_ptr_array,
       s.world,
@@ -128,17 +128,6 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       protocol == Protocol::simple_write || protocol == Protocol::simple_read
           ? static_cast<int>(tiles_a_phase)
           : 1};
-  // EXPERIMENT G: the host's derivations (ProtocolBuffers).
-  const int region = protocol == Protocol::ll             ? 0
-                     : protocol == Protocol::lamport      ? 1
-                     : protocol == Protocol::simple_write ? 2
-                                                          : 3;
-  for (int r = 0; r < s.world && r < kMaxWorld; ++r)
-    made.inbox_ptrs[r] = m.addresses[region][r];
-  made.bank_rows = static_cast<int>(size_m / kSimpleBanks);
-  made.rows_a_block =
-      blocks > 0 ? static_cast<int>(size_m / kSimpleBanks / blocks) : 0;
-  return made;
 }
 
 }  // namespace hip_custom_communicator::internal

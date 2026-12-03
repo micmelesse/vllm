@@ -63,8 +63,6 @@ constexpr int kStepWaves = 16;
 constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
-// The most ranks a communicator has (EXPERIMENT G: ProtocolBuffers.inbox_ptrs).
-constexpr int kMaxWorld = 8;
 constexpr uint32_t kLastStep = 0xfffffffeu;
 
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
@@ -193,12 +191,6 @@ struct ProtocolBuffers {
   uint64_t timeout_ticks;
   // How many of a block's tiles a phase holds (sync), the host's layout.
   int tiles_a_phase;
-  // EXPERIMENT G (timing): the host's derivations, so a leaf does not redo
-  // them a call. Every rank's inbox by value (kernel-argument loads are
-  // invariant, so the compiler hoists them), and the Simple layout's rows: a
-  // bank's, and a block's within it.
-  char* inbox_ptrs[kMaxWorld];
-  int bank_rows, rows_a_block;
 };
 
 namespace internal {

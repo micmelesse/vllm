@@ -1596,7 +1596,7 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
-  char* const* const input_ptr_array = protocol_buffers.inbox_ptrs;
+  char* const* const input_ptr_array = protocol_buffers.inbox_ptr_array;
   const int input_ptr_array_size = protocol_buffers.inbox_ptr_array_size;
   const int64_t input_stride_slot = protocol_buffers.inbox_stride_slot,
                 input_stride_m = protocol_buffers.inbox_stride_m,
@@ -1629,13 +1629,12 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  step[0][0][0] = static_cast<int32_t>(
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  step[0][0][0] = static_cast<int32_t>(*step_at);  // EXPERIMENT H: a plain load
   Connection* const connection = &step;
   if constexpr (kSimple) {
-    const int bank_rows = protocol_buffers.bank_rows;
+    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = protocol_buffers.rows_a_block;
+    const int rows_a_block = bank_rows / static_cast<int>(gridDim.x);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (k + 1) * tile_rows > rows_a_block)
       internal::check_failed();
     offs_m =

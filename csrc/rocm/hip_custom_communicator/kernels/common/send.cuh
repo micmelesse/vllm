@@ -1046,7 +1046,7 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
-  char* const* const output_ptr_array = protocol_buffers.inbox_ptrs;
+  char* const* const output_ptr_array = protocol_buffers.inbox_ptr_array;
   const int output_ptr_array_size = protocol_buffers.inbox_ptr_array_size;
   const int64_t output_stride_slot = protocol_buffers.inbox_stride_slot,
                 output_stride_m = protocol_buffers.inbox_stride_m,
@@ -1075,15 +1075,14 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  step[0][0][0] = static_cast<int32_t>(
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  step[0][0][0] = static_cast<int32_t>(*step_at);  // EXPERIMENT H: a plain load
   Connection* const connection = &step;
   if constexpr (kSimple) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);
     const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const int bank_rows = protocol_buffers.bank_rows;
+    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = protocol_buffers.rows_a_block;
+    const int rows_a_block = bank_rows / static_cast<int>(gridDim.x);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (k + 1) * tile_rows > rows_a_block)
       internal::check_failed();
     offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
