@@ -42,8 +42,8 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to every rank, a
-  // sync, then every rank's copy of each, summed.
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
+  // every rank, a sync, then every rank's copy of each, summed.
   const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = blockIdx.x; first < tiles;
        first += per_phase * static_cast<int>(gridDim.x)) {
@@ -61,18 +61,20 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       // Quantized once, then sent to every rank.
       if constexpr (QUANTIZE_INT4) {
         uint32_t payload[kRows][kPacks][2];
-  #pragma unroll
+#pragma unroll
         for (int i = 0; i < kRows; ++i)
-  #pragma unroll
+#pragma unroll
           for (int p = 0; p < kPacks; ++p)
-            quantize(reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
-                     reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
+            quantize(
+                reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
+                reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
         send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
              Layout::tile>(payload, protocol_buffers, 0, WORLD, clip_m, lines_n,
-                           k);
+                           int64_t{offs_m} * input_size_n + offs_n, k);
       } else {
         send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::tile>(mine, protocol_buffers, 0, WORLD, clip_m, lines_n, k);
+             Layout::tile>(mine, protocol_buffers, 0, WORLD, clip_m, lines_n,
+                           int64_t{offs_m} * input_size_n + offs_n, k);
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
@@ -86,17 +88,18 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       DTYPE copies[WORLD][kRows][kPacks][kPackElems];
       recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4, PROTOCOL,
            Layout::tile>(protocol_buffers, 0, clip_m,
-                         min(kTileN, input_size_n - offs_n), k, copies);
+                         min(kTileN, input_size_n - offs_n),
+                         int64_t{offs_m} * input_size_n + offs_n, k, copies);
 
       DTYPE rounded[kRows][kPacks][kPackElems];
-  #pragma unroll
+#pragma unroll
       for (int i = 0; i < kRows; ++i)
-  #pragma unroll
+#pragma unroll
         for (int p = 0; p < kPacks; ++p)
-  #pragma unroll
+#pragma unroll
           for (int j = 0; j < kPackElems; ++j) {
             float acc = static_cast<float>(copies[0][i][p][j]);
-  #pragma unroll
+#pragma unroll
             for (int r = 1; r < WORLD; ++r)
               acc += static_cast<float>(copies[r][i][p][j]);
             rounded[i][p][j] = static_cast<DTYPE>(acc);
@@ -110,7 +113,7 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int64_t input_stride_n, int input_size_m,
                                  int input_size_n, DTYPE* output_ptr,
@@ -124,7 +127,12 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   // Two phases, each a sync: the reduce-scatter (slice w's chunks to rank w,
   // this rank's chunks from every rank, summed) and the all-gather (the sums
   // to every rank, slice w's chunks from rank w). Each lane group talks to
-  // one peer, w; a block's k-th chunk is k in every phase.
+  // one peer, w; a block's k-th chunk is k in every phase, and its place in
+  // the tensor slice w's (or this rank's) start and its offset. ZERO_COPY: the
+  // reduce-scatter's chunks are the input's, read by each peer where they are
+  // (the input is written before the launch, so the first sync says they are
+  // there; the second, before the all-gather, that every peer has read them).
+  // The all-gather's sums are made in the kernel and sent as ever.
   if constexpr (QUANTIZE_INT4) {
     // INT4: a lane holds a group a round (the sum's shared memory holds no
     // more at a 512-thread block); the shares are whole groups.
@@ -169,8 +177,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
               input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
               input_size_m, input_size_n, input_size_m, end_w, part, 0, lo, 1);
         send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
-                                      max(end_w - lo, 0), k);
+             Layout::group_run, TAIL, ZERO_COPY>(part, protocol_buffers, w, 1,
+                                                 1, max(end_w - lo, 0),
+                                                 int64_t{w} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -182,9 +191,11 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         const int read_me = max(end_me - lo, kInt4Group);
         uint32_t got[1][1][kK][2];
         recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me, k, got);
+             Layout::group_run, TAIL, ZERO_COPY>(
+            protocol_buffers, w, 1, read_me, int64_t{rank} * slice + lo, k,
+            got);
         DTYPE parts[kK][kPackElems];
-  #pragma unroll
+#pragma unroll
         for (int p = 0; p < kK; ++p) {
           const uint32_t pack[2] = {
               got[0][0][p][0],
@@ -195,7 +206,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
         send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
              Layout::group_run, TAIL>(sum, protocol_buffers, w, 1, 1,
-                                      max(end_me - lo, 0), k);
+                                      max(end_me - lo, 0),
+                                      int64_t{rank} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -205,9 +217,10 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         const int read_w = max(end_w - lo, kInt4Group);
         uint32_t words[1][1][kK][2];
         recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, k, words);
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w,
+                                      int64_t{w} * slice + lo, k, words);
         DTYPE out[1][kK][kPackElems];
-  #pragma unroll
+#pragma unroll
         for (int p = 0; p < kK; ++p) {
           const uint32_t pack[2] = {
               words[0][0][p][0],
@@ -227,6 +240,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     const int slice =
         static_cast<int>((units + WORLD - 1) / WORLD * kPackElems);
     constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
+    // The reduce-scatter's chunks: the inbox's run, or with ZERO_COPY the
+    // input's own layout, where the peers read them.
+    constexpr Layout kScattered = ZERO_COPY ? kTensor : Layout::run;
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
@@ -256,8 +272,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
           load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
               input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
               input_size_m, input_size_n, input_size_m, end_w, part, 0, lo, 1);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, Layout::run>(
-            part, protocol_buffers, w, 1, 1, max(end_w - lo, 0), k);
+        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
+             false, ZERO_COPY>(part, protocol_buffers, w, 1, 1,
+                               max(end_w - lo, 0), int64_t{w} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -268,12 +285,14 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
         DTYPE got[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, Layout::run>(
-            protocol_buffers, w, 1, read_me, k, got);
+        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
+             false, ZERO_COPY>(protocol_buffers, w, 1, read_me,
+                               int64_t{rank} * slice + lo, k, got);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, Layout::run>(
-            sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0), k);
+        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+                          int64_t{rank} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -282,8 +301,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         const int end_w = min(share_w, lo + kChunkN);
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, Layout::run>(
-            protocol_buffers, w, 1, read_w, k, out);
+        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+             Layout::run>(protocol_buffers, w, 1, read_w,
+                          int64_t{w} * slice + lo, k, out);
         store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             input_size_m, input_size_n, 1, end_w, 0, lo, 1);
@@ -295,13 +315,18 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 template <AllReduceAlgorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
           typename DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
-          bool CONTIGUOUS, bool TAIL>
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
     all_reduce(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
                int64_t input_stride_n, int input_size_m, int input_size_n,
                DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                int64_t output_stride_n, int output_size_m, int output_size_n,
                const ProtocolBuffers protocol_buffers) {
+  // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
+  // two-shot's reduce-scatter's source; a one-shot would need a sync before it
+  // returns, so it has none yet.
+  static_assert(!ZERO_COPY || ALGORITHM == AllReduceAlgorithm::two_shot,
+                "zero-copy is the two-shot's");
   if constexpr (ALGORITHM == AllReduceAlgorithm::one_shot)
     all_reduce_one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
@@ -311,10 +336,10 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   else if constexpr (ALGORITHM == AllReduceAlgorithm::two_shot)
     all_reduce_two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
-                        TAIL>(input_ptr, input_stride_m, input_stride_n,
-                              input_size_m, input_size_n, output_ptr,
-                              output_stride_m, output_stride_n,
-                              protocol_buffers, protocol_buffers.rank);
+                        TAIL, ZERO_COPY>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        output_ptr, output_stride_m, output_stride_n, protocol_buffers,
+        protocol_buffers.rank);
 }
 
 }  // namespace hip_custom_communicator

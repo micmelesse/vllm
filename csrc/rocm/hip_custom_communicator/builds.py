@@ -42,7 +42,7 @@ ALGORITHM_ENUMS = {
 }
 TEMPLATE_ARGS = {
     "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
-    "block_y wave_size pack_bytes waves_per_eu contiguous tail",
+    "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
     "all_reduce_add_rms_norm": "algorithm protocol residual quantize_int4 T W world "
     "tile_m "
     "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail",
@@ -100,6 +100,7 @@ class Instance:
     tail: bool
     quantize_int4: bool
     residual: bool
+    zero_copy: bool
     wave_size: int = WAVE_SIZE
 
     def template(self) -> str:
@@ -123,6 +124,7 @@ class Instance:
             "chunked": str(self.chunked).lower(),
             "tail": str(self.tail).lower(),
             "residual": str(self.residual).lower(),
+            "zero_copy": str(self.zero_copy).lower(),
         }
         args = ", ".join(value[a] for a in TEMPLATE_ARGS[b.kernel].split())
         return f"{b.kernel}<{args}>"
@@ -238,6 +240,17 @@ def instances(build: Build) -> list[Instance]:
     plain = build.kernel == "all_reduce"
     tails = ((True, True), (False, True)) if int4 else ((False, int4),)
     residuals = (True, False) if "residual" in params else (False,)
+    # A simple_read exact two-shot reads its peers' registered inputs where
+    # they are when captured (ZERO_COPY), so it has a zero-copy twin; the
+    # host picks it, the table does not (nothing tuned differs).
+    zero_copies = (
+        (False, True)
+        if plain
+        and two_shot
+        and build.protocol == "simple_read"
+        and build.quantization == "exact"
+        else (False,)
+    )
     out: list[Instance] = []
     for dtype in DTYPES:
         for world in WORLDS if "world" in params else (0,):
@@ -248,19 +261,21 @@ def instances(build: Build) -> list[Instance]:
                     for chunked in (False,) if plain else (True, False):
                         for tail, quantize_int4 in tails:
                             for residual in residuals:
-                                out.append(
-                                    Instance(
-                                        build,
-                                        world,
-                                        dtype,
-                                        weight,
-                                        contiguous,
-                                        chunked,
-                                        tail,
-                                        quantize_int4,
-                                        residual,
+                                for zero_copy in zero_copies:
+                                    out.append(
+                                        Instance(
+                                            build,
+                                            world,
+                                            dtype,
+                                            weight,
+                                            contiguous,
+                                            chunked,
+                                            tail,
+                                            quantize_int4,
+                                            residual,
+                                            zero_copy,
+                                        )
                                     )
-                                )
     return out
 
 
@@ -331,7 +346,8 @@ def emit(generated: list[Generated], out: Path) -> None:
                 f".chunked = {str(i.chunked).lower()}, "
                 f".tail = {str(i.tail).lower()}, "
                 f".quantize_int4 = {str(i.quantize_int4).lower()}, "
-                f".residual = {str(i.residual).lower()},\n"
+                f".residual = {str(i.residual).lower()}, "
+                f".zero_copy = {str(i.zero_copy).lower()},\n"
                 f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
             )
         tables += ["};", ""]

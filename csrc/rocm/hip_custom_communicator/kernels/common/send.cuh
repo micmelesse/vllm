@@ -588,8 +588,8 @@ DINLINE void send_simple(const INPUT& input, PTR const* output_ptr_array,
 
 // An LL send: half of each line the data, half its row's step.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
-          typename PTR>
+          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
+          typename INPUT, typename PTR>
 DINLINE void send_ll(const INPUT& input, PTR const* output_ptr_array,
                      int output_ptr_array_size, int output_rank,
                      int output_slot, int64_t output_stride_slot,
@@ -597,6 +597,9 @@ DINLINE void send_ll(const INPUT& input, PTR const* output_ptr_array,
                      int output_size_slot, int output_size_m, int output_size_n,
                      int clip_m, int clip_n, int offs_m, int offs_n,
                      int row_step, Connection& connection) {
+  static_assert(!ZERO_COPY,
+                "LL's data carries its flag: it is sent, never read from the "
+                "source (ZERO_COPY is simple_read's)");
   // A block of BLOCK_Y rows of threads sends to output_rank from the row that
   // receives its copy (recv's rows): row output_rank / (WORLD / BLOCK_Y).
   if constexpr (BLOCK_Y > 1)
@@ -730,8 +733,8 @@ DINLINE void send_ll(const INPUT& input, PTR const* output_ptr_array,
 
 // A Lamport send: each pack whole, a sentinel element made 0x7fff.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
-          typename PTR>
+          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
+          typename INPUT, typename PTR>
 DINLINE void send_lamport(const INPUT& input, PTR const* output_ptr_array,
                           int output_ptr_array_size, int output_rank,
                           int output_slot, int64_t output_stride_slot,
@@ -739,6 +742,9 @@ DINLINE void send_lamport(const INPUT& input, PTR const* output_ptr_array,
                           int output_size_slot, int output_size_m,
                           int output_size_n, int clip_m, int clip_n, int offs_m,
                           int offs_n, int row_step, Connection& connection) {
+  static_assert(!ZERO_COPY,
+                "Lamport's data is its signal: it is sent, never read from the "
+                "source (ZERO_COPY is simple_read's)");
   // A block of BLOCK_Y rows of threads sends to output_rank from the row that
   // receives its copy (recv's rows): row output_rank / (WORLD / BLOCK_Y).
   if constexpr (BLOCK_Y > 1)
@@ -835,8 +841,8 @@ DINLINE void send_lamport(const INPUT& input, PTR const* output_ptr_array,
 // A simple_write send: once the receiver has read the last round (head), the
 // data into its staging, then the round posted (tail, COUNTERS).
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
-          typename PTR>
+          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
+          typename INPUT, typename PTR>
 DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
                                int output_ptr_array_size, int output_rank,
                                int output_slot, int64_t output_stride_slot,
@@ -844,6 +850,9 @@ DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
                                int output_size_slot, int output_size_m,
                                int output_size_n, int clip_m, int clip_n,
                                int offs_m, int offs_n, int row_step) {
+  static_assert(!ZERO_COPY,
+                "simple_write stores into the receiver's memory: the source "
+                "is not where its receiver reads (ZERO_COPY is simple_read's)");
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's output_rank its group's
     // receiver; this rank is output_slot.
@@ -924,12 +933,13 @@ DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
   }
 }
 
-// A simple_read send: once every receiver has read the last round (their
-// heads), the data into this rank's own inbox, at each receiver's slot, then
-// the round posted to each (their tails, COUNTERS).
+// A simple_read send: the data into this rank's own inbox, at each receiver's
+// slot (sync posts it). A ZERO_COPY tile is already where its receivers read
+// it, this rank's registered input (recv_simple_read), so its send writes
+// nothing.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
-          typename PTR>
+          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
+          typename INPUT, typename PTR>
 DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
                               int output_ptr_array_size, int output_rank,
                               int output_rank_count, int output_slot,
@@ -938,7 +948,13 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
                               int output_size_slot, int output_size_m,
                               int output_size_n, int clip_m, int clip_n,
                               int offs_m, int offs_n, int row_step) {
-  if constexpr (LAYOUT != Layout::tile) {
+  if constexpr (ZERO_COPY) {
+    static_assert(!QUANTIZE_INT4,
+                  "an INT4 tile is quantized on the send, so it is not the "
+                  "source: it keeps the copy");
+    static_assert(LAYOUT == Layout::run || LAYOUT == Layout::flat,
+                  "a zero-copy tile is the source's flat walk, run or flat");
+  } else if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's output_rank its group's
     // receiver; this rank is output_slot.
     static_assert(LAYOUT == Layout::run || LAYOUT == Layout::flat ||
@@ -1031,15 +1047,17 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
 
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
-          bool TAIL = false, typename INPUT>
+          bool TAIL = false, bool ZERO_COPY = false, typename INPUT>
 DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
                   int output_rank, int output_rank_count, int rows, int cols,
-                  int k) {
+                  int64_t place, int k) {
   // This rank's slot, and the rows of it the tile is: ll's and lamport's the
   // block's own (a tile's TILE_M from the block's first, a flat walk's one),
   // the Simple protocols' the block's k-th tile of the phase, in the next
   // step's bank (sync); ll and lamport have a tile a block a phase (k 0). Of
-  // them, `rows` exist, of `cols` columns.
+  // them, `rows` exist, of `cols` columns. `place` is the tile's first element
+  // in the tensor it is of, flat over its sizes, where a ZERO_COPY tile is
+  // read (recv); a ZERO_COPY send writes nothing, so no slot or step names it.
   const int output_slot = protocol_buffers.rank;
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
@@ -1075,10 +1093,11 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  step[0][0][0] = static_cast<int32_t>(
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  if constexpr (!ZERO_COPY)
+    step[0][0][0] = static_cast<int32_t>(__scoped_atomic_load_n(
+        step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
   Connection* const connection = &step;
-  if constexpr (kSimple) {
+  if constexpr (kSimple && !ZERO_COPY) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);
     const uint32_t next = last == kLastStep ? 3u : last + 1u;
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
@@ -1091,12 +1110,13 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   }
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && !kSimple && k != 0)
     internal::check_failed();
+  (void)place;
   const int clip_m = offs_m + rows, clip_n = cols, offs_n = 0, row_step = 1;
   // simple_read waits on and posts to every receiver at once: the leaf takes
   // the set.
   if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::send_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                               QUANTIZE_INT4, LAYOUT, TAIL>(
+                               QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
         input, output_ptr_array, output_ptr_array_size, output_rank,
         output_rank_count, output_slot, output_stride_slot, output_stride_m,
         output_stride_n, output_size_slot, output_size_m, output_size_n, clip_m,
@@ -1108,21 +1128,21 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
       const int r = j == 0 ? output_rank : (output_rank + j) % WORLD;
       if constexpr (PROTOCOL == Protocol::ll) {
         internal::send_ll<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                          QUANTIZE_INT4, LAYOUT, TAIL>(
+                          QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
             input, output_ptr_array, output_ptr_array_size, r, output_slot,
             output_stride_slot, output_stride_m, output_stride_n,
             output_size_slot, output_size_m, output_size_n, clip_m, clip_n,
             offs_m, offs_n, row_step, *connection);
       } else if constexpr (PROTOCOL == Protocol::simple_write) {
         internal::send_simple_write<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                    QUANTIZE_INT4, LAYOUT, TAIL>(
+                                    QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
             input, output_ptr_array, output_ptr_array_size, r, output_slot,
             output_stride_slot, output_stride_m, output_stride_n,
             output_size_slot, output_size_m, output_size_n, clip_m, clip_n,
             offs_m, offs_n, row_step);
       } else {
         internal::send_lamport<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                               QUANTIZE_INT4, LAYOUT, TAIL>(
+                               QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
             input, output_ptr_array, output_ptr_array_size, r, output_slot,
             output_stride_slot, output_stride_m, output_stride_n,
             output_size_slot, output_size_m, output_size_n, clip_m, clip_n,

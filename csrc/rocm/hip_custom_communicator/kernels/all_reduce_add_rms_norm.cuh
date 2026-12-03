@@ -205,14 +205,15 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
           row, c, 1);
       send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
            Layout::tile>(mine, protocol_buffers, 0, WORLD, 1, min(kSpan, n - c),
-                         k);
+                         int64_t{row} * n + c, k);
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
     for (int q = first, k = 0; q < last; ++q, ++k) {
       const int row = first_m + q / spans * stride_m, c = q % spans * kSpan;
       DTYPE copies[WORLD][TILE_M][kPacks][kPackElems];
       recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-           Layout::tile>(protocol_buffers, 0, 1, min(kSpan, n - c), k, copies);
+           Layout::tile>(protocol_buffers, 0, 1, min(kSpan, n - c),
+                         int64_t{row} * n + c, k, copies);
       DTYPE sum[TILE_M][kPacks][kPackElems];
 #pragma unroll
       for (int i = 0; i < TILE_M; ++i)
@@ -318,7 +319,8 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
                      m, n, m, end_w, part, row, lo, 1);
         send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
              Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
-                                      max(end_w - lo, 0), k);
+                                      max(end_w - lo, 0),
+                                      int64_t{row} * n + w * slice + lo, k);
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
         if (end_w > lo)
@@ -327,11 +329,12 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
               m, end_w, part, row, lo, 1);
         send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
              Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
-                          k);
+                          int64_t{row} * n + w * slice + lo, k);
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
     for (int q = first, k = 0; q < last; ++q, ++k) {
+      const int row = first_m + q / chunks_a_row * stride_m;
       const int lo = q % chunks_a_row * kChunkN;
       const int end_me = min(share_me, lo + kChunkN);
       if constexpr (QUANTIZE_INT4) {
@@ -340,7 +343,9 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         const int read_me = max(end_me - lo, kInt4Group);
         uint32_t got[1][1][kInt4GroupPacks][2];
         recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me, k, got);
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me,
+                                      int64_t{row} * n + rank * slice + lo, k,
+                                      got);
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
@@ -349,19 +354,21 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
         send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
              Layout::group_run, TAIL>(sum, protocol_buffers, w, 1, 1,
-                                      max(end_me - lo, 0), k);
+                                      max(end_me - lo, 0),
+                                      int64_t{row} * n + rank * slice + lo, k);
       } else {
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
         DTYPE got[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_me, k, got);
+             Layout::run>(protocol_buffers, w, 1, read_me,
+                          int64_t{row} * n + rank * slice + lo, k, got);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
         send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
              Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                          k);
+                          int64_t{row} * n + rank * slice + lo, k);
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
@@ -373,7 +380,9 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         const int read_w = max(end_w - lo, kInt4Group);
         uint32_t words[1][1][kInt4GroupPacks][2];
         recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w, k, words);
+             Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w,
+                                      int64_t{row} * n + w * slice + lo, k,
+                                      words);
         DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
@@ -385,7 +394,8 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_w, k, out);
+             Layout::run>(protocol_buffers, w, 1, read_w,
+                          int64_t{row} * n + w * slice + lo, k, out);
         store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             m, n, m, end_w, row, lo, 1);

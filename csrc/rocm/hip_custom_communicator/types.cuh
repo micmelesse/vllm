@@ -88,13 +88,16 @@ struct Instance {
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
+  // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
+  // a simple_read exact two-shot, picked for a captured launch, not tuned.
+  bool zero_copy;
   void* kernel;
 };
 
 template <typename T, typename W>
 using AllReduceKernel =
     decltype(&all_reduce<AllReduceAlgorithm{}, Protocol{}, false, T, 2, 1, 1,
-                         64, 1, 64, 16, 1, false, false>);
+                         64, 1, 64, 16, 1, false, false, false>);
 template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
     decltype(&all_reduce_add_rms_norm<AllReduceAddRmsNormKernelAlgorithm{},
