@@ -138,10 +138,8 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   allocate(symmetric.lamport, symmetric.lamport_bytes, true);
   allocate(symmetric.simple_write,
            symmetric.inbox_bytes + symmetric.counters_bytes, true);
-  // EXPERIMENT E (timing only): the simple_read inbox in ordinary, cached
-  // memory, as the input release's reduce-scatter reads is.
   allocate(symmetric.simple_read,
-           symmetric.inbox_bytes + symmetric.counters_bytes, false);
+           symmetric.inbox_bytes + symmetric.counters_bytes, true);
   made = made &&
          hipMemset(symmetric.lamport, kLamportEmpty & 0xff,
                    static_cast<size_t>(symmetric.lamport_bytes)) == hipSuccess;
