@@ -697,10 +697,12 @@ DINLINE void send_ll(const INPUT& input, PTR const* output_ptr_array,
       for (int k = 0; k < kPacks; ++k) {
         constexpr int kElems = kRaw ? kInt4Group / kInt4GroupPacks : kPackElems;
 
-        if constexpr (QUANTIZE_INT4) {
-          if (col_at(k) >= clip_n / kElems) continue;
-        }
-        const int col = min(col_at(k), clip_n / kElems - 1);
+        // A lane past the tile stores nothing: recv waits on the tile's lanes
+        // alone, and a lane clamped onto the last pack wrote that line with its
+        // own wave's flag, so a wave a step behind tore a later step's line
+        // (block 256 at tile 512: a whole wave past the tile; 2026-12-03).
+        if (col_at(k) >= clip_n / kElems) continue;
+        const int col = col_at(k);
         uint32_t words[2 * kLines] = {};
         if constexpr (QUANTIZE_INT4) {
           words[0] = payload[i][k][0];
@@ -835,12 +837,13 @@ DINLINE void send_lamport(const INPUT& input, PTR const* output_ptr_array,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
           typename PTR>
-DINLINE void send_simple_write(
-    const INPUT& input, PTR const* output_ptr_array, int output_ptr_array_size,
-    int output_rank, int output_slot, int64_t output_stride_slot,
-    int64_t output_stride_m, int64_t output_stride_n, int output_size_slot,
-    int output_size_m, int output_size_n, int clip_m, int clip_n, int offs_m,
-    int offs_n, int row_step) {
+DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
+                               int output_ptr_array_size, int output_rank,
+                               int output_slot, int64_t output_stride_slot,
+                               int64_t output_stride_m, int64_t output_stride_n,
+                               int output_size_slot, int output_size_m,
+                               int output_size_n, int clip_m, int clip_n,
+                               int offs_m, int offs_n, int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's output_rank its group's
     // receiver; this rank is output_slot.
@@ -927,13 +930,14 @@ DINLINE void send_simple_write(
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
           typename PTR>
-DINLINE void send_simple_read(
-    const INPUT& input, PTR const* output_ptr_array, int output_ptr_array_size,
-    int output_rank, int output_rank_count, int output_slot,
-    int64_t output_stride_slot, int64_t output_stride_m,
-    int64_t output_stride_n, int output_size_slot, int output_size_m,
-    int output_size_n, int clip_m, int clip_n, int offs_m, int offs_n,
-    int row_step) {
+DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
+                              int output_ptr_array_size, int output_rank,
+                              int output_rank_count, int output_slot,
+                              int64_t output_stride_slot,
+                              int64_t output_stride_m, int64_t output_stride_n,
+                              int output_size_slot, int output_size_m,
+                              int output_size_n, int clip_m, int clip_n,
+                              int offs_m, int offs_n, int row_step) {
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's output_rank its group's
     // receiver; this rank is output_slot.
@@ -1034,10 +1038,11 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   // This rank's slot, and the rows of it the tile is: ll's and lamport's the
   // block's own (a tile's TILE_M from the block's first, a flat walk's one),
   // the Simple protocols' the block's k-th tile of the phase, in the next
-  // step's bank (sync); ll and lamport have a tile a block a phase (k 0). Of them, `rows` exist, of `cols` columns.
+  // step's bank (sync); ll and lamport have a tile a block a phase (k 0). Of
+  // them, `rows` exist, of `cols` columns.
   const int output_slot = protocol_buffers.rank;
-  constexpr bool kSimple = PROTOCOL == Protocol::simple_write ||
-                           PROTOCOL == Protocol::simple_read;
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
