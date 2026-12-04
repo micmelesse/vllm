@@ -85,10 +85,10 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   // The input tables' slots (InputTables): a slot a captured zero-copy
   // launch, for the communicator's life. 16384 was too few for Kimi-K3 at
   // InferenceX's c48 point (capture sizes to 48 and a speculative drafter's
-  // layers; run 2026-10-17T03-18-18Z, release, a slot a captured launch of
-  // every op); 262144 served it. Only the plain all-reduce's zero-copy
-  // launches take one here, fewer than release's, so it fits with room.
-  // world pointers a slot: 4 MiB at TP 2, 16 MiB at TP 8.
+  // layers, with a slot a captured launch of every op); 262144 served it. Only
+  // the plain all-reduce's zero-copy launches take one here, fewer than
+  // release's, so it fits with room. world pointers a slot: 4 MiB at TP 2, 16
+  // MiB at TP 8.
   const int64_t input_table_slots = int64_t{1} << 18;
 
   auto* s = new CommsState();
