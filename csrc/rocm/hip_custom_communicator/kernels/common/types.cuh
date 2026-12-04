@@ -54,16 +54,13 @@ constexpr uint16_t kLamportEmpty = 0xffff;
 // step): each wave reads its slot at the launch's first send, recv or sync,
 // and each sync advances the register and has wave 0 write the block's step
 // to all of the block's slots, a lane a slot (one writer, so no older step
-// lands last). A launch reads the slots only before its first sync writes
-// them, so the read is a plain scalar load (not behind a sync's drain of
-// the vector loads and stores, and free to be issued at the kernel's start). A
-// leaf takes the step as a Connection, its first word. LL alternates two banks;
-// Lamport three, so a bank it re-armed is written again only after this rank's
-// sends two tiles later, and the next tile's recv polls before those: a poll
-// that returns has the wave's earlier stores, the re-arm, behind it
-// (recv_lamport), so nothing waits for the re-arm. The wrap skips 0 and keeps
-// consecutive steps in different banks of two and of three (0xfffffffe, then
-// 3).
+// lands last). A leaf takes the step as a Connection, its first word.
+// LL alternates two banks; Lamport three, so a bank it re-armed is written
+// again only after this rank's sends two tiles later, and the next tile's recv
+// polls before those: a poll that returns has the wave's earlier stores, the
+// re-arm, behind it (recv_lamport), so nothing waits for the re-arm. The wrap
+// skips 0 and keeps consecutive steps in different banks of two and of three
+// (0xfffffffe, then 3).
 constexpr int kConnectionWords = 4;
 using Connection = int32_t[1][1][kConnectionWords];
 constexpr int kStepWaves = 16;
