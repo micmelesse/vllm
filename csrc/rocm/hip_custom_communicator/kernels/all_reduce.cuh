@@ -147,6 +147,8 @@ DINLINE void all_reduce_two_shot_pull(
       signals_stride_writer, signals_size_parity, signals_size_block,
       signals_size_writer, status_ptr, status_stride_field, status_size_field,
       rank, timeout_ticks);
+  // EXPERIMENT R1 (timing only, wrong results): no all-gather.
+  if (gridDim.x > 0) return;
   all_gather<AllGatherAlgorithm::flat, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
              THREADS_PER_BLOCK, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
       partials_ptr_array, partials_ptr_array_size, partials_stride_m,
