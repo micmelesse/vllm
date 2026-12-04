@@ -31,16 +31,6 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   static_assert(WORLD <= WAVE_SIZE && kStepWaves <= WAVE_SIZE,
                 "a peer and a step slot a lane of the first wave");
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
-  // The phase's step (ProtocolBuffers' step), read from the wave's slot if
-  // this is the launch's first Simple call.
-  const uint32_t last = step != 0
-                            ? step
-                            : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                                     __MEMORY_SCOPE_SYSTEM);
-  const uint32_t next = last == kLastStep ? 3u : last + 1u;
-  // Never 0 (the wrap skips it), so the next phase's send and recv take it
-  // from the register.
-  __builtin_assume(next != 0);
   const auto offset = [&](int peer) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= counters_size_block || peer < 0 ||
@@ -58,12 +48,26 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   // block's stores need not have landed and no acquire is needed.
   if constexpr (!STARTED) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   if constexpr (kWaves > 1) __syncthreads();
+  // EXPERIMENT post-add: the post is one more to each peer's tail (COUNTERS:
+  // a peer's tail counts the syncs this block has posted to it, so it equals
+  // the step: both start at 0 and both advance by one a sync, the Simple
+  // step wrapping plainly). It needs no step, so it leaves before the step is
+  // read, and the read's latency overlaps the post's flight.
   if (tid < WORLD) {
     uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
         counters_ptr_array, counters_ptr_array_size, tid);
-    __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELAXED,
-                            __MEMORY_SCOPE_SYSTEM);
+    (void)__scoped_atomic_fetch_add(theirs + offset(self), 1u, __ATOMIC_RELAXED,
+                                    __MEMORY_SCOPE_SYSTEM);
   }
+  // The phase's step (ProtocolBuffers' step), read from the wave's slot if
+  // this is the launch's first Simple call (0, read again where the slot
+  // holds 0: the same value). The Simple step wraps plainly, as the counters
+  // do (its banks of two still alternate).
+  const uint32_t last = step != 0
+                            ? step
+                            : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                     __MEMORY_SCOPE_SYSTEM);
+  const uint32_t next = last + 1u;
   // The block's step to every slot of the block (STEPS), wave 0 a lane a slot,
   // while the posts travel: the slots are read at the next launch's start
   // (within a launch the step is the register), and no other wave has a store
@@ -78,7 +82,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
         offset(tid);
     // A peer that has passed this sync may already have posted the next one
     // (it cannot pass that without this block's post), so either is here.
-    const uint32_t after = next == kLastStep ? 3u : next + 1u;
+    const uint32_t after = next + 1u;
     const uint64_t t0 = wall_clock64();
     for (uint32_t n = 1;; ++n) {
       const uint32_t seen =

@@ -1108,7 +1108,8 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   Connection* const connection = &step;
   if constexpr (kSimple && !ZERO_COPY) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);
-    const uint32_t next = last == kLastStep ? 3u : last + 1u;
+    // The Simple step wraps plainly (sync, post-add).
+    const uint32_t next = last + 1u;
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
     const int rows_a_block = protocol_buffers.rows_a_block;
