@@ -12,6 +12,11 @@
 #include "common/sync.cuh"
 #include "common/types.cuh"
 
+// EXPERIMENT (timing only): which part of the exact two-shot costs at TP 8.
+// 0 normal; 1 no phase-1 reads; 2 no all-gather; 3 the two syncs alone.
+#ifndef HCC_EXP_MODE
+  #define HCC_EXP_MODE 1
+#endif
 namespace hip_custom_communicator {
 
 enum class AllReduceAlgorithm {
@@ -284,30 +289,38 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
-             false, ZERO_COPY>(protocol_buffers, w, 1, read_me,
-                               int64_t{rank} * slice + lo, k, got);
+        DTYPE got[1][kPacks][kPackElems] = {};
+        if constexpr (HCC_EXP_MODE != 1 && HCC_EXP_MODE != 3)
+          recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               kScattered, false, ZERO_COPY>(protocol_buffers, w, 1, read_me,
+                                             int64_t{rank} * slice + lo, k,
+                                             got);
         DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                          int64_t{rank} * slice + lo, k);
+        if constexpr (HCC_EXP_MODE != 3) {
+          reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+          if constexpr (HCC_EXP_MODE != 2)
+            send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+                 Layout::run>(sum, protocol_buffers, w, 1, 1,
+                              max(end_me - lo, 0), int64_t{rank} * slice + lo,
+                              k);
+        }
       }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
-        const int lo = chunk * kChunkN;
-        const int end_w = min(share_w, lo + kChunkN);
-        const int read_w = max(end_w - lo, kPackElems);
-        DTYPE out[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_w,
-                          int64_t{w} * slice + lo, k, out);
-        store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-            out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
-            input_size_m, input_size_n, 1, end_w, 0, lo, 1);
-      }
+      if constexpr (HCC_EXP_MODE != 2)
+        sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+      if constexpr (HCC_EXP_MODE == 0 || HCC_EXP_MODE == 1)
+        for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
+             chunk += gridDim.x, ++k) {
+          const int lo = chunk * kChunkN;
+          const int end_w = min(share_w, lo + kChunkN);
+          const int read_w = max(end_w - lo, kPackElems);
+          DTYPE out[1][kPacks][kPackElems];
+          recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               Layout::run>(protocol_buffers, w, 1, read_w,
+                            int64_t{w} * slice + lo, k, out);
+          store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
+              out, output_ptr, w, slice, output_stride_m, output_stride_n,
+              WORLD, input_size_m, input_size_n, 1, end_w, 0, lo, 1);
+        }
     }
   }
 }
