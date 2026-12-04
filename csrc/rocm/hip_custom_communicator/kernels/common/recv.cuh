@@ -1596,15 +1596,18 @@ DINLINE void recv_simple_read(
     const U* const source = lane_ptr_array_at<const U, WORLD>(
         inputs_ptr_array, inputs_ptr_array_size, input_slot);
     // A pack past the tile or the input reads the last pack of both, which is
-    // the input's: those values go nowhere.
+    // the input's: those values go nowhere. Counted from `place` (the tile's
+    // packs are few), so a pack's clamp is one 32-bit min.
     const int64_t total = int64_t{inputs_size_m} * inputs_size_n;
-    const int64_t end = place + clip_n < total ? place + clip_n : total;
-    const int64_t last = end / kPackElems - 1;
+    const int64_t left = total - place;
+    const int last = static_cast<int>((clip_n < left ? int64_t{clip_n} : left) /
+                                      kPackElems) -
+                     1;
     const int tid = static_cast<int>(threadIdx.x);
 #pragma unroll
     for (int k = 0; k < kPacks; ++k) {
-      const int64_t n = place / kPackElems + tid % kLanes + k * kLanes;
-      const int64_t e = (n < last ? n : last) * kPackElems;
+      const int n = tid % kLanes + k * kLanes;
+      const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
       const U* at;
       if constexpr (LAYOUT == Layout::run) {
         at = source + e;
