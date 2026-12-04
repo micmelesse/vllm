@@ -676,8 +676,11 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
                     if used.quantization == "int4":
                         summed = _int4_sum(xs, used).to(dtype)
                     else:
-                        summed = x.clone()
-                        dist.all_reduce(summed, group=group.device_group)
+                        # The exact sum, rounded once: the kernel sums in float
+                        # and rounds once, where RCCL rounds its partial sums
+                        # (at TP 4 a bf16 step of a partial is about 0.03).
+                        summed = torch.stack([t.float() for t in xs]).sum(0)
+                        summed = summed.to(dtype)
                     _compare(out_x, summed, used, where)
                 captured += 1
                 if captured % 2 == 0:
