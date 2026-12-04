@@ -175,7 +175,7 @@ def _compare(got, want, config, where, exact=False):
         assert torch.equal(got, want), (where, config)
     else:
         torch.testing.assert_close(
-            got, want, atol=2e-2, rtol=2e-2, msg=str((where, config))
+            got, want, atol=2e-2, rtol=2e-2, msg=lambda m: f"{(where, config)}\n{m}"
         )
 
 
