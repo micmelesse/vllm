@@ -15,7 +15,8 @@ namespace internal {
 // step advanced. Blocks of one index pair across ranks. The step's bank is the
 // inbox's: a send writes the next step's, a recv reads the step's, so a bank is
 // written again only after the sync that follows its reads.
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          bool STARTED = false>
 DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                          int counters_ptr_array_size,
                          int64_t counters_stride_kind,
@@ -51,7 +52,10 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   // The block's stores and loads landed, then the step to each peer, a lane a
   // peer. The inboxes are uncached, so a store that landed is in memory: the
   // post needs no release (an L2 writeback a sync a block).
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  // EXPERIMENT (timing): STARTED, release's first barrier: the reads that
+  // follow are of data written before the launch (a zero-copy phase), so the
+  // block's stores need not have landed and no acquire is needed.
+  if constexpr (!STARTED) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   if constexpr (kWaves > 1) __syncthreads();
   if (tid < WORLD) {
     uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
@@ -88,7 +92,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                 next, waited);
       __builtin_amdgcn_endpgm();
     }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    if constexpr (!STARTED) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
   if constexpr (kWaves > 1) __syncthreads();
   // This wave's step, and wave 0 the slots of the waves the block does not
@@ -107,7 +111,8 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
 
 }  // namespace internal
 
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL>
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL,
+          bool STARTED = false>
 DINLINE void sync(ProtocolBuffers& protocol_buffers) {
   if constexpr (PROTOCOL == Protocol::simple_write ||
                 PROTOCOL == Protocol::simple_read) {
@@ -123,7 +128,7 @@ DINLINE void sync(ProtocolBuffers& protocol_buffers) {
     uint32_t* const block_steps =
         protocol_buffers.steps_ptr +
         int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
-    internal::sync_simple<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(
+    internal::sync_simple<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, STARTED>(
         protocol_buffers.rank, protocol_buffers.counters_ptr_array,
         protocol_buffers.counters_ptr_array_size,
         protocol_buffers.counters_stride_kind,
