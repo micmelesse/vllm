@@ -42,13 +42,12 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
+  const int grid = static_cast<int>(gridDim.x);
   // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
   // every rank, a sync, then every rank's copy of each, summed.
   const int per_phase = protocol_buffers.tiles_a_phase;
-  for (int first = blockIdx.x; first < tiles;
-       first += per_phase * static_cast<int>(gridDim.x)) {
-    for (int t = first, k = 0; k < per_phase && t < tiles;
-         t += gridDim.x, ++k) {
+  for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
+    for (int t = first, k = 0; k < per_phase && t < tiles; t += grid, ++k) {
       const int offs_m = t / tiles_n * TILE_M, offs_n = t % tiles_n * kTileN;
       const int clip_m = min(TILE_M, input_size_m - offs_m);
       const int clip_n =
@@ -78,8 +77,7 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-    for (int t = first, k = 0; k < per_phase && t < tiles;
-         t += gridDim.x, ++k) {
+    for (int t = first, k = 0; k < per_phase && t < tiles; t += grid, ++k) {
       const int offs_m = t / tiles_n * TILE_M, offs_n = t % tiles_n * kTileN;
       const int clip_m = min(TILE_M, input_size_m - offs_m);
       const int clip_n =
@@ -123,6 +121,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   static_assert(
       PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read,
       "the two-shot is simple_write or simple_read");
+  const int grid = static_cast<int>(gridDim.x);
   // Two phases, each a sync: the reduce-scatter (slice w's chunks to rank w,
   // this rank's chunks from every rank, summed) and the all-gather (the sums
   // to every rank, slice w's chunks from rank w). Each lane group talks to
@@ -164,10 +163,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     // rank, a sync; each chunk's sums stored.
     // A phase's worth of chunks at a time (ProtocolBuffers' tiles_a_phase).
     const int per_phase = protocol_buffers.tiles_a_phase;
-    for (int first = blockIdx.x; first < chunks;
-         first += per_phase * static_cast<int>(gridDim.x)) {
+    for (int first = blockIdx.x; first < chunks; first += per_phase * grid) {
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
         DTYPE part[1][kK][kPackElems] = {};
@@ -182,7 +180,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_me = min(share_me, lo + kChunkN);
         // A recv reads at least a group, past the end when the share is
@@ -210,7 +208,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
         const int read_w = max(end_w - lo, kInt4Group);
@@ -260,10 +258,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     // sum to every rank, a sync; each chunk's sums stored.
     // A phase's worth of chunks at a time (ProtocolBuffers' tiles_a_phase).
     const int per_phase = protocol_buffers.tiles_a_phase;
-    for (int first = blockIdx.x; first < chunks;
-         first += per_phase * static_cast<int>(gridDim.x)) {
+    for (int first = blockIdx.x; first < chunks; first += per_phase * grid) {
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
         DTYPE part[1][kPacks][kPackElems] = {};
@@ -277,7 +274,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_me = min(share_me, lo + kChunkN);
         // A recv reads at least a pack, past the end when the share is empty
@@ -295,7 +292,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += gridDim.x, ++k) {
+           chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
         const int read_w = max(end_w - lo, kPackElems);
