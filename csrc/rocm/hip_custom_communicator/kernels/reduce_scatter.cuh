@@ -149,12 +149,7 @@ DINLINE void reduce_scatter_flat_pull(
     char* const partials_entry =
         load(partials_ptr_array, partials_ptr_array_size, rank);
 
-    barrier<WORLD>(signals_ptr_array, signals_ptr_array_size,
-                   signals_stride_parity, signals_stride_block,
-                   signals_stride_writer, signals_size_parity,
-                   signals_size_block, signals_size_writer, status_ptr,
-                   status_stride_field, status_size_field, rank, timeout_ticks,
-                   Until::started, 0);
+    // EXPERIMENT R4: no barrier.
 
     const int len = flat_share_len(rank, slice, total);
     // EXPERIMENT R3 (timing only): the barriers alone.
@@ -181,12 +176,7 @@ DINLINE void reduce_scatter_flat_pull(
             chunk * kChunkN, 1);
       }
     }
-    barrier<WORLD>(signals_ptr_array, signals_ptr_array_size,
-                   signals_stride_parity, signals_stride_block,
-                   signals_stride_writer, signals_size_parity,
-                   signals_size_block, signals_size_writer, status_ptr,
-                   status_stride_field, status_size_field, rank, timeout_ticks,
-                   Until::visible, 1);
+    // EXPERIMENT R4: no barrier.
   }
 }
 
