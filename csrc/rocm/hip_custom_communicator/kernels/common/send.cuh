@@ -1050,7 +1050,7 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
           bool TAIL = false, bool ZERO_COPY = false, typename INPUT>
-DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
+DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
                   int output_rank, int output_rank_count, int rows, int cols,
                   int64_t place, int k) {
   // This rank's slot, and the rows of it the tile is: ll's and lamport's the
@@ -1095,9 +1095,17 @@ DINLINE void send(const INPUT& input, const ProtocolBuffers& protocol_buffers,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  if constexpr (!ZERO_COPY)
+  if constexpr (kSimple && !ZERO_COPY) {
+    // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
+    // from the wave's slot once a launch, then sync's.
+    if (protocol_buffers.step == 0)
+      protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                     __MEMORY_SCOPE_SYSTEM);
+    step[0][0][0] = static_cast<int32_t>(protocol_buffers.step);
+  } else if constexpr (!ZERO_COPY) {
     step[0][0][0] = static_cast<int32_t>(__scoped_atomic_load_n(
         step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  }
   Connection* const connection = &step;
   if constexpr (kSimple && !ZERO_COPY) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);

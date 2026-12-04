@@ -21,16 +21,24 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                          int64_t counters_stride_kind,
                          int64_t counters_stride_block,
                          int64_t counters_stride_peer, int counters_size_block,
-                         int counters_size_peer, uint32_t* step_at,
-                         uint32_t* block_steps, int64_t steps_stride_wave,
-                         uint32_t* status_ptr, int64_t status_stride_field,
-                         int status_size_field, uint64_t timeout_ticks) {
+                         int counters_size_peer, uint32_t& step,
+                         uint32_t* step_at, uint32_t* block_steps,
+                         int64_t steps_stride_wave, uint32_t* status_ptr,
+                         int64_t status_stride_field, int status_size_field,
+                         uint64_t timeout_ticks) {
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
-  const uint32_t last =
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The phase's step (ProtocolBuffers' step), read from the wave's slot if
+  // this is the launch's first Simple call.
+  const uint32_t last = step != 0
+                            ? step
+                            : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                     __MEMORY_SCOPE_SYSTEM);
   const uint32_t next = last == kLastStep ? 3u : last + 1u;
+  // Never 0 (the wrap skips it), so the next phase's send and recv take it
+  // from the register.
+  __builtin_assume(next != 0);
   const auto offset = [&](int peer) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= counters_size_block || peer < 0 ||
@@ -88,6 +96,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
   __scoped_atomic_store_n(step_at, next, __ATOMIC_RELAXED,
                           __MEMORY_SCOPE_SYSTEM);
+  step = next;
   if constexpr (kWaves < kStepWaves) {
     const int lane = tid % WAVE_SIZE;
     if (wave == 0 && lane >= kWaves && lane < kStepWaves)
@@ -99,7 +108,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
 }  // namespace internal
 
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL>
-DINLINE void sync(const ProtocolBuffers& protocol_buffers) {
+DINLINE void sync(ProtocolBuffers& protocol_buffers) {
   if constexpr (PROTOCOL == Protocol::simple_write ||
                 PROTOCOL == Protocol::simple_read) {
     constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -121,7 +130,7 @@ DINLINE void sync(const ProtocolBuffers& protocol_buffers) {
         protocol_buffers.counters_stride_block,
         protocol_buffers.counters_stride_peer,
         protocol_buffers.counters_size_block,
-        protocol_buffers.counters_size_peer,
+        protocol_buffers.counters_size_peer, protocol_buffers.step,
         block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave,
         block_steps, protocol_buffers.steps_stride_wave,
         protocol_buffers.status_ptr, protocol_buffers.status_stride_field,

@@ -171,7 +171,7 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
     const WEIGHT_DTYPE* weight_ptr, int64_t weight_stride_n, DTYPE* output_ptr,
     int64_t output_stride_m, int64_t output_stride_n,
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
-    int64_t residual_output_stride_n, const ProtocolBuffers& protocol_buffers,
+    int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
     float eps) {
   // One phase: this rank's tiles to every rank, a sync, every rank's from
   // each, summed and normalized.
@@ -262,7 +262,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
     const WEIGHT_DTYPE* weight_ptr, int64_t weight_stride_n, DTYPE* output_ptr,
     int64_t output_stride_m, int64_t output_stride_n,
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
-    int64_t residual_output_stride_n, const ProtocolBuffers& protocol_buffers,
+    int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
     int rank, float eps) {
   // A row's columns are WORLD shares, share w rank w's. Two phases, each a
   // sync: the reduce-scatter (share w's chunks to rank w, this rank's from
@@ -433,7 +433,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
-        int residual_output_size_n, const ProtocolBuffers protocol_buffers,
+        int residual_output_size_n, ProtocolBuffers protocol_buffers,
         float eps) {
   // Every stage synchronizes in send and recv, on simple_write or
   // simple_read.

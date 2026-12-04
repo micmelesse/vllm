@@ -1717,8 +1717,8 @@ DINLINE void recv_simple_read(
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
           bool TAIL = false, bool ZERO_COPY = false, typename OUTPUT>
-DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
-                  int rows, int cols, int64_t place, int k, OUTPUT& output) {
+DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
+                  int cols, int64_t place, int k, OUTPUT& output) {
   // `place` is the tile's first element in the tensor it is of, flat over its
   // sizes: a ZERO_COPY tile is read there, from each writer's registered input
   // (ProtocolBuffers' inputs), in place of an inbox's row, and no step names
@@ -1768,9 +1768,17 @@ DINLINE void recv(const ProtocolBuffers& protocol_buffers, int input_rank,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  if constexpr (!ZERO_COPY)
+  if constexpr (kSimple && !ZERO_COPY) {
+    // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
+    // from the wave's slot once a launch, then sync's.
+    if (protocol_buffers.step == 0)
+      protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                     __MEMORY_SCOPE_SYSTEM);
+    step[0][0][0] = static_cast<int32_t>(protocol_buffers.step);
+  } else if constexpr (!ZERO_COPY) {
     step[0][0][0] = static_cast<int32_t>(__scoped_atomic_load_n(
         step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  }
   Connection* const connection = &step;
   if constexpr (kSimple && !ZERO_COPY) {
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;

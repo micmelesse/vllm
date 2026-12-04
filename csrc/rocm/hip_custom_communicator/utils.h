@@ -104,40 +104,20 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
   return ProtocolBuffers{
-      s.rank,
-      inbox_ptr_array,
-      s.world,
-      stride_slot,
-      stride_m,
-      int64_t{1},
-      s.world,
-      static_cast<int>(size_m),
-      static_cast<int>(size_n),
-      inputs_ptr_array,
-      inputs_ptr_array == nullptr ? 0 : s.world,
-      inputs_stride_m,
-      inputs_stride_n,
-      static_cast<int>(inputs_size_m),
-      static_cast<int>(inputs_size_n),
-      counters_ptr_array,
-      s.world,
-      m.max_blocks * s.world,
-      int64_t{s.world},
-      int64_t{1},
-      static_cast<int>(m.max_blocks),
-      s.world,
-      steps,
-      int64_t{kStepWaves},
-      int64_t{1},
-      static_cast<int>(s.step_blocks),
-      kStepWaves,
-      s.status_device,
-      int64_t{1},
-      kStatusFields,
-      s.timeout_ticks,
+      s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
+      s.world, static_cast<int>(size_m), static_cast<int>(size_n),
+      inputs_ptr_array, inputs_ptr_array == nullptr ? 0 : s.world,
+      inputs_stride_m, inputs_stride_n, static_cast<int>(inputs_size_m),
+      static_cast<int>(inputs_size_n), counters_ptr_array, s.world,
+      m.max_blocks * s.world, int64_t{s.world}, int64_t{1},
+      static_cast<int>(m.max_blocks), s.world, steps, int64_t{kStepWaves},
+      int64_t{1}, static_cast<int>(s.step_blocks), kStepWaves, s.status_device,
+      int64_t{1}, kStatusFields, s.timeout_ticks,
       protocol == Protocol::simple_write || protocol == Protocol::simple_read
           ? static_cast<int>(tiles_a_phase)
-          : 1};
+          : 1,
+      // The phase's step: none until the kernel reads it.
+      0u};
 }
 
 }  // namespace hip_custom_communicator::internal

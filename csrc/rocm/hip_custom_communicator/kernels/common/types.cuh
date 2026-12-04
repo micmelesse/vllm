@@ -200,6 +200,14 @@ struct ProtocolBuffers {
   uint64_t timeout_ticks;
   // How many of a block's tiles a phase holds (sync), the host's layout.
   int tiles_a_phase;
+  // THE PHASE, the Simple protocols' own (the host leaves it 0): this wave's
+  // step, held in a register from the launch's first send, recv or sync,
+  // which reads it from the wave's slot (STEPS), and advanced by each sync,
+  // which writes the slot as well; so a send or recv places its tile from a
+  // register, and nothing it places from changes within a phase. The
+  // kernel's argument is the block's copy, which the primitives keep; the
+  // stages hand it on unread.
+  uint32_t step;
 };
 
 namespace internal {
