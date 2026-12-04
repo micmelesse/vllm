@@ -103,6 +103,8 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                                         : m.simple_write_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
+  const bool simple =
+      protocol == Protocol::simple_write || protocol == Protocol::simple_read;
   return ProtocolBuffers{
       s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
       s.world, static_cast<int>(size_m), static_cast<int>(size_n),
@@ -113,9 +115,8 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       static_cast<int>(m.max_blocks), s.world, steps, int64_t{kStepWaves},
       int64_t{1}, static_cast<int>(s.step_blocks), kStepWaves, s.status_device,
       int64_t{1}, kStatusFields, s.timeout_ticks,
-      protocol == Protocol::simple_write || protocol == Protocol::simple_read
-          ? static_cast<int>(tiles_a_phase)
-          : 1,
+      simple ? static_cast<int>(tiles_a_phase) : 1,
+      simple ? static_cast<int>(rows / blocks) : 0,
       // The phase's step: none until the kernel reads it.
       0u};
 }

@@ -198,8 +198,11 @@ struct ProtocolBuffers {
   int64_t status_stride_field;
   int status_size_field;
   uint64_t timeout_ticks;
-  // How many of a block's tiles a phase holds (sync), the host's layout.
+  // How many of a block's tiles a phase holds (sync), and the Simple
+  // protocols' rows a block in a bank (a block's tiles of a phase), the
+  // host's layout.
   int tiles_a_phase;
+  int rows_a_block;
   // THE PHASE, the Simple protocols' own (the host leaves it 0): this wave's
   // step, held in a register from the launch's first send, recv or sync,
   // which reads it from the wave's slot (STEPS), and advanced by each sync,

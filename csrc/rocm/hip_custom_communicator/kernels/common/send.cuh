@@ -1110,8 +1110,10 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
     const uint32_t next = last == kLastStep ? 3u : last + 1u;
     const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = bank_rows / static_cast<int>(gridDim.x);
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (k + 1) * tile_rows > rows_a_block)
+    const int rows_a_block = protocol_buffers.rows_a_block;
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        ((k + 1) * tile_rows > rows_a_block ||
+         rows_a_block * static_cast<int>(gridDim.x) > bank_rows))
       internal::check_failed();
     offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
              static_cast<int>(blockIdx.x) * rows_a_block + k * tile_rows;
