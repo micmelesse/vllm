@@ -113,6 +113,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL,
           bool STARTED = false>
 DINLINE void sync(ProtocolBuffers& protocol_buffers) {
+  const ProtocolBuffers& layout = *protocol_buffers.layout;
   if constexpr (PROTOCOL == Protocol::simple_write ||
                 PROTOCOL == Protocol::simple_read) {
     constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -121,24 +122,19 @@ DINLINE void sync(ProtocolBuffers& protocol_buffers) {
     const int wave = __builtin_amdgcn_readfirstlane(
         static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-         protocol_buffers.steps_size_wave != kStepWaves))
+        (static_cast<int>(blockIdx.x) >= layout.steps_size_block ||
+         layout.steps_size_wave != kStepWaves))
       internal::check_failed();
     uint32_t* const block_steps =
-        protocol_buffers.steps_ptr +
-        int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
+        layout.steps_ptr + int64_t{blockIdx.x} * layout.steps_stride_block;
     internal::sync_simple<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, STARTED>(
-        protocol_buffers.rank, protocol_buffers.counters_ptr_array,
-        protocol_buffers.counters_ptr_array_size,
-        protocol_buffers.counters_stride_kind,
-        protocol_buffers.counters_stride_block,
-        protocol_buffers.counters_stride_peer,
-        protocol_buffers.counters_size_block,
-        protocol_buffers.counters_size_peer, protocol_buffers.step,
-        block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave,
-        block_steps, protocol_buffers.steps_stride_wave,
-        protocol_buffers.status_ptr, protocol_buffers.status_stride_field,
-        protocol_buffers.status_size_field, protocol_buffers.timeout_ticks);
+        layout.rank, layout.counters_ptr_array, layout.counters_ptr_array_size,
+        layout.counters_stride_kind, layout.counters_stride_block,
+        layout.counters_stride_peer, layout.counters_size_block,
+        layout.counters_size_peer, protocol_buffers.step,
+        block_steps + int64_t{wave} * layout.steps_stride_wave, block_steps,
+        layout.steps_stride_wave, layout.status_ptr, layout.status_stride_field,
+        layout.status_size_field, layout.timeout_ticks);
   }
 }
 

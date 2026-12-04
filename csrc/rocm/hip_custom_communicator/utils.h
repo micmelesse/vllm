@@ -118,7 +118,9 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       simple ? static_cast<int>(tiles_a_phase) : 1,
       simple ? static_cast<int>(rows / blocks) : 0,
       // The phase's step: none until the kernel reads it.
-      0u};
+      0u,
+      // The kernel sets the layout to its own argument.
+      nullptr};
 }
 
 }  // namespace hip_custom_communicator::internal

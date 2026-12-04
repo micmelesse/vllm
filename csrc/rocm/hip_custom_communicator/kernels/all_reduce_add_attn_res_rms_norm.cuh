@@ -392,8 +392,11 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* __restrict__ block_output_ptr, int64_t block_output_stride_m,
         int64_t block_output_stride_n, int block_output_size_m,
-        int block_output_size_n, ProtocolBuffers protocol_buffers,
+        int block_output_size_n, const ProtocolBuffers protocol_buffers_arg,
         int num_blocks, float eps, float output_eps) {
+  // EXPERIMENT lean-state: the block's copy, its layout the argument itself.
+  ProtocolBuffers protocol_buffers = protocol_buffers_arg;
+  protocol_buffers.layout = &protocol_buffers_arg;
   // Every stage synchronizes in send and recv, on simple_write or
   // simple_read.
   static_assert(

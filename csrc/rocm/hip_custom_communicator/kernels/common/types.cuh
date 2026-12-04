@@ -215,6 +215,11 @@ struct ProtocolBuffers {
   // kernel's argument is the block's copy, which the primitives keep; the
   // stages hand it on unread.
   uint32_t step;
+  // EXPERIMENT lean-state (timing): the kernel's own argument, read-only in
+  // its kernarg segment, set by the kernel entry; send, recv and sync read
+  // every field but `step` through it, so the block's copy keeps only what
+  // the stage reads and the step live.
+  const ProtocolBuffers* layout;
 };
 
 namespace internal {

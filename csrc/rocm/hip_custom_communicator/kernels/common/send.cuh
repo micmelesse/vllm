@@ -1051,6 +1051,7 @@ template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
 DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
                   int output_rank, int output_rank_count, int rows, int cols,
                   int64_t place, int k) {
+  const ProtocolBuffers& layout = *protocol_buffers.layout;
   // This rank's slot, and the rows of it the tile is: ll's and lamport's the
   // block's own (a tile's TILE_M from the block's first, a flat walk's one),
   // the Simple protocols' the block's k-th tile of the phase, in the next
@@ -1058,25 +1059,25 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   // them, `rows` exist, of `cols` columns. `place` is the tile's first element
   // in the tensor it is of, flat over its sizes, where a ZERO_COPY tile is
   // read (recv); a ZERO_COPY send writes nothing, so no slot or step names it.
-  const int output_slot = protocol_buffers.rank;
+  const int output_slot = layout.rank;
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
-  char* const* const output_ptr_array = protocol_buffers.inbox_ptr_array;
-  const int output_ptr_array_size = protocol_buffers.inbox_ptr_array_size;
-  const int64_t output_stride_slot = protocol_buffers.inbox_stride_slot,
-                output_stride_m = protocol_buffers.inbox_stride_m,
-                output_stride_n = protocol_buffers.inbox_stride_n;
+  char* const* const output_ptr_array = layout.inbox_ptr_array;
+  const int output_ptr_array_size = layout.inbox_ptr_array_size;
+  const int64_t output_stride_slot = layout.inbox_stride_slot,
+                output_stride_m = layout.inbox_stride_m,
+                output_stride_n = layout.inbox_stride_n;
   // An INT4 group walk's rows are every slot's: its scales follow them all.
   constexpr bool kGroups =
       LAYOUT == Layout::group_run || LAYOUT == Layout::group_flat;
-  const int output_size_slot = protocol_buffers.inbox_size_slot,
-            output_size_m = kGroups ? protocol_buffers.inbox_size_slot *
-                                          protocol_buffers.inbox_size_m
-                                    : protocol_buffers.inbox_size_m,
-            output_size_n = protocol_buffers.inbox_size_n;
+  const int output_size_slot = layout.inbox_size_slot,
+            output_size_m = kGroups
+                                ? layout.inbox_size_slot * layout.inbox_size_m
+                                : layout.inbox_size_m,
+            output_size_n = layout.inbox_size_n;
   // This wave's step (STEPS), as the leaves take it.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
@@ -1084,14 +1085,13 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= layout.steps_size_block ||
+       layout.steps_size_wave != kStepWaves))
     internal::check_failed();
   uint32_t* const block_steps =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
+      layout.steps_ptr + int64_t{blockIdx.x} * layout.steps_stride_block;
   uint32_t* const step_at =
-      block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
+      block_steps + int64_t{wave} * layout.steps_stride_wave;
   Connection step{};
   if constexpr (kSimple && !ZERO_COPY) {
     // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
@@ -1108,9 +1108,9 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   if constexpr (kSimple && !ZERO_COPY) {
     const uint32_t last = static_cast<uint32_t>(step[0][0][0]);
     const uint32_t next = last == kLastStep ? 3u : last + 1u;
-    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
+    const int bank_rows = layout.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = protocol_buffers.rows_a_block;
+    const int rows_a_block = layout.rows_a_block;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         ((k + 1) * tile_rows > rows_a_block ||
          rows_a_block * static_cast<int>(gridDim.x) > bank_rows))

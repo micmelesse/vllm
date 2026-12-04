@@ -1657,6 +1657,7 @@ template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool TAIL = false, bool ZERO_COPY = false, typename OUTPUT>
 DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
                   int cols, int64_t place, int k, OUTPUT& output) {
+  const ProtocolBuffers& layout = *protocol_buffers.layout;
   // `place` is the tile's first element in the tensor it is of, flat over its
   // sizes: a ZERO_COPY tile is read there, from each writer's registered input
   // (ProtocolBuffers' inputs), in place of an inbox's row, and no step names
@@ -1667,29 +1668,29 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
   // walk's one), the Simple protocols' the block's k-th tile of the phase, in
   // the step's bank (sync); ll and lamport have a tile a block a phase (k 0).
   // Of them, `rows` exist, of `cols` columns.
-  const int self = protocol_buffers.rank;
+  const int self = layout.rank;
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
-  char* const* const input_ptr_array = protocol_buffers.inbox_ptr_array;
-  const int input_ptr_array_size = protocol_buffers.inbox_ptr_array_size;
-  const int64_t input_stride_slot = protocol_buffers.inbox_stride_slot,
-                input_stride_m = protocol_buffers.inbox_stride_m,
-                input_stride_n = protocol_buffers.inbox_stride_n;
+  char* const* const input_ptr_array = layout.inbox_ptr_array;
+  const int input_ptr_array_size = layout.inbox_ptr_array_size;
+  const int64_t input_stride_slot = layout.inbox_stride_slot,
+                input_stride_m = layout.inbox_stride_m,
+                input_stride_n = layout.inbox_stride_n;
   // An INT4 group walk's rows are every slot's: its scales follow them all.
   constexpr bool kGroups =
       LAYOUT == Layout::group_run || LAYOUT == Layout::group_flat;
-  const int input_size_slot = protocol_buffers.inbox_size_slot,
-            input_size_m = kGroups ? protocol_buffers.inbox_size_slot *
-                                         protocol_buffers.inbox_size_m
-                                   : protocol_buffers.inbox_size_m,
-            input_size_n = protocol_buffers.inbox_size_n;
-  uint32_t* const status_ptr = protocol_buffers.status_ptr;
-  const int64_t status_stride_field = protocol_buffers.status_stride_field;
-  const int status_size_field = protocol_buffers.status_size_field;
-  const uint64_t timeout_ticks = protocol_buffers.timeout_ticks;
+  const int input_size_slot = layout.inbox_size_slot,
+            input_size_m = kGroups
+                               ? layout.inbox_size_slot * layout.inbox_size_m
+                               : layout.inbox_size_m,
+            input_size_n = layout.inbox_size_n;
+  uint32_t* const status_ptr = layout.status_ptr;
+  const int64_t status_stride_field = layout.status_stride_field;
+  const int status_size_field = layout.status_size_field;
+  const uint64_t timeout_ticks = layout.timeout_ticks;
   // This wave's step (STEPS), as the leaves take it.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
@@ -1697,14 +1698,13 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= layout.steps_size_block ||
+       layout.steps_size_wave != kStepWaves))
     internal::check_failed();
   uint32_t* const block_steps =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
+      layout.steps_ptr + int64_t{blockIdx.x} * layout.steps_stride_block;
   uint32_t* const step_at =
-      block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
+      block_steps + int64_t{wave} * layout.steps_stride_wave;
   Connection step{};
   if constexpr (kSimple && !ZERO_COPY) {
     // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
@@ -1719,9 +1719,9 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
   }
   Connection* const connection = &step;
   if constexpr (kSimple && !ZERO_COPY) {
-    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
+    const int bank_rows = layout.inbox_size_m / kSimpleBanks;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = protocol_buffers.rows_a_block;
+    const int rows_a_block = layout.rows_a_block;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         ((k + 1) * tile_rows > rows_a_block ||
          rows_a_block * static_cast<int>(gridDim.x) > bank_rows))
@@ -1755,10 +1755,9 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
         input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
-        row_step, protocol_buffers.inputs_ptr_array,
-        protocol_buffers.inputs_ptr_array_size,
-        protocol_buffers.inputs_stride_m, protocol_buffers.inputs_stride_n,
-        protocol_buffers.inputs_size_m, protocol_buffers.inputs_size_n, place);
+        row_step, layout.inputs_ptr_array, layout.inputs_ptr_array_size,
+        layout.inputs_stride_m, layout.inputs_stride_n, layout.inputs_size_m,
+        layout.inputs_size_n, place);
   } else {
     internal::recv_lamport<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                            QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
@@ -1779,8 +1778,8 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
       const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
       if (wave == 0 && lane >= kWaves && lane < kStepWaves)
         __scoped_atomic_store_n(
-            block_steps + int64_t{lane} * protocol_buffers.steps_stride_wave,
-            advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            block_steps + int64_t{lane} * layout.steps_stride_wave, advanced,
+            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     }
   }
 }
