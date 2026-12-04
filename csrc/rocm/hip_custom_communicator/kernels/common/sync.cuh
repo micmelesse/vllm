@@ -43,8 +43,9 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   // The block's stores and loads landed, then the step to each peer, a lane a
   // peer. The inboxes are uncached, so a store that landed is in memory: the
   // post needs no release (an L2 writeback a sync a block).
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  if constexpr (kWaves > 1) __syncthreads();
+  // EXPERIMENT (timing only, unsafe): no drain of the block's stores, no
+  // fence, a bare barrier.
+  if constexpr (kWaves > 1) __builtin_amdgcn_s_barrier();
   if (tid < WORLD) {
     uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
         counters_ptr_array, counters_ptr_array_size, tid);
@@ -80,9 +81,8 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                 next, waited);
       __builtin_amdgcn_endpgm();
     }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
-  if constexpr (kWaves > 1) __syncthreads();
+  if constexpr (kWaves > 1) __builtin_amdgcn_s_barrier();
   // This wave's step, and wave 0 the slots of the waves the block does not
   // have (STEPS).
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
