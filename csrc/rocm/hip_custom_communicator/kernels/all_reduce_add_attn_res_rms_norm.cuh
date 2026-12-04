@@ -396,11 +396,11 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, ProtocolBuffers protocol_buffers,
         int num_blocks, float eps, float output_eps) {
-  // Every stage synchronizes in send and recv, on simple_write or
-  // simple_read.
+  // Every stage synchronizes in send and recv, on simple_push or
+  // simple_pull.
   static_assert(
-      PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read,
-      "the fused add_attn_res_rms_norm is simple_write or simple_read");
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
+      "the fused add_attn_res_rms_norm is simple_push or simple_pull");
   if constexpr (ALGORITHM == AllReduceAddAttnResRmsNormAlgorithm::one_shot)
     all_reduce_add_attn_res_rms_norm_one_shot<
         PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X,

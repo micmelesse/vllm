@@ -32,8 +32,8 @@ PROTOCOLS = {
     "simple": "Protocol::simple",
     "ll": "Protocol::ll",
     "lamport": "Protocol::lamport",
-    "simple_write": "Protocol::simple_write",
-    "simple_read": "Protocol::simple_read",
+    "simple_push": "Protocol::simple_push",
+    "simple_pull": "Protocol::simple_pull",
 }
 ALGORITHM_ENUMS = {
     "all_reduce": "AllReduceAlgorithm",
@@ -194,7 +194,7 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                     )
                 if build.block_z != 1:
                     raise SystemExit(f"{path}: {arch}: {build}: no block_z")
-                # simple_write and simple_read are the exact one-shot's and
+                # simple_push and simple_pull are the exact one-shot's and
                 # two-shot's so far and the fused norms' one-shots and columns
                 # two-shots, one row of whole waves.
                 moved = {
@@ -214,7 +214,7 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                     ("all_reduce_add_rms_norm", "two_shot"),
                     ("all_reduce_add_attn_res_rms_norm", "two_shot"),
                 }
-                if build.protocol in ("simple_write", "simple_read") and (
+                if build.protocol in ("simple_push", "simple_pull") and (
                     build.algorithm not in moved.get(build.kernel, ())
                     or (
                         build.quantization != "exact"
@@ -240,14 +240,14 @@ def instances(build: Build) -> list[Instance]:
     plain = build.kernel == "all_reduce"
     tails = ((True, True), (False, True)) if int4 else ((False, int4),)
     residuals = (True, False) if "residual" in params else (False,)
-    # A simple_read exact two-shot reads its peers' registered inputs where
+    # A simple_pull exact two-shot reads its peers' registered inputs where
     # they are when captured (ZERO_COPY), so it has a zero-copy twin; the
     # host picks it, the table does not (nothing tuned differs).
     zero_copies = (
         (False, True)
         if plain
         and two_shot
-        and build.protocol == "simple_read"
+        and build.protocol == "simple_pull"
         and build.quantization == "exact"
         else (False,)
     )

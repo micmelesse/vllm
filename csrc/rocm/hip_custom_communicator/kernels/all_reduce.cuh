@@ -119,8 +119,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int64_t output_stride_n,
                                  ProtocolBuffers& protocol_buffers, int rank) {
   static_assert(
-      PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read,
-      "the two-shot is simple_write or simple_read");
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
+      "the two-shot is simple_push or simple_pull");
   const int grid = static_cast<int>(gridDim.x);
   // Two phases, each a sync: the reduce-scatter (slice w's chunks to rank w,
   // this rank's chunks from every rank, summed) and the all-gather (the sums

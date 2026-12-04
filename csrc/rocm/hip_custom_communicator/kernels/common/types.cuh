@@ -148,10 +148,10 @@ typedef __attribute__((address_space(1))) __fp16 global_f16;
 enum class Layout { tile, run, flat, group_run, group_flat, block };
 
 // How a receiver knows a peer's data has arrived. ll: a flag in every line,
-// half the line payload. lamport: the data, its sentinel gone. simple_write:
-// the data in the receiver's inbox, then a counter (COUNTERS). simple_read:
+// half the line payload. lamport: the data, its sentinel gone. simple_push:
+// the data in the receiver's inbox, then a counter (COUNTERS). simple_pull:
 // the data in the sender's own inbox, then a counter; the receiver loads it.
-enum class Protocol { ll, lamport, simple_write, simple_read };
+enum class Protocol { ll, lamport, simple_push, simple_pull };
 
 // The elements a thread packs per access in the one-shot's tile. An LL line is
 // half data, so exact LL packs no wider than a line's payload; Lamport's is all
@@ -167,7 +167,7 @@ constexpr int kTilePackElems =
 // each rank's buffer of that protocol after its inbox, polled where they live.
 // A block's tail[peer] is the last round peer sent it; its head[peer] the last
 // round peer read from it. A round is a tile, named by the block's step.
-// simple_write and simple_read each have their own; no protocol touches
+// simple_push and simple_pull each have their own; no protocol touches
 // another's.
 enum class Counter : int { tail, head };
 

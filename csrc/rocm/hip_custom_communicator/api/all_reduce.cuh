@@ -62,10 +62,10 @@ ErrorCode hip_custom_communicator_all_reduce(
     protocol = Protocol::ll;
   else if (protocol_name == "lamport")
     protocol = Protocol::lamport;
-  else if (protocol_name == "simple_write")
-    protocol = Protocol::simple_write;
-  else if (protocol_name == "simple_read")
-    protocol = Protocol::simple_read;
+  else if (protocol_name == "simple_push")
+    protocol = Protocol::simple_push;
+  else if (protocol_name == "simple_pull")
+    protocol = Protocol::simple_pull;
   else
     return error_code(Error::no_such_protocol);
   if (quantization_name != "exact" && quantization_name != "int4")
@@ -119,12 +119,12 @@ ErrorCode hip_custom_communicator_all_reduce(
 
   // The message a block sends a round, in elements: the two-shot's chunk
   // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
-  if (two_shot && protocol != Protocol::simple_write &&
-      protocol != Protocol::simple_read)
+  if (two_shot && protocol != Protocol::simple_push &&
+      protocol != Protocol::simple_pull)
     return error_code(Error::not_built);
   const int64_t elems = pack_bytes / e;
   const bool simple_protocol =
-      protocol == Protocol::simple_write || protocol == Protocol::simple_read;
+      protocol == Protocol::simple_push || protocol == Protocol::simple_pull;
   const int64_t row_elems =
       two_shot ? (quantize_int4 ? block_x / s.world * kInt4Group
                                 : (tile_n + elems - 1) / elems * elems)
@@ -161,7 +161,7 @@ ErrorCode hip_custom_communicator_all_reduce(
                           e * int64_t{grid_x} * tile_rows);
     tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
   }
-  // A captured simple_read exact two-shot is zero-copy, its build's ZERO_COPY
+  // A captured simple_pull exact two-shot is zero-copy, its build's ZERO_COPY
   // twin: its input takes the next slot of the input tables (InputTables),
   // which the launch reads and register_graph fills after the capture, and the
   // peers read it there. An eager call has no registered input, so it copies
@@ -170,7 +170,7 @@ ErrorCode hip_custom_communicator_all_reduce(
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return error_code(Error::hip_failed);
   const bool zero_copy = capture == hipStreamCaptureStatusActive && two_shot &&
-                         protocol == Protocol::simple_read && !quantize_int4;
+                         protocol == Protocol::simple_pull && !quantize_int4;
   InputTables& tables = s.input_tables;
   if (zero_copy && tables.next_slot >= tables.slots)
     return error_code(Error::tables_full);

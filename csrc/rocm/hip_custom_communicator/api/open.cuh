@@ -146,9 +146,9 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   const int64_t ptr_array_bytes = world * int64_t{sizeof(char*)};
   allocate(symmetric.unfenced, symmetric.unfenced_bytes, true);
   allocate(symmetric.lamport, symmetric.lamport_bytes, true);
-  allocate(symmetric.simple_write,
+  allocate(symmetric.simple_push,
            symmetric.inbox_bytes + symmetric.counters_bytes, true);
-  allocate(symmetric.simple_read,
+  allocate(symmetric.simple_pull,
            symmetric.inbox_bytes + symmetric.counters_bytes, true);
   made = made &&
          hipMemset(symmetric.lamport, kLamportEmpty & 0xff,
@@ -161,16 +161,16 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG)
     made =
         made &&
-        hipMemset(symmetric.simple_write, 0xff,
+        hipMemset(symmetric.simple_push, 0xff,
                   static_cast<size_t>(symmetric.inbox_bytes)) == hipSuccess &&
-        hipMemset(symmetric.simple_read, 0xff,
+        hipMemset(symmetric.simple_pull, 0xff,
                   static_cast<size_t>(symmetric.inbox_bytes)) == hipSuccess;
-  allocate(symmetric.simple_write_counters_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_read_counters_ptr_array, ptr_array_bytes, false);
+  allocate(symmetric.simple_push_counters_ptr_array, ptr_array_bytes, false);
+  allocate(symmetric.simple_pull_counters_ptr_array, ptr_array_bytes, false);
   allocate(symmetric.unfenced_ptr_array, ptr_array_bytes, false);
   allocate(symmetric.lamport_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_write_inbox_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_read_inbox_ptr_array, ptr_array_bytes, false);
+  allocate(symmetric.simple_push_inbox_ptr_array, ptr_array_bytes, false);
+  allocate(symmetric.simple_pull_inbox_ptr_array, ptr_array_bytes, false);
   allocate(s->steps,
            4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
@@ -181,7 +181,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   constexpr size_t kHandleBytes = sizeof(hipIpcMemHandle_t);
   std::string mine(reinterpret_cast<const char*>(&uuid), sizeof(uuid));
   char* const own[kRegions] = {symmetric.unfenced, symmetric.lamport,
-                               symmetric.simple_write, symmetric.simple_read};
+                               symmetric.simple_push, symmetric.simple_pull};
   for (char* region : own) {
     hipIpcMemHandle_t h{};
     made = made && hipIpcGetMemHandle(&h, region) == hipSuccess;
@@ -217,8 +217,8 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
     }
   const void* const arrays[kRegions] = {symmetric.unfenced_ptr_array,
                                         symmetric.lamport_ptr_array,
-                                        symmetric.simple_write_inbox_ptr_array,
-                                        symmetric.simple_read_inbox_ptr_array};
+                                        symmetric.simple_push_inbox_ptr_array,
+                                        symmetric.simple_pull_inbox_ptr_array};
   for (int region = 0; region < kRegions && !failed; ++region) {
     std::vector<char*> addresses(world);
     for (int r = 0; r < world && !failed; ++r) {
@@ -246,8 +246,8 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
     if (!failed && region >= 2) {
       // A Simple protocol's counters, after its inbox in each rank's buffer.
       uint32_t* const* const table =
-          region == 2 ? symmetric.simple_write_counters_ptr_array
-                      : symmetric.simple_read_counters_ptr_array;
+          region == 2 ? symmetric.simple_push_counters_ptr_array
+                      : symmetric.simple_pull_counters_ptr_array;
       std::vector<uint32_t*> counters(world);
       for (int r = 0; r < world; ++r)
         counters[r] =
@@ -277,7 +277,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
 
 // For the tests: views of the state the protocols keep from launch to launch,
 // this rank's Lamport inbox (bytes), the steps ([protocol][block][wave],
-// STEPS), simple_write's counters and simple_read's (each [tail, head][block]
+// STEPS), simple_push's counters and simple_pull's (each [tail, head][block]
 // [peer], COUNTERS) and the status record (StatusField), so a test
 // can check what every launch must leave: the inbox all the sentinel, every
 // slot of a block at one step and the steps equal on every rank, every counter
@@ -294,10 +294,10 @@ std::vector<torch::Tensor> hip_custom_communicator_inspect(int64_t state) {
                        on.dtype(torch::kUInt8)),
       torch::from_blob(s.steps, {4, s.step_blocks, int64_t{kStepWaves}},
                        on.dtype(torch::kInt32)),
-      torch::from_blob(s.symmetric.simple_write + s.symmetric.inbox_bytes,
+      torch::from_blob(s.symmetric.simple_push + s.symmetric.inbox_bytes,
                        {2, s.symmetric.max_blocks, int64_t{s.world}},
                        on.dtype(torch::kInt32)),
-      torch::from_blob(s.symmetric.simple_read + s.symmetric.inbox_bytes,
+      torch::from_blob(s.symmetric.simple_pull + s.symmetric.inbox_bytes,
                        {2, s.symmetric.max_blocks, int64_t{s.world}},
                        on.dtype(torch::kInt32)),
       torch::from_blob(s.status_device, {int64_t{kStatusFields}},

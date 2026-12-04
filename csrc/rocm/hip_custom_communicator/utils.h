@@ -94,17 +94,17 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     size_m = kSimpleBanks * rows, size_n = row_elems;
   }
   char* const* const inbox_ptr_array =
-      protocol == Protocol::ll             ? m.unfenced_ptr_array
-      : protocol == Protocol::lamport      ? m.lamport_ptr_array
-      : protocol == Protocol::simple_write ? m.simple_write_inbox_ptr_array
-                                           : m.simple_read_inbox_ptr_array;
+      protocol == Protocol::ll            ? m.unfenced_ptr_array
+      : protocol == Protocol::lamport     ? m.lamport_ptr_array
+      : protocol == Protocol::simple_push ? m.simple_push_inbox_ptr_array
+                                          : m.simple_pull_inbox_ptr_array;
   uint32_t* const* const counters_ptr_array =
-      protocol == Protocol::simple_read ? m.simple_read_counters_ptr_array
-                                        : m.simple_write_counters_ptr_array;
+      protocol == Protocol::simple_pull ? m.simple_pull_counters_ptr_array
+                                        : m.simple_push_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
   const bool simple =
-      protocol == Protocol::simple_write || protocol == Protocol::simple_read;
+      protocol == Protocol::simple_push || protocol == Protocol::simple_pull;
   return ProtocolBuffers{
       s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
       s.world, static_cast<int>(size_m), static_cast<int>(size_n),

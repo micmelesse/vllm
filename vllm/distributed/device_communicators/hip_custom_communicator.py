@@ -44,7 +44,7 @@ Quantization = Literal["exact", "int4"]
 
 _QUANTIZATIONS: tuple[Quantization, ...] = ("exact", "int4")
 
-Protocol = Literal["ll", "lamport", "simple_write", "simple_read"]
+Protocol = Literal["ll", "lamport", "simple_push", "simple_pull"]
 
 
 AllReduceAlgorithm = Literal[

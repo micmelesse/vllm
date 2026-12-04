@@ -109,8 +109,8 @@ def _int4_sum(xs, config):
 
 
 def _inspect(comm):
-    """This rank's Lamport inbox, the protocols' steps, simple_write's and
-    simple_read's counters and the status record, as views. Module-level, so
+    """This rank's Lamport inbox, the protocols' steps, simple_push's and
+    simple_pull's counters and the status record, as views. Module-level, so
     ray ships the test's body without torch.ops."""
     return torch.ops._rocm_C.hip_custom_communicator_inspect(comm.state.handle)
 
@@ -148,7 +148,7 @@ def _check_state(comm, group, where):
     for r, other in enumerate(got):
         assert torch.equal(other, got[0]), (where, "steps differ on rank", r)
     blocks = steps.shape[1]
-    for t, protocol in enumerate(("simple_write", "simple_read")):
+    for t, protocol in enumerate(("simple_push", "simple_pull")):
         step = steps[2 + t][:, :1].expand(blocks, counters.shape[3])
         # sync posts the step to tail; head is unused.
         for k, kind in enumerate(("tail",)):
@@ -227,8 +227,8 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_one_shot_every_build(monkeypatch, tp_size, quantization):
-    """Every one-shot the table builds on LL, Lamport, simple_write and
-    simple_read, picked or not (rows of threads too), at a grid where a block
+    """Every one-shot the table builds on LL, Lamport, simple_push and
+    simple_pull, picked or not (rows of threads too), at a grid where a block
     pushes several tiles and one where it pushes one: right, the same bits as
     every other build at the shape, and after each call the state kept from
     launch to launch as every launch must leave it (_check_state)."""
@@ -241,7 +241,7 @@ def test_one_shot_every_build(monkeypatch, tp_size, quantization):
             if (
                 c.kernel == "all_reduce"
                 and c.algorithm == "one_shot"
-                and c.protocol in ("ll", "lamport", "simple_write", "simple_read")
+                and c.protocol in ("ll", "lamport", "simple_push", "simple_pull")
                 and c.quantization == q
             ):
                 builds.setdefault(
@@ -613,9 +613,9 @@ def test_hip_custom_communicator_capture(monkeypatch, tp_size, quantization):
 def test_all_reduce_capture(monkeypatch, tp_size, quantization):
     """Many graphs captured on one communicator each replay to the eager call's
     answer, bit for bit, and to the sum. The all-reduce on its own: its captured
-    launches can be zero-copy (a simple_read exact two-shot reads its peers'
+    launches can be zero-copy (a simple_pull exact two-shot reads its peers'
     registered inputs, InputTables), its eager ones never. At each shape the
-    tuned pick and the simple_read two-shot forced; shapes repeated, and every
+    tuned pick and the simple_pull two-shot forced; shapes repeated, and every
     other graph freed with its inputs after its replays, so the caching
     allocator hands a later capture an earlier one's addresses while the kept
     graphs hold theirs; one input twice in a graph. Every graph replays on new
@@ -632,7 +632,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
         seed = captured = 0
         for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
             forced = comm.kernel_config(
-                "all_reduce", "two_shot", "simple_read", rows, HIDDEN, q
+                "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, q
             )
             for config in [None, *([forced] if forced is not None else [])]:
                 used = config or comm.tuned("all_reduce", rows, HIDDEN, None)

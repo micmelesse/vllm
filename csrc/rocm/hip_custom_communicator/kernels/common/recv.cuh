@@ -1,7 +1,7 @@
 #pragma once
 
 // recv: a peer's data into registers, by its protocol (recv_ll, recv_lamport,
-// recv_simple_write, recv_simple_read; recv_simple moves their data).
+// recv_simple_push, recv_simple_pull; recv_simple moves their data).
 
 #include "dequantize.cuh"
 #include "types.cuh"
@@ -910,7 +910,7 @@ DINLINE void recv_ll(PTR const* input_ptr_array, int input_ptr_array_size,
                      int status_size_field, uint64_t timeout_ticks) {
   static_assert(!ZERO_COPY,
                 "LL's reader polls the flag in the data it was sent: there is "
-                "nothing to read at the source (ZERO_COPY is simple_read's)");
+                "nothing to read at the source (ZERO_COPY is simple_pull's)");
   // A block of BLOCK_Y rows of threads, each the same tile: row y reads the
   // copies of writers input_slot + y * kRanks on, then the rows exchange them,
   // and every row ends with every writer's copy.
@@ -1167,7 +1167,7 @@ DINLINE void recv_lamport(PTR const* input_ptr_array, int input_ptr_array_size,
                           int status_size_field, uint64_t timeout_ticks) {
   static_assert(!ZERO_COPY,
                 "Lamport's reader polls the data it was sent: there is nothing "
-                "to read at the source (ZERO_COPY is simple_read's)");
+                "to read at the source (ZERO_COPY is simple_pull's)");
   // A block of BLOCK_Y rows of threads, each the same tile: row y reads the
   // copies of writers input_slot + y * kRanks on, then the rows exchange them,
   // and every row ends with every writer's copy.
@@ -1380,22 +1380,22 @@ DINLINE void recv_lamport(PTR const* input_ptr_array, int input_ptr_array_size,
   connection[0][0][0] = static_cast<int32_t>(flags[0]);
 }
 
-// A simple_write recv: each writer's round waited for (its tail), the copies
+// A simple_push recv: each writer's round waited for (its tail), the copies
 // read from this rank's staging, then each writer told (its head, COUNTERS).
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename PTR, typename OUTPUT>
-DINLINE void recv_simple_write(PTR const* input_ptr_array,
-                               int input_ptr_array_size, int input_rank,
-                               int input_slot, int64_t input_stride_slot,
-                               int64_t input_stride_m, int64_t input_stride_n,
-                               int input_size_slot, int input_size_m,
-                               int input_size_n, int clip_m, int clip_n,
-                               OUTPUT& output, int offs_m, int offs_n,
-                               int row_step) {
+DINLINE void recv_simple_push(PTR const* input_ptr_array,
+                              int input_ptr_array_size, int input_rank,
+                              int input_slot, int64_t input_stride_slot,
+                              int64_t input_stride_m, int64_t input_stride_n,
+                              int input_size_slot, int input_size_m,
+                              int input_size_n, int clip_m, int clip_n,
+                              OUTPUT& output, int offs_m, int offs_n,
+                              int row_step) {
   static_assert(!ZERO_COPY,
-                "simple_write's writer stores into this rank's memory: the "
-                "source is not here (ZERO_COPY is simple_read's)");
+                "simple_push's writer stores into this rank's memory: the "
+                "source is not here (ZERO_COPY is simple_pull's)");
   if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's input_slot its group's
     // writer; this rank is input_rank.
@@ -1417,7 +1417,7 @@ DINLINE void recv_simple_write(PTR const* input_ptr_array,
   } else {
     static_assert(
         LAYOUT == Layout::tile && !QUANTIZE_INT4 && TILE_M == 1 && BLOCK_Y == 1,
-        "a simple_write recv is an exact tile of one row, into one "
+        "a simple_push recv is an exact tile of one row, into one "
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
     static_assert(std::rank_v<OUTPUT> == 4, "a recv here is writers' copies");
@@ -1484,7 +1484,7 @@ DINLINE void recv_simple_write(PTR const* input_ptr_array,
   }
 }
 
-// A simple_read recv: each copy loaded from its writer's own inbox at this
+// A simple_pull recv: each copy loaded from its writer's own inbox at this
 // rank's slot (sync waited for it). A ZERO_COPY tile is loaded from its
 // writer's registered input instead (send wrote nothing), at the tile's
 // `place` in it, `clip_n` elements from there, in the input's layout (LAYOUT,
@@ -1493,7 +1493,7 @@ DINLINE void recv_simple_write(PTR const* input_ptr_array,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           bool BROADCAST, typename PTR, typename OUTPUT>
-DINLINE void recv_simple_read(
+DINLINE void recv_simple_pull(
     PTR const* input_ptr_array, int input_ptr_array_size, int input_rank,
     int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
     int64_t input_stride_n, int input_size_slot, int input_size_m,
@@ -1587,7 +1587,7 @@ DINLINE void recv_simple_read(
   } else {
     static_assert(
         LAYOUT == Layout::tile && !QUANTIZE_INT4 && TILE_M == 1 && BLOCK_Y == 1,
-        "a simple_read recv is an exact tile of one row, into one "
+        "a simple_pull recv is an exact tile of one row, into one "
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
     static_assert(std::rank_v<OUTPUT> == 4, "a recv here is writers' copies");
@@ -1674,7 +1674,7 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
   // Of them, `rows` exist, of `cols` columns.
   const int self = protocol_buffers.rank;
   constexpr bool kSimple =
-      PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read;
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
   int offs_m =
       static_cast<int>(blockIdx.x) * (LAYOUT == Layout::tile ? TILE_M : 1);
   // The protocol's values, as the leaves take them.
@@ -1747,15 +1747,15 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
         row_step, *connection, status_ptr, status_stride_field,
         status_size_field, timeout_ticks);
-  } else if constexpr (PROTOCOL == Protocol::simple_write) {
-    internal::recv_simple_write<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
+  } else if constexpr (PROTOCOL == Protocol::simple_push) {
+    internal::recv_simple_push<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                               QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
         input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
         row_step);
-  } else if constexpr (PROTOCOL == Protocol::simple_read) {
-    internal::recv_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+  } else if constexpr (PROTOCOL == Protocol::simple_pull) {
+    internal::recv_simple_pull<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY,
                                BROADCAST>(
         input_ptr_array, input_ptr_array_size, self, input_rank,

@@ -117,8 +117,8 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL,
           bool STARTED = false>
 DINLINE void sync(ProtocolBuffers& protocol_buffers) {
-  if constexpr (PROTOCOL == Protocol::simple_write ||
-                PROTOCOL == Protocol::simple_read) {
+  if constexpr (PROTOCOL == Protocol::simple_push ||
+                PROTOCOL == Protocol::simple_pull) {
     constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
     static_assert(kWaves >= 1 && kWaves <= kStepWaves,
                   "a block's waves have their steps");

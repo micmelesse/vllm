@@ -118,10 +118,10 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
     protocol = Protocol::ll;
   else if (protocol_name == "lamport")
     protocol = Protocol::lamport;
-  else if (protocol_name == "simple_write")
-    protocol = Protocol::simple_write;
-  else if (protocol_name == "simple_read")
-    protocol = Protocol::simple_read;
+  else if (protocol_name == "simple_push")
+    protocol = Protocol::simple_push;
+  else if (protocol_name == "simple_pull")
+    protocol = Protocol::simple_pull;
   else
     return error_code(Error::no_such_protocol);
 
@@ -231,8 +231,8 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   // The Simple protocols' columns two-shot always normalizes the row
   // chunked, from the output.
   const bool simple_two_shot =
-      (protocol == Protocol::simple_write ||
-       protocol == Protocol::simple_read) &&
+      (protocol == Protocol::simple_push ||
+       protocol == Protocol::simple_pull) &&
       algorithm == AllReduceAddAttnResRmsNormAlgorithm::two_shot;
   const int shared_memory_bytes =
       n > tile_n || simple_two_shot

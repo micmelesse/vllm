@@ -89,7 +89,7 @@ struct Instance {
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
   // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
-  // a simple_read exact two-shot, picked for a captured launch, not tuned.
+  // a simple_pull exact two-shot, picked for a captured launch, not tuned.
   bool zero_copy;
   void* kernel;
 };
@@ -150,22 +150,22 @@ struct SymmetricMemory {
   // Lamport's inbox, LL's rows but lamport_blocks of them a bank, all data;
   // its every position is the sentinel until its data arrives.
   char* lamport = nullptr;
-  // simple_write's buffer and simple_read's, one each: its inbox (Lamport's
+  // simple_push's buffer and simple_pull's, one each: its inbox (Lamport's
   // rows in one bank, inbox_bytes) then its counters (COUNTERS,
   // kernels/common/types.cuh; [tail, head][block][peer], counters_bytes).
   // A protocol owns its buffer and its steps and touches no other
   // protocol's, so any order of calls across protocols is safe.
-  char* simple_write = nullptr;
-  char* simple_read = nullptr;
+  char* simple_push = nullptr;
+  char* simple_pull = nullptr;
 
-  // Each rank's simple_write counters and its simple_read counters, in its
+  // Each rank's simple_push counters and its simple_pull counters, in its
   // buffer of that protocol.
-  uint32_t* const* simple_write_counters_ptr_array = nullptr;
-  uint32_t* const* simple_read_counters_ptr_array = nullptr;
+  uint32_t* const* simple_push_counters_ptr_array = nullptr;
+  uint32_t* const* simple_pull_counters_ptr_array = nullptr;
   char* const* unfenced_ptr_array = nullptr;
   char* const* lamport_ptr_array = nullptr;
-  char* const* simple_write_inbox_ptr_array = nullptr;
-  char* const* simple_read_inbox_ptr_array = nullptr;
+  char* const* simple_push_inbox_ptr_array = nullptr;
+  char* const* simple_pull_inbox_ptr_array = nullptr;
 
   std::vector<char*> peers;
 };
@@ -190,7 +190,7 @@ struct CommsState {
   SymmetricMemory symmetric;
 
   // The protocols' steps (STEPS, kernels/common/types.cuh): a region a
-  // protocol, at its Protocol value (LL, Lamport, simple_write, simple_read),
+  // protocol, at its Protocol value (LL, Lamport, simple_push, simple_pull),
   // step_blocks blocks of kStepWaves waves each.
   uint32_t* steps = nullptr;
   int64_t step_blocks = 0;
