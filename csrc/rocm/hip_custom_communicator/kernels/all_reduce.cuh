@@ -27,7 +27,7 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int input_size_n, DTYPE* output_ptr,
                                  int64_t output_stride_m,
                                  int64_t output_stride_n,
-                                 const ProtocolBuffers& protocol_buffers) {
+                                 ProtocolBuffers& protocol_buffers) {
   constexpr int kThreadsM = BLOCK_X % TILE_M == 0 ? TILE_M : 1;
   constexpr int kThreadsN = BLOCK_X / kThreadsM;
   constexpr int kRows = TILE_M / kThreadsM;
@@ -119,8 +119,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int input_size_n, DTYPE* output_ptr,
                                  int64_t output_stride_m,
                                  int64_t output_stride_n,
-                                 const ProtocolBuffers& protocol_buffers,
-                                 int rank) {
+                                 ProtocolBuffers& protocol_buffers, int rank) {
   static_assert(
       PROTOCOL == Protocol::simple_write || PROTOCOL == Protocol::simple_read,
       "the two-shot is simple_write or simple_read");
@@ -321,7 +320,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
                int64_t input_stride_n, int input_size_m, int input_size_n,
                DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                int64_t output_stride_n, int output_size_m, int output_size_n,
-               const ProtocolBuffers protocol_buffers) {
+               ProtocolBuffers protocol_buffers) {
   // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
   // two-shot's reduce-scatter's source; a one-shot would need a sync before it
   // returns, so it has none yet.

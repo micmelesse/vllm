@@ -91,7 +91,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
     int64_t prefix_output_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
     int64_t output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    const ProtocolBuffers& protocol_buffers, int num_blocks, float eps,
+    ProtocolBuffers& protocol_buffers, int num_blocks, float eps,
     float output_eps) {
   // One phase: this rank's tiles to every rank, a sync, every rank's from
   // each, summed and normalized.
@@ -194,8 +194,8 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     int64_t prefix_output_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
     int64_t output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    const ProtocolBuffers& protocol_buffers, int rank, int num_blocks,
-    float eps, float output_eps) {
+    ProtocolBuffers& protocol_buffers, int rank, int num_blocks, float eps,
+    float output_eps) {
   // A row's columns are WORLD shares, share w rank w's. Two phases, each a
   // sync: the reduce-scatter (share w's chunks to rank w, this rank's from
   // every rank, summed) and the all-gather (the sums to every rank, share w's
@@ -377,7 +377,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* __restrict__ block_output_ptr, int64_t block_output_stride_m,
         int64_t block_output_stride_n, int block_output_size_m,
-        int block_output_size_n, const ProtocolBuffers protocol_buffers,
+        int block_output_size_n, ProtocolBuffers protocol_buffers,
         int num_blocks, float eps, float output_eps) {
   // Every stage synchronizes in send and recv, on simple_write or
   // simple_read.
