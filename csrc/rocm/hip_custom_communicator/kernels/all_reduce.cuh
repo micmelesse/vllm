@@ -285,6 +285,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         const int end_me = min(share_me, lo + kChunkN);
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
+        // EXPERIMENT M3 (timing only): the two syncs alone.
+        if (grid > 0) continue;
         const int read_me = max(end_me - lo, kPackElems);
         DTYPE got[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
@@ -301,6 +303,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
            chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
+        if (grid > 0) continue;
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
