@@ -56,15 +56,8 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   if (tid < WORLD) {
     uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
         counters_ptr_array, counters_ptr_array_size, tid);
-    // A remote add costs more than a remote store, so only a launch's first
-    // sync, whose step is not in the register yet, adds; the others store
-    // the step they know (the same value: tail equals the step).
-    if (step != 0)
-      __scoped_atomic_store_n(theirs + offset(self), step + 1u,
-                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-    else
-      (void)__scoped_atomic_fetch_add(theirs + offset(self), 1u,
-                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    (void)__scoped_atomic_fetch_add(theirs + offset(self), 1u, __ATOMIC_RELAXED,
+                                    __MEMORY_SCOPE_SYSTEM);
   }
   // The phase's step (ProtocolBuffers' step), read from the wave's slot if
   // this is the launch's first Simple call (0, read again where the slot
