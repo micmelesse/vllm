@@ -10,11 +10,12 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// A Simple sync: the block's sends landed, the step posted to every peer's
-// counters (their tail from this rank), every peer's post waited for, and the
-// step advanced. Blocks of one index pair across ranks. The step's bank is the
-// inbox's: a send writes the next step's, a recv reads the step's, so a bank is
-// written again only after the sync that follows its reads.
+// A Simple sync: the block's sends landed, one added to every peer's counters
+// (their tail from this rank, which counts the syncs posted to it), every
+// peer's post waited for, and the step advanced. Blocks of one index pair
+// across ranks. The step's bank is the inbox's: a send writes the next step's,
+// a recv reads the step's, so a bank is written again only after the sync that
+// follows its reads.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool STARTED = false>
 DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
