@@ -278,7 +278,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
              false, ZERO_COPY>(part, protocol_buffers, w, 1, 1,
                                max(end_w - lo, 0), int64_t{w} * slice + lo, k);
       }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
+          protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
            chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
