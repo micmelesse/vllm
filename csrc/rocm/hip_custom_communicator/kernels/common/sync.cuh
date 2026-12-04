@@ -48,17 +48,23 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
            int64_t{blockIdx.x} * counters_stride_block +
            int64_t{peer} * counters_stride_peer;
   };
+  // Where the posts go and where the peers' arrive (a lane a peer), looked
+  // up before the drain and the block's barrier, so their loads overlap them.
+  uint32_t* const theirs =
+      lane_ptr_array_at<uint32_t, WORLD>(counters_ptr_array,
+                                         counters_ptr_array_size, tid % WORLD) +
+      offset(self);
+  const uint32_t* const mine =
+      ptr_array_at(counters_ptr_array, counters_ptr_array_size, self) +
+      offset(tid % WORLD);
   // The block's stores and loads landed, then the step to each peer, a lane a
   // peer. The inboxes are uncached, so a store that landed is in memory: the
   // post needs no release (an L2 writeback a sync a block).
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   if constexpr (kWaves > 1) __syncthreads();
-  if (tid < WORLD) {
-    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
-        counters_ptr_array, counters_ptr_array_size, tid);
-    __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELAXED,
+  if (tid < WORLD)
+    __scoped_atomic_store_n(theirs, next, __ATOMIC_RELAXED,
                             __MEMORY_SCOPE_SYSTEM);
-  }
   // The block's step to every slot of the block (STEPS), wave 0 a lane a slot,
   // while the posts travel: the slots are read at the next launch's start
   // (within a launch the step is the register), and no other wave has a store
@@ -67,10 +73,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
     __scoped_atomic_store_n(block_steps + int64_t{tid} * steps_stride_wave,
                             next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   if (tid < WORLD) {
-    // Each peer's step, in this rank's counters.
-    const uint32_t* const mine =
-        ptr_array_at(counters_ptr_array, counters_ptr_array_size, self) +
-        offset(tid);
+    // Each peer's step, in this rank's counters (mine).
     // A peer that has passed this sync may already have posted the next one
     // (it cannot pass that without this block's post), so either is here.
     const uint32_t after = next == kLastStep ? 3u : next + 1u;
