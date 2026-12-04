@@ -265,7 +265,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-    if constexpr (QUANTIZE_INT4) {
+    if constexpr (QUANTIZE_INT4 && kInt4SumInRegisters<WORLD>) {
       // Each tile summed by one lane group, every rank's part of it in each
       // thread, summed in registers, quantized once and sent to every rank:
       // lane group g takes the phase's tiles g, g + WORLD, ..., so no shared
@@ -304,19 +304,40 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         const int row = first_m + q / chunks_a_row * stride_m;
         const int lo = q % chunks_a_row * kChunkN;
         const int end_me = min(share_me, lo + kChunkN);
-        // A recv reads at least a pack, past the end when the share is empty
-        // here: those values go nowhere.
-        const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_me,
-                          int64_t{row} * n + rank * slice + lo, k, got);
-        DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run, false, false, true>(
-            sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-            int64_t{row} * n + rank * slice + lo, k);
+        if constexpr (QUANTIZE_INT4) {
+          // A recv reads at least a group, past the end when the share is
+          // empty here: those values go nowhere.
+          const int read_me = max(end_me - lo, kInt4Group);
+          uint32_t got[1][1][kInt4GroupPacks][2];
+          recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+               Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me,
+                                        int64_t{row} * n + rank * slice + lo, k,
+                                        got);
+          DTYPE parts[kInt4GroupPacks][kPackElems];
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p)
+            dequantize(got[0][0][p], parts[p]);
+          float sum[1][kInt4GroupPacks][kPackElems];
+          reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+          send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+               Layout::group_run, TAIL>(
+              sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+              int64_t{row} * n + rank * slice + lo, k);
+        } else {
+          // A recv reads at least a pack, past the end when the share is
+          // empty here: those values go nowhere.
+          const int read_me = max(end_me - lo, kPackElems);
+          DTYPE got[1][kPacks][kPackElems];
+          recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               Layout::run>(protocol_buffers, w, 1, read_me,
+                            int64_t{row} * n + rank * slice + lo, k, got);
+          DTYPE sum[1][kPacks][kPackElems];
+          reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               Layout::run, false, false, true>(
+              sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+              int64_t{row} * n + rank * slice + lo, k);
+        }
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);

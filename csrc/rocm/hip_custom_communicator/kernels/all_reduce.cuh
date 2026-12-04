@@ -179,38 +179,68 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                                  int64_t{w} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      // Each chunk summed by one lane group, every rank's part of it in each
-      // thread (a group a thread, as in the reduce-scatter), summed in
-      // registers, quantized once and sent to every rank: lane group q takes
-      // the phase's chunks q, q + WORLD, ..., so no shared memory is needed
-      // and a sum is quantized once, not once a lane group.
-      const int q = static_cast<int>(threadIdx.x) / kLanes;
-      for (int k0 = 0; k0 < per_phase; k0 += WORLD) {
-        const int k = k0 + q, chunk = first + k * grid;
-        if (k >= per_phase || chunk >= chunks) continue;
-        const int lo = chunk * kChunkN;
-        const int end_me = min(share_me, lo + kChunkN);
-        // A recv reads at least a group, past the end when the share is
-        // empty here: those values go nowhere.
-        const int read_me = max(end_me - lo, kInt4Group);
-        uint32_t got[WORLD][1][kK][2];
+      if constexpr (kInt4SumInRegisters<WORLD>) {
+        // Each chunk summed by one lane group, every rank's part of it in each
+        // thread (a group a thread, as in the reduce-scatter), summed in
+        // registers, quantized once and sent to every rank: lane group q takes
+        // the phase's chunks q, q + WORLD, ..., so no shared memory is needed
+        // and a sum is quantized once, not once a lane group.
+        const int q = static_cast<int>(threadIdx.x) / kLanes;
+        for (int k0 = 0; k0 < per_phase; k0 += WORLD) {
+          const int k = k0 + q, chunk = first + k * grid;
+          if (k >= per_phase || chunk >= chunks) continue;
+          const int lo = chunk * kChunkN;
+          const int end_me = min(share_me, lo + kChunkN);
+          // A recv reads at least a group, past the end when the share is
+          // empty here: those values go nowhere.
+          const int read_me = max(end_me - lo, kInt4Group);
+          uint32_t got[WORLD][1][kK][2];
 #pragma unroll
-        for (int i = 0; i < WORLD; ++i)
+          for (int i = 0; i < WORLD; ++i)
+            recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+                 Layout::group_run, TAIL, ZERO_COPY>(
+                protocol_buffers, (rank + i) % WORLD, 1, read_me,
+                int64_t{rank} * slice + lo, k,
+                reinterpret_cast<uint32_t (&)[1][1][kK][2]>(got[i]));
+          float sum[1][kK][kPackElems];
+          dequantize<DTYPE>(got, sum);
+          uint32_t payload[1][kK][2];
+          quantize(sum, payload);
+#pragma unroll
+          for (int i = 0; i < WORLD; ++i)
+            send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
+                 Layout::group_run, TAIL>(
+                payload, protocol_buffers, (rank + i) % WORLD, 1, 1,
+                max(end_me - lo, 0), int64_t{rank} * slice + lo, k);
+        }
+      } else {
+        for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
+             chunk += grid, ++k) {
+          const int lo = chunk * kChunkN;
+          const int end_me = min(share_me, lo + kChunkN);
+          // A recv reads at least a group, past the end when the share is
+          // empty here: those values go nowhere.
+          const int read_me = max(end_me - lo, kInt4Group);
+          uint32_t got[1][1][kK][2];
           recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
                Layout::group_run, TAIL, ZERO_COPY>(
-              protocol_buffers, (rank + i) % WORLD, 1, read_me,
-              int64_t{rank} * slice + lo, k,
-              reinterpret_cast<uint32_t (&)[1][1][kK][2]>(got[i]));
-        float sum[1][kK][kPackElems];
-        dequantize<DTYPE>(got, sum);
-        uint32_t payload[1][kK][2];
-        quantize(sum, payload);
+              protocol_buffers, w, 1, read_me, int64_t{rank} * slice + lo, k,
+              got);
+          DTYPE parts[kK][kPackElems];
 #pragma unroll
-        for (int i = 0; i < WORLD; ++i)
+          for (int p = 0; p < kK; ++p) {
+            const uint32_t pack[2] = {
+                got[0][0][p][0],
+                got[0][0][p / kInt4GroupPacks * kInt4GroupPacks][1]};
+            dequantize(pack, parts[p]);
+          }
+          float sum[1][kK][kPackElems];
+          reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
           send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-               Layout::group_run, TAIL>(
-              payload, protocol_buffers, (rank + i) % WORLD, 1, 1,
-              max(end_me - lo, 0), int64_t{rank} * slice + lo, k);
+               Layout::group_run, TAIL>(sum, protocol_buffers, w, 1, 1,
+                                        max(end_me - lo, 0),
+                                        int64_t{rank} * slice + lo, k);
+        }
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
