@@ -15,7 +15,7 @@
 // EXPERIMENT (timing only): which part of the exact two-shot costs at TP 8.
 // 0 normal; 1 no phase-1 reads; 2 no all-gather; 3 the two syncs alone.
 #ifndef HCC_EXP_MODE
-  #define HCC_EXP_MODE 2
+  #define HCC_EXP_MODE 3
 #endif
 namespace hip_custom_communicator {
 
