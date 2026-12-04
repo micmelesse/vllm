@@ -49,12 +49,8 @@ constexpr uint16_t kLamportEmpty = 0xffff;
 // older step last). send reads its wave's slot; recv reads it, advances it
 // and writes it back, and wave 0 writes the same step to the slots of the
 // waves the launch's block does not have, so every slot of a block holds the
-// block's step when a launch ends, whatever the next launch's block size. The
-// Simple protocols' step is a phase's, held in a register (ProtocolBuffers'
-// step): each wave reads its slot at the launch's first send, recv or sync,
-// and each sync advances the register and has wave 0 write the block's step
-// to all of the block's slots, a lane a slot (one writer, so no older step
-// lands last). A leaf takes the step as a Connection, its first word.
+// block's step when a launch ends, whatever the next launch's block size. A
+// leaf takes the step as a Connection, its first word.
 // LL alternates two banks; Lamport three, so a bank it re-armed is written
 // again only after this rank's sends two tiles later, and the next tile's recv
 // polls before those: a poll that returns has the wave's earlier stores, the
