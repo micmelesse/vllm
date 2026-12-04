@@ -293,13 +293,11 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                int64_t{rank} * slice + lo, k, got);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        // The sum to every rank, once: every lane group holds it, the one of
-        // this rank sends it.
-        if (w == rank)
-          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-               Layout::run, false, false, true>(sum, protocol_buffers, rank,
-                                                WORLD, 1, max(end_me - lo, 0),
-                                                int64_t{rank} * slice + lo, k);
+        // The same sum from every lane group, to every rank (BROADCAST).
+        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+             Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1,
+                                              max(end_me - lo, 0),
+                                              int64_t{rank} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
