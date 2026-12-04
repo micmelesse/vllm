@@ -1125,16 +1125,18 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   const int clip_m = offs_m + rows, clip_n = cols, offs_n = 0, row_step = 1;
   // simple_read waits on and posts to every receiver at once: the leaf takes
   // the set.
-  // BROADCAST: the same data to every rank, from this rank's own lanes
-  // (output_rank this rank, output_rank_count WORLD). simple_read stores it
-  // once, at this rank's own slot, where every reader's BROADCAST recv reads
-  // it; simple_write pushes it to each reader as any send to several.
+  // BROADCAST: every lane group sends the same tile, to one rank each, and
+  // together to every rank. simple_read stores it once, from the lanes whose
+  // receiver is this rank, at this rank's own slot, where every reader's
+  // BROADCAST recv reads it; the other lanes' share is that store. Every other
+  // protocol sends each lane's as any send.
   static_assert(!BROADCAST || PROTOCOL == Protocol::simple_read ||
                     PROTOCOL == Protocol::simple_write,
                 "a broadcast is a Simple protocol's");
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && BROADCAST &&
-      (output_rank != output_slot || output_rank_count != WORLD))
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && BROADCAST && output_rank_count != 1)
     internal::check_failed();
+  if constexpr (BROADCAST && PROTOCOL == Protocol::simple_read)
+    if (output_rank != output_slot) return;
   if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::send_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(

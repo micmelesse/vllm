@@ -314,8 +314,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
         send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                          int64_t{row} * n + rank * slice + lo, k);
+             Layout::run, false, false, true>(
+            sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+            int64_t{row} * n + rank * slice + lo, k);
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
@@ -341,8 +342,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_w,
-                          int64_t{row} * n + w * slice + lo, k, out);
+             Layout::run, false, false, true>(protocol_buffers, w, 1, read_w,
+                                              int64_t{row} * n + w * slice + lo,
+                                              k, out);
         store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             m, n, m, end_w, row, lo, 1);
