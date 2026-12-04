@@ -14,7 +14,7 @@ namespace internal {
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename INPUT,
           typename PTR>
-DINLINE void send_simple(const INPUT& input, PTR const* output_ptr_array,
+DINLINE void send_simple(const INPUT& input, const PTR& output_ptr_array,
                          int output_ptr_array_size, int output_rank,
                          int output_slot, int64_t output_stride_slot,
                          int64_t output_stride_m, int64_t output_stride_n,
@@ -46,12 +46,11 @@ DINLINE void send_simple(const INPUT& input, PTR const* output_ptr_array,
           offs_m, offs_n + jg * (BLOCK_X / TILE_M) * kInt4Group, row_step);
     }
   } else {
-    const auto* const entries =
-        (decltype(+output_ptr_array[0]) const*)output_ptr_array;
     const int first = __builtin_amdgcn_readfirstlane(output_rank);
     if (__builtin_amdgcn_ballot_w64(output_rank != first) == 0) {
       // One peer for the wave: its memory's address is scalar.
-      void* const output = ptr_array_at(entries, output_ptr_array_size, first);
+      void* const output = ptr_array_at<void, WORLD>(
+          output_ptr_array, output_ptr_array_size, first);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
       static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                     "the compiler's wave is not the one handed");
@@ -317,8 +316,8 @@ DINLINE void send_simple(const INPUT& input, PTR const* output_ptr_array,
       }
     } else {
       // A peer a lane.
-      void* const output = lane_ptr_array_at<void, WORLD>(
-          entries, output_ptr_array_size, output_rank);
+      void* const output = ptr_array_at<void, WORLD>(
+          output_ptr_array, output_ptr_array_size, output_rank);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
       static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                     "the compiler's wave is not the one handed");
@@ -843,7 +842,7 @@ DINLINE void send_lamport(const INPUT& input, PTR const* output_ptr_array,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename INPUT, typename PTR>
-DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
+DINLINE void send_simple_write(const INPUT& input, const PTR& output_ptr_array,
                                int output_ptr_array_size, int output_rank,
                                int output_slot, int64_t output_stride_slot,
                                int64_t output_stride_m, int64_t output_stride_n,
@@ -877,13 +876,12 @@ DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
         "a simple_write send is an exact tile of one row, from one "
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
-    const auto* const entries =
-        (decltype(+output_ptr_array[0]) const*)output_ptr_array;
     const int owner = __builtin_amdgcn_readfirstlane(output_rank);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         __builtin_amdgcn_ballot_w64(output_rank != owner) != 0)
       internal::check_failed();
-    void* const output = ptr_array_at(entries, output_ptr_array_size, owner);
+    void* const output = ptr_array_at<void, WORLD>(
+        output_ptr_array, output_ptr_array_size, owner);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
     static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                   "the compiler's wave is not the one handed");
@@ -940,7 +938,7 @@ DINLINE void send_simple_write(const INPUT& input, PTR const* output_ptr_array,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename INPUT, typename PTR>
-DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
+DINLINE void send_simple_read(const INPUT& input, const PTR& output_ptr_array,
                               int output_ptr_array_size, int output_rank,
                               int output_rank_count, int output_slot,
                               int64_t output_stride_slot,
@@ -980,11 +978,9 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
         "a simple_read send is an exact tile of one row, from one "
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
-    const auto* const entries =
-        (decltype(+output_ptr_array[0]) const*)output_ptr_array;
     // This rank's own staging: output_slot is this rank.
-    void* const output =
-        ptr_array_at(entries, output_ptr_array_size, output_slot);
+    void* const output = ptr_array_at<void, WORLD>(
+        output_ptr_array, output_ptr_array_size, output_slot);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (output_rank_count < 1 || output_rank_count > WORLD))
       internal::check_failed();
@@ -1129,7 +1125,7 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::send_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
-        input, output_ptr_array, output_ptr_array_size, output_rank,
+        input, protocol_buffers.inboxes, output_ptr_array_size, output_rank,
         output_rank_count, output_slot, output_stride_slot, output_stride_m,
         output_stride_n, output_size_slot, output_size_m, output_size_n, clip_m,
         clip_n, offs_m, offs_n, row_step);
@@ -1148,8 +1144,8 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
       } else if constexpr (PROTOCOL == Protocol::simple_write) {
         internal::send_simple_write<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                     QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
-            input, output_ptr_array, output_ptr_array_size, r, output_slot,
-            output_stride_slot, output_stride_m, output_stride_n,
+            input, protocol_buffers.inboxes, output_ptr_array_size, r,
+            output_slot, output_stride_slot, output_stride_m, output_stride_n,
             output_size_slot, output_size_m, output_size_n, clip_m, clip_n,
             offs_m, offs_n, row_step);
       } else {

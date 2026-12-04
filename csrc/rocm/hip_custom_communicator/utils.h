@@ -105,20 +105,49 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
   const bool simple =
       protocol == Protocol::simple_write || protocol == Protocol::simple_read;
-  return ProtocolBuffers{
-      s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
-      s.world, static_cast<int>(size_m), static_cast<int>(size_n),
-      inputs_ptr_array, inputs_ptr_array == nullptr ? 0 : s.world,
-      inputs_stride_m, inputs_stride_n, static_cast<int>(inputs_size_m),
-      static_cast<int>(inputs_size_n), counters_ptr_array, s.world,
-      m.max_blocks * s.world, int64_t{s.world}, int64_t{1},
-      static_cast<int>(m.max_blocks), s.world, steps, int64_t{kStepWaves},
-      int64_t{1}, static_cast<int>(s.step_blocks), kStepWaves, s.status_device,
-      int64_t{1}, kStatusFields, s.timeout_ticks,
-      simple ? static_cast<int>(tiles_a_phase) : 1,
-      simple ? static_cast<int>(rows / blocks) : 0,
-      // The phase's step: none until the kernel reads it.
-      0u};
+  if (simple && s.world > kMaxWorld) return std::nullopt;
+  ProtocolBuffers made{s.rank,
+                       inbox_ptr_array,
+                       s.world,
+                       stride_slot,
+                       stride_m,
+                       int64_t{1},
+                       s.world,
+                       static_cast<int>(size_m),
+                       static_cast<int>(size_n),
+                       inputs_ptr_array,
+                       inputs_ptr_array == nullptr ? 0 : s.world,
+                       inputs_stride_m,
+                       inputs_stride_n,
+                       static_cast<int>(inputs_size_m),
+                       static_cast<int>(inputs_size_n),
+                       counters_ptr_array,
+                       s.world,
+                       m.max_blocks * s.world,
+                       int64_t{s.world},
+                       int64_t{1},
+                       static_cast<int>(m.max_blocks),
+                       s.world,
+                       steps,
+                       int64_t{kStepWaves},
+                       int64_t{1},
+                       static_cast<int>(s.step_blocks),
+                       kStepWaves,
+                       s.status_device,
+                       int64_t{1},
+                       kStatusFields,
+                       s.timeout_ticks,
+                       simple ? static_cast<int>(tiles_a_phase) : 1,
+                       simple ? static_cast<int>(rows / blocks) : 0,
+                       {},
+                       // The phase's step: none until the kernel reads it.
+                       0u};
+  // The Simple protocols' every-rank inbox, by value.
+  const std::vector<char*>& inboxes = protocol == Protocol::simple_write
+                                          ? m.simple_write_inboxes
+                                          : m.simple_read_inboxes;
+  for (int r = 0; simple && r < s.world; ++r) made.inboxes[r] = inboxes[r];
+  return made;
 }
 
 }  // namespace hip_custom_communicator::internal
