@@ -1047,7 +1047,8 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
 
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
-          bool TAIL = false, bool ZERO_COPY = false, typename INPUT>
+          bool TAIL = false, bool ZERO_COPY = false, bool BROADCAST = false,
+          typename INPUT>
 DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
                   int output_rank, int output_rank_count, int rows, int cols,
                   int64_t place, int k) {
@@ -1124,6 +1125,16 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   const int clip_m = offs_m + rows, clip_n = cols, offs_n = 0, row_step = 1;
   // simple_read waits on and posts to every receiver at once: the leaf takes
   // the set.
+  // BROADCAST: the same data to every rank, from this rank's own lanes
+  // (output_rank this rank, output_rank_count WORLD). simple_read stores it
+  // once, at this rank's own slot, where every reader's BROADCAST recv reads
+  // it; simple_write pushes it to each reader as any send to several.
+  static_assert(!BROADCAST || PROTOCOL == Protocol::simple_read ||
+                    PROTOCOL == Protocol::simple_write,
+                "a broadcast is a Simple protocol's");
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && BROADCAST &&
+      (output_rank != output_slot || output_rank_count != WORLD))
+    internal::check_failed();
   if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::send_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
