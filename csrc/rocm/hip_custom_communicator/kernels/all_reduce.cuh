@@ -295,6 +295,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
            chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
         const int end_w = min(share_w, lo + kChunkN);
+        // EXPERIMENT P1 (timing only, wrong results): no all-gather.
+        if (grid > 0) continue;
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
