@@ -293,9 +293,13 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                int64_t{rank} * slice + lo, k, got);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                          int64_t{rank} * slice + lo, k);
+        // The sum to every rank, once: every lane group holds it, the one of
+        // this rank sends it.
+        if (w == rank)
+          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               Layout::run, false, false, true>(sum, protocol_buffers, rank,
+                                                WORLD, 1, max(end_me - lo, 0),
+                                                int64_t{rank} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
@@ -305,8 +309,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         const int read_w = max(end_w - lo, kPackElems);
         DTYPE out[1][kPacks][kPackElems];
         recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(protocol_buffers, w, 1, read_w,
-                          int64_t{w} * slice + lo, k, out);
+             Layout::run, false, false, true>(protocol_buffers, w, 1, read_w,
+                                              int64_t{w} * slice + lo, k, out);
         store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             input_size_m, input_size_n, 1, end_w, 0, lo, 1);

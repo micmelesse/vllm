@@ -1492,7 +1492,7 @@ DINLINE void recv_simple_write(PTR const* input_ptr_array,
 // strides and sizes.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
-          typename PTR, typename OUTPUT>
+          bool BROADCAST, typename PTR, typename OUTPUT>
 DINLINE void recv_simple_read(
     PTR const* input_ptr_array, int input_ptr_array_size, int input_rank,
     int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
@@ -1501,6 +1501,9 @@ DINLINE void recv_simple_read(
     int offs_n, int row_step, const void* const* inputs_ptr_array,
     int inputs_ptr_array_size, int64_t inputs_stride_m, int64_t inputs_stride_n,
     int inputs_size_m, int inputs_size_n, int64_t place) {
+  static_assert(!BROADCAST || (!ZERO_COPY && LAYOUT != Layout::tile),
+                "a broadcast is read from the writer's own slot, by a flat "
+                "walk of its inbox");
   if constexpr (ZERO_COPY) {
     // A flat walk of the writers' inputs: a writer a lane group, this lane's
     // input_slot its group's.
@@ -1573,13 +1576,14 @@ DINLINE void recv_simple_read(
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
-    // The data from the writer's own inbox, at this rank's slot.
+    // The data from the writer's own inbox, at this rank's slot; a message
+    // sent to every rank (BROADCAST) at the writer's own slot, stored once.
     recv_simple<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
                 LAYOUT, TAIL>(input_ptr_array, input_ptr_array_size, input_slot,
-                              input_rank, input_stride_slot, input_stride_m,
-                              input_stride_n, input_size_slot, input_size_m,
-                              input_size_n, clip_m, clip_n, output, offs_m,
-                              offs_n, row_step);
+                              BROADCAST ? input_slot : input_rank,
+                              input_stride_slot, input_stride_m, input_stride_n,
+                              input_size_slot, input_size_m, input_size_n,
+                              clip_m, clip_n, output, offs_m, offs_n, row_step);
   } else {
     static_assert(
         LAYOUT == Layout::tile && !QUANTIZE_INT4 && TILE_M == 1 && BLOCK_Y == 1,
@@ -1654,7 +1658,8 @@ DINLINE void recv_simple_read(
 
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Protocol PROTOCOL, Layout LAYOUT,
-          bool TAIL = false, bool ZERO_COPY = false, typename OUTPUT>
+          bool TAIL = false, bool ZERO_COPY = false, bool BROADCAST = false,
+          typename OUTPUT>
 DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
                   int cols, int64_t place, int k, OUTPUT& output) {
   // `place` is the tile's first element in the tensor it is of, flat over its
@@ -1751,7 +1756,8 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
         row_step);
   } else if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::recv_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                               QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
+                               QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY,
+                               BROADCAST>(
         input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
