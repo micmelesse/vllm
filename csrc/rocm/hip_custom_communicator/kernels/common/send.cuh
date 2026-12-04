@@ -1091,7 +1091,7 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps_stride_wave;
   Connection step{};
-  if constexpr (kSimple && !ZERO_COPY) {
+  if constexpr (kSimple) {
     // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
     // from the wave's slot once a launch, then sync's.
     if (protocol_buffers.step == 0)
