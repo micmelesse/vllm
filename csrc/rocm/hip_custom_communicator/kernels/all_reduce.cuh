@@ -21,7 +21,7 @@ enum class AllReduceAlgorithm {
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
 DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int64_t input_stride_n, int input_size_m,
                                  int input_size_n, DTYPE* output_ptr,
@@ -43,12 +43,7 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
   // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
-  // every rank, a sync, then every rank's copy of each, summed. ZERO_COPY
-  // (exact): the tiles are the input's, read by each peer where they are (the
-  // input is written before the launch, so a phase's sync says they are
-  // there); a sync after the last phase, below, says every peer has read them.
-  static_assert(!ZERO_COPY || !QUANTIZE_INT4,
-                "an INT4 tile is quantized on the send: it keeps the copy");
+  // every rank, a sync, then every rank's copy of each, summed.
   const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = blockIdx.x; first < tiles;
        first += per_phase * static_cast<int>(gridDim.x)) {
@@ -78,9 +73,8 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                            int64_t{offs_m} * input_size_n + offs_n, k);
       } else {
         send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::tile, false, ZERO_COPY>(
-            mine, protocol_buffers, 0, WORLD, clip_m, lines_n,
-            int64_t{offs_m} * input_size_n + offs_n, k);
+             Layout::tile>(mine, protocol_buffers, 0, WORLD, clip_m, lines_n,
+                           int64_t{offs_m} * input_size_n + offs_n, k);
       }
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
@@ -93,9 +87,9 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 
       DTYPE copies[WORLD][kRows][kPacks][kPackElems];
       recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4, PROTOCOL,
-           Layout::tile, false, ZERO_COPY>(
-          protocol_buffers, 0, clip_m, min(kTileN, input_size_n - offs_n),
-          int64_t{offs_m} * input_size_n + offs_n, k, copies);
+           Layout::tile>(protocol_buffers, 0, clip_m,
+                         min(kTileN, input_size_n - offs_n),
+                         int64_t{offs_m} * input_size_n + offs_n, k, copies);
 
       DTYPE rounded[kRows][kPacks][kPackElems];
 #pragma unroll
@@ -115,17 +109,6 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
           input_size_m, input_size_n, input_size_m, clip_n, offs_m, offs_n, 1);
     }
   }
-  // ZERO_COPY: the reads end the launch, with no sync after them (the
-  // two-shot's are followed by the all-gather's), so without this a peer could
-  // return, and its next kernel write its input, while this rank still reads
-  // it. A phase's reads are covered by the next phase's sync (a sync waits for
-  // its block's loads to land before it posts, and a peer's block passes it
-  // only after every rank's post), but the last phase's by none, whatever the
-  // phase count (a decode one-shot's is one): this sync says every rank has
-  // read this rank's input before it returns. Blocks pair across ranks, and a
-  // peer's launch ends only when its every block has passed it.
-  if constexpr (ZERO_COPY)
-    sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
 }
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
@@ -340,12 +323,14 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
                int64_t output_stride_n, int output_size_m, int output_size_n,
                const ProtocolBuffers protocol_buffers) {
   // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
-  // source the peers read: the two-shot's reduce-scatter's, the one-shot's
-  // every tile.
+  // two-shot's reduce-scatter's source; a one-shot would need a sync before it
+  // returns, so it has none yet.
+  static_assert(!ZERO_COPY || ALGORITHM == AllReduceAlgorithm::two_shot,
+                "zero-copy is the two-shot's");
   if constexpr (ALGORITHM == AllReduceAlgorithm::one_shot)
     all_reduce_one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
-                        TAIL, ZERO_COPY>(
+                        TAIL>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, protocol_buffers);
   else if constexpr (ALGORITHM == AllReduceAlgorithm::two_shot)

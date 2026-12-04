@@ -89,8 +89,7 @@ struct Instance {
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
   // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
-  // a simple_read exact all-reduce (two-shot or one-shot), picked for a
-  // captured launch, not tuned.
+  // a simple_read exact two-shot, picked for a captured launch, not tuned.
   bool zero_copy;
   void* kernel;
 };

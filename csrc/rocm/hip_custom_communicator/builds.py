@@ -240,13 +240,15 @@ def instances(build: Build) -> list[Instance]:
     plain = build.kernel == "all_reduce"
     tails = ((True, True), (False, True)) if int4 else ((False, int4),)
     residuals = (True, False) if "residual" in params else (False,)
-    # A simple_read exact all-reduce (a two-shot or a one-shot) reads its
-    # peers' registered inputs where they are when captured (ZERO_COPY), so it
-    # has a zero-copy twin; the host picks it, the table does not (nothing
-    # tuned differs).
+    # A simple_read exact two-shot reads its peers' registered inputs where
+    # they are when captured (ZERO_COPY), so it has a zero-copy twin; the
+    # host picks it, the table does not (nothing tuned differs).
     zero_copies = (
         (False, True)
-        if plain and build.protocol == "simple_read" and build.quantization == "exact"
+        if plain
+        and two_shot
+        and build.protocol == "simple_read"
+        and build.quantization == "exact"
         else (False,)
     )
     out: list[Instance] = []

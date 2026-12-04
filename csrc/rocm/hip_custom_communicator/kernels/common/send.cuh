@@ -952,10 +952,8 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
     static_assert(!QUANTIZE_INT4,
                   "an INT4 tile is quantized on the send, so it is not the "
                   "source: it keeps the copy");
-    static_assert(LAYOUT == Layout::run || LAYOUT == Layout::flat ||
-                      LAYOUT == Layout::tile,
-                  "a zero-copy tile is the source's: a flat walk (run or flat) "
-                  "or a tile");
+    static_assert(LAYOUT == Layout::run || LAYOUT == Layout::flat,
+                  "a zero-copy tile is the source's flat walk, run or flat");
   } else if constexpr (LAYOUT != Layout::tile) {
     // A flat walk: a peer a lane group, this lane's output_rank its group's
     // receiver; this rank is output_slot.
