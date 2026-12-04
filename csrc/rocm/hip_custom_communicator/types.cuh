@@ -166,9 +166,6 @@ struct SymmetricMemory {
   char* const* lamport_ptr_array = nullptr;
   char* const* simple_write_inbox_ptr_array = nullptr;
   char* const* simple_read_inbox_ptr_array = nullptr;
-  // The same two inboxes' every-rank addresses, as the arrays above hold
-  // them, kept on the host for ProtocolBuffers' inboxes.
-  std::vector<char*> simple_write_inboxes, simple_read_inboxes;
 
   std::vector<char*> peers;
 };

@@ -68,9 +68,6 @@ constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
-// The most ranks the Simple protocols' inboxes are held for by value
-// (ProtocolBuffers' inboxes).
-constexpr int kMaxWorld = 8;
 
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 
@@ -210,10 +207,6 @@ struct ProtocolBuffers {
   // host's layout.
   int tiles_a_phase;
   int rows_a_block;
-  // The Simple protocols' every-rank inbox (inbox_ptr_array's entries) by
-  // value, the host's: a leaf picks a rank's from registers, so placing a
-  // tile loads nothing and a loop's placement is hoisted (ptr_array_at).
-  char* inboxes[kMaxWorld];
   // THE PHASE, the Simple protocols' own (the host leaves it 0): this wave's
   // step, held in a register from the launch's first send, recv or sync,
   // which reads it from the wave's slot (STEPS), and advanced by each sync,
@@ -280,24 +273,6 @@ DINLINE std::conditional_t<std::is_void_v<U>, T, U>* lane_ptr_array_at(
       reinterpret_cast<__attribute__((address_space(1))) char*>(at);
   return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
       (char*)global);
-}
-
-// ptr_array_at of a pointer array held by value (ProtocolBuffers' inboxes),
-// for a rank per lane or per wave alike: a select over its first WORLD
-// entries, no load and no cross-lane op, so a loop's lookup of an unchanging
-// rank is hoisted out of it. Every index is a constant, so the array stays in
-// registers.
-template <typename U = void, int WORLD, typename T>
-DINLINE std::conditional_t<std::is_void_v<U>, T, U>* ptr_array_at(
-    T* const (&x_ptr_array)[kMaxWorld], int x_ptr_array_size, int r) {
-  static_assert(WORLD >= 1 && WORLD <= kMaxWorld, "a world held by value");
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (r < 0 || r >= x_ptr_array_size || x_ptr_array_size != WORLD))
-    internal::check_failed();
-  T* at = x_ptr_array[0];
-#pragma unroll
-  for (int k = 1; k < WORLD; ++k) at = r == k ? x_ptr_array[k] : at;
-  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(at);
 }
 
 DINLINE void give_up(uint32_t* status_ptr, int64_t status_stride_field,

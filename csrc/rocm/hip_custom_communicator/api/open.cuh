@@ -239,8 +239,6 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
       addresses[r] = static_cast<char*>(base);
       symmetric.peers.push_back(addresses[r]);
     }
-    if (!failed && region == 2) symmetric.simple_write_inboxes = addresses;
-    if (!failed && region == 3) symmetric.simple_read_inboxes = addresses;
     if (!failed &&
         hipMemcpy(const_cast<void*>(arrays[region]), addresses.data(),
                   world * sizeof(char*), hipMemcpyHostToDevice) != hipSuccess)

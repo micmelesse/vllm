@@ -14,7 +14,7 @@ namespace internal {
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, typename PTR,
           typename OUTPUT>
-DINLINE void recv_simple(const PTR& input_ptr_array, int input_ptr_array_size,
+DINLINE void recv_simple(PTR const* input_ptr_array, int input_ptr_array_size,
                          int input_rank, int input_slot,
                          int64_t input_stride_slot, int64_t input_stride_m,
                          int64_t input_stride_n, int input_size_slot,
@@ -56,6 +56,8 @@ DINLINE void recv_simple(const PTR& input_ptr_array, int input_ptr_array_size,
           }
     }
   } else {
+    const auto* const entries =
+        (decltype(+input_ptr_array[0]) const*)input_ptr_array;
     const int first = __builtin_amdgcn_readfirstlane(input_rank);
     if ((__builtin_constant_p(input_ptr_array_size) &&
          input_ptr_array_size == 1) ||
@@ -64,9 +66,8 @@ DINLINE void recv_simple(const PTR& input_ptr_array, int input_ptr_array_size,
       const void* const input =
           __builtin_constant_p(input_ptr_array_size) &&
                   input_ptr_array_size == 1
-              ? input_ptr_array[0]
-              : ptr_array_at<void, WORLD>(input_ptr_array, input_ptr_array_size,
-                                          first);
+              ? entries[0]
+              : ptr_array_at(entries, input_ptr_array_size, first);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
       static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                     "the compiler's wave is not the one handed");
@@ -479,8 +480,8 @@ DINLINE void recv_simple(const PTR& input_ptr_array, int input_ptr_array_size,
       }
     } else {
       // A peer a lane.
-      const void* const input = ptr_array_at<void, WORLD>(
-          input_ptr_array, input_ptr_array_size, input_rank);
+      const void* const input = lane_ptr_array_at<void, WORLD>(
+          entries, input_ptr_array_size, input_rank);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
       static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                     "the compiler's wave is not the one handed");
@@ -1384,7 +1385,7 @@ DINLINE void recv_lamport(PTR const* input_ptr_array, int input_ptr_array_size,
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename PTR, typename OUTPUT>
-DINLINE void recv_simple_write(const PTR& input_ptr_array,
+DINLINE void recv_simple_write(PTR const* input_ptr_array,
                                int input_ptr_array_size, int input_rank,
                                int input_slot, int64_t input_stride_slot,
                                int64_t input_stride_m, int64_t input_stride_n,
@@ -1420,12 +1421,14 @@ DINLINE void recv_simple_write(const PTR& input_ptr_array,
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
     static_assert(std::rank_v<OUTPUT> == 4, "a recv here is writers' copies");
+    const auto* const entries =
+        (decltype(+input_ptr_array[0]) const*)input_ptr_array;
     const int owner = __builtin_amdgcn_readfirstlane(input_rank);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         __builtin_amdgcn_ballot_w64(input_rank != owner) != 0)
       internal::check_failed();
     const void* const input =
-        ptr_array_at<void, WORLD>(input_ptr_array, input_ptr_array_size, owner);
+        ptr_array_at(entries, input_ptr_array_size, owner);
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
     static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                   "the compiler's wave is not the one handed");
@@ -1491,7 +1494,7 @@ template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename PTR, typename OUTPUT>
 DINLINE void recv_simple_read(
-    const PTR& input_ptr_array, int input_ptr_array_size, int input_rank,
+    PTR const* input_ptr_array, int input_ptr_array_size, int input_rank,
     int input_slot, int64_t input_stride_slot, int64_t input_stride_m,
     int64_t input_stride_n, int input_size_slot, int input_size_m,
     int input_size_n, int clip_m, int clip_n, OUTPUT& output, int offs_m,
@@ -1584,6 +1587,8 @@ DINLINE void recv_simple_read(
         "row of threads");
     static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
     static_assert(std::rank_v<OUTPUT> == 4, "a recv here is writers' copies");
+    const auto* const entries =
+        (decltype(+input_ptr_array[0]) const*)input_ptr_array;
     const int owner = __builtin_amdgcn_readfirstlane(input_rank);
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         __builtin_amdgcn_ballot_w64(input_rank != owner) != 0)
@@ -1624,8 +1629,8 @@ DINLINE void recv_simple_read(
     for (int c = 0; c < kCopies; ++c) {
       // Writer input_slot + c's copy, in its own inbox, at this rank's slot.
       const char* const first =
-          reinterpret_cast<const char*>(ptr_array_at<void, WORLD>(
-              input_ptr_array, input_ptr_array_size, input_slot + c)) +
+          reinterpret_cast<const char*>(
+              ptr_array_at(entries, input_ptr_array_size, input_slot + c)) +
           static_cast<int64_t>(owner) * slot_bytes;
 #pragma unroll
       for (int i = 0; i < kRows; ++i) {
@@ -1740,14 +1745,14 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
   } else if constexpr (PROTOCOL == Protocol::simple_write) {
     internal::recv_simple_write<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                 QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
-        protocol_buffers.inboxes, input_ptr_array_size, self, input_rank,
+        input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
         row_step);
   } else if constexpr (PROTOCOL == Protocol::simple_read) {
     internal::recv_simple_read<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                QUANTIZE_INT4, LAYOUT, TAIL, ZERO_COPY>(
-        protocol_buffers.inboxes, input_ptr_array_size, self, input_rank,
+        input_ptr_array, input_ptr_array_size, self, input_rank,
         input_stride_slot, input_stride_m, input_stride_n, input_size_slot,
         input_size_m, input_size_n, clip_m, clip_n, output, offs_m, offs_n,
         row_step, protocol_buffers.inputs_ptr_array,
