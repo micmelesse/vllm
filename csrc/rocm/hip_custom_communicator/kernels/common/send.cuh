@@ -1018,7 +1018,7 @@ DINLINE void send_simple_read(const INPUT& input, PTR const* output_ptr_array,
         static_cast<uint32_t>(output_stride_m * int64_t{sizeof(U)});
 #pragma unroll
     for (int j = 0; j < WORLD; ++j) {
-      if (j >= output_rank_count) break;
+      if (j >= output_rank_count || j > 0) break;  // EXPERIMENT: one copy
       const int reader = (output_rank + j) % WORLD;
       char* const slot =
           reinterpret_cast<char*>(output) +
