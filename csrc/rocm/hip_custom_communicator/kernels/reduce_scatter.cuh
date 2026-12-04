@@ -157,7 +157,8 @@ DINLINE void reduce_scatter_flat_pull(
                    Until::started, 0);
 
     const int len = flat_share_len(rank, slice, total);
-    if (len != 0) {
+    // EXPERIMENT R3 (timing only): the barriers alone.
+    if (len != 0 && gridDim.x == 0) {
       for (int chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
         const int end = kWhole ? len : min(len, chunk * kChunkN + kChunkN);
         DTYPE got[1][kPacks][kPackElems];
