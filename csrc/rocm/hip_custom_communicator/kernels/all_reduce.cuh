@@ -279,22 +279,43 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                max(end_w - lo, 0), int64_t{w} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += grid, ++k) {
+      // Each chunk summed by one lane group, every rank's part of it in each
+      // thread (their loads in flight together), in the reduce's order, and
+      // sent to every rank: lane group q takes the phase's chunks q,
+      // q + WORLD, ..., so no shared memory is needed.
+      const int q = static_cast<int>(threadIdx.x) / kLanes;
+      for (int k0 = 0; k0 < per_phase; k0 += WORLD) {
+        const int k = k0 + q, chunk = first + k * grid;
+        if (k >= per_phase || chunk >= chunks) continue;
         const int lo = chunk * kChunkN;
         const int end_me = min(share_me, lo + kChunkN);
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
-             false, ZERO_COPY>(protocol_buffers, w, 1, read_me,
-                               int64_t{rank} * slice + lo, k, got);
+        DTYPE got[WORLD][kPacks][kPackElems];
+#pragma unroll
+        for (int i = 0; i < WORLD; ++i)
+          recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               kScattered, false, ZERO_COPY>(
+              protocol_buffers, (rank + i) % WORLD, 1, read_me,
+              int64_t{rank} * slice + lo, k,
+              reinterpret_cast<DTYPE(&)[1][kPacks][kPackElems]>(got[i]));
         DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                          int64_t{rank} * slice + lo, k);
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+          for (int j = 0; j < kPackElems; ++j) {
+            float acc = static_cast<float>(got[0][p][j]);
+#pragma unroll
+            for (int i = 1; i < WORLD; ++i)
+              acc += static_cast<float>(got[i][p][j]);
+            sum[0][p][j] = static_cast<DTYPE>(acc);
+          }
+#pragma unroll
+        for (int i = 0; i < WORLD; ++i)
+          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
+               Layout::run>(sum, protocol_buffers, (rank + i) % WORLD, 1, 1,
+                            max(end_me - lo, 0), int64_t{rank} * slice + lo, k);
       }
       sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
