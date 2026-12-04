@@ -32,10 +32,9 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
   // The phase's step (ProtocolBuffers' step), read from the wave's slot if
   // this is the launch's first Simple call.
-  const uint32_t last = step != 0
-                            ? step
-                            : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                                     __MEMORY_SCOPE_SYSTEM);
+  const uint32_t last =
+      step != 0 ? step
+                : *(const __attribute__((address_space(4))) uint32_t*)step_at;
   const uint32_t next = last == kLastStep ? 3u : last + 1u;
   // Never 0 (the wrap skips it), so the next phase's send and recv take it
   // from the register.
