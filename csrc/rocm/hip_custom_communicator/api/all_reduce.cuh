@@ -161,15 +161,15 @@ ErrorCode hip_custom_communicator_all_reduce(
                           e * int64_t{grid_x} * tile_rows);
     tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
   }
-  // A captured simple_read exact two-shot is zero-copy, its build's ZERO_COPY
-  // twin: its input takes the next slot of the input tables (InputTables),
-  // which the launch reads and register_graph fills after the capture, and the
-  // peers read it there. An eager call has no registered input, so it copies
-  // it into the inbox.
+  // A captured simple_read exact all-reduce (a two-shot or a one-shot) is
+  // zero-copy, its build's ZERO_COPY twin: its input takes the next slot of the
+  // input tables (InputTables), which the launch reads and register_graph
+  // fills after the capture, and the peers read it there. An eager call has no
+  // registered input, so it copies it into the inbox.
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return error_code(Error::hip_failed);
-  const bool zero_copy = capture == hipStreamCaptureStatusActive && two_shot &&
+  const bool zero_copy = capture == hipStreamCaptureStatusActive &&
                          protocol == Protocol::simple_read && !quantize_int4;
   InputTables& tables = s.input_tables;
   if (zero_copy && tables.next_slot >= tables.slots)
