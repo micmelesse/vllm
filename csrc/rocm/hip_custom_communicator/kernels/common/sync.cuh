@@ -28,7 +28,8 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                          int64_t status_stride_field, int status_size_field,
                          uint64_t timeout_ticks) {
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
-  static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
+  static_assert(WORLD <= WAVE_SIZE && kStepWaves <= WAVE_SIZE,
+                "a peer and a step slot a lane of the first wave");
   const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
   // The phase's step (ProtocolBuffers' step), read from the wave's slot if
   // this is the launch's first Simple call.
@@ -62,6 +63,15 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
         counters_ptr_array, counters_ptr_array_size, tid);
     __scoped_atomic_store_n(theirs + offset(self), next, __ATOMIC_RELAXED,
                             __MEMORY_SCOPE_SYSTEM);
+  }
+  // The block's step to every slot of the block (STEPS), wave 0 a lane a slot,
+  // while the posts travel: the slots are read at the next launch's start
+  // (within a launch the step is the register), and no other wave has a store
+  // of its own for its next load to wait behind.
+  if (tid < kStepWaves)
+    __scoped_atomic_store_n(block_steps + int64_t{tid} * steps_stride_wave,
+                            next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  if (tid < WORLD) {
     // Each peer's step, in this rank's counters.
     const uint32_t* const mine =
         ptr_array_at(counters_ptr_array, counters_ptr_array_size, self) +
@@ -95,18 +105,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
     if constexpr (!STARTED) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
   if constexpr (kWaves > 1) __syncthreads();
-  // This wave's step, and wave 0 the slots of the waves the block does not
-  // have (STEPS).
-  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
-  __scoped_atomic_store_n(step_at, next, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
   step = next;
-  if constexpr (kWaves < kStepWaves) {
-    const int lane = tid % WAVE_SIZE;
-    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
-      __scoped_atomic_store_n(block_steps + int64_t{lane} * steps_stride_wave,
-                              next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
 }
 
 }  // namespace internal
