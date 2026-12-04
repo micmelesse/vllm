@@ -1484,10 +1484,9 @@ DINLINE void recv_simple_write(const PTR& input_ptr_array,
 // A simple_read recv: each copy loaded from its writer's own inbox at this
 // rank's slot (sync waited for it). A ZERO_COPY tile is loaded from its
 // writer's registered input instead (send wrote nothing), at the tile's
-// `place` in it, in the input's layout: a flat walk's `clip_n` elements from
-// there (run or flat), or a tile's `clip_m - offs_m` rows of `clip_n` columns
-// from there, every writer's copy; `inputs_ptr_array` every rank's address of
-// it, with its strides and sizes.
+// `place` in it, `clip_n` elements from there, in the input's layout (LAYOUT,
+// run or flat): `inputs_ptr_array` every rank's address of it, with its
+// strides and sizes.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
           typename PTR, typename OUTPUT>
@@ -1499,71 +1498,7 @@ DINLINE void recv_simple_read(
     int offs_n, int row_step, const void* const* inputs_ptr_array,
     int inputs_ptr_array_size, int64_t inputs_stride_m, int64_t inputs_stride_n,
     int inputs_size_m, int inputs_size_n, int64_t place) {
-  if constexpr (ZERO_COPY && LAYOUT == Layout::tile) {
-    // A tile of every writer's input, writers input_slot on, a copy each: the
-    // tile's rows from `place`'s, its columns from `place`'s on.
-    static_assert(!QUANTIZE_INT4,
-                  "an INT4 tile is quantized on the send, so it is not the "
-                  "source: it keeps the copy");
-    static_assert(TILE_M == 1 && BLOCK_Y == 1,
-                  "a simple_read tile is one row, into one row of threads");
-    static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
-    static_assert(std::rank_v<OUTPUT> == 4, "a recv here is writers' copies");
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
-    static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
-                  "the compiler's wave is not the one handed");
-#endif
-    constexpr int kCopies = std::extent_v<OUTPUT, 0>;
-    constexpr int kRows = std::extent_v<OUTPUT, 1>;
-    constexpr int kPacks = std::extent_v<OUTPUT, 2>;
-    constexpr int kPackElems = std::extent_v<OUTPUT, 3>;
-    using U = std::remove_all_extents_t<OUTPUT>;
-    static_assert(kCopies <= WORLD, "a read is writers' copies");
-    constexpr int kThreadsM = TILE_M / kRows;
-    constexpr int kThreadsN = BLOCK_X / kThreadsM;
-    static_assert(kThreadsM * kRows == TILE_M, "a tile is whole rows a thread");
-    static_assert(kThreadsM * kThreadsN == BLOCK_X, "the layout is the block");
-    using V = vec<U, kPackElems>;
-    using W = raw_t<sizeof(V)>;
-    const int64_t first_row = place / inputs_size_n;
-    const int64_t first_col = place - first_row * inputs_size_n;
-    const int rows = clip_m - offs_m;
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (inputs_ptr_array == nullptr || inputs_ptr_array_size != WORLD ||
-         input_slot < 0 || input_slot + kCopies > inputs_ptr_array_size ||
-         inputs_stride_n != 1 || place < 0 || rows < 1 ||
-         first_row + rows > inputs_size_m || first_col % kPackElems != 0 ||
-         clip_n < kPackElems || clip_n % kPackElems != 0 ||
-         first_col + clip_n > inputs_size_n))
-      internal::check_failed();
-    const int tid = static_cast<int>(threadIdx.x);
-    const auto row_at = [&](int i) {
-      const int r = kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM;
-      return first_row + (r < rows ? r : rows - 1);
-    };
-    // A pack past the tile reads the tile's last: those values go nowhere.
-    const auto pack_of = [&](int k) {
-      const int n = tid % kThreadsN + k * kThreadsN;
-      return n < clip_n / kPackElems ? n : clip_n / kPackElems - 1;
-    };
-#pragma unroll
-    for (int c = 0; c < kCopies; ++c) {
-      // Writer input_slot + c's input, where its tile is.
-      const U* const source = ptr_array_at<const U>(
-          inputs_ptr_array, inputs_ptr_array_size, input_slot + c);
-#pragma unroll
-      for (int i = 0; i < kRows; ++i)
-#pragma unroll
-        for (int k = 0; k < kPacks; ++k) {
-          const U* const at = source + row_at(i) * inputs_stride_m + first_col +
-                              int64_t{pack_of(k)} * kPackElems;
-          const W w = *(const __attribute__((address_space(1))) W*)(at);
-          __builtin_memcpy(output[c][i][k], &w, sizeof(V));
-        }
-    }
-    asm volatile("" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
-  } else if constexpr (ZERO_COPY) {
+  if constexpr (ZERO_COPY) {
     // A flat walk of the writers' inputs: a writer a lane group, this lane's
     // input_slot its group's.
     static_assert(!QUANTIZE_INT4,

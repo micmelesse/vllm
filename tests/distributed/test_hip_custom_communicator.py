@@ -613,16 +613,16 @@ def test_hip_custom_communicator_capture(monkeypatch, tp_size, quantization):
 def test_all_reduce_capture(monkeypatch, tp_size, quantization):
     """Many graphs captured on one communicator each replay to the eager call's
     answer, bit for bit, and to the sum. The all-reduce on its own: its captured
-    launches can be zero-copy (a simple_read exact two-shot or one-shot reads
-    its peers' registered inputs, InputTables), its eager ones never. At each
-    shape the tuned pick and the simple_read two-shot and one-shot forced;
-    shapes repeated, and every other graph freed with its inputs after its
-    replays, so the caching allocator hands a later capture an earlier one's
-    addresses while the kept graphs hold theirs; one input twice in a graph.
-    Every graph replays on new input twice when captured and again at the end,
-    after all the captures. The fault (2026-08-19): ranks that skipped
-    recording an address they had seen recorded different counts, and the
-    exchange after the capture paired the wrong handles."""
+    launches can be zero-copy (a simple_read exact two-shot reads its peers'
+    registered inputs, InputTables), its eager ones never. At each shape the
+    tuned pick and the simple_read two-shot forced; shapes repeated, and every
+    other graph freed with its inputs after its replays, so the caching
+    allocator hands a later capture an earlier one's addresses while the kept
+    graphs hold theirs; one input twice in a graph. Every graph replays on new
+    input twice when captured and again at the end, after all the captures. The
+    fault (2026-08-19): ranks that skipped recording an address they had seen
+    recorded different counts, and the exchange after the capture paired the
+    wrong handles."""
 
     def body(comm, group, device, rank):
         world = comm.arguments.world
@@ -631,11 +631,10 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
         kept = []
         seed = captured = 0
         for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
-            forced = [
-                comm.kernel_config("all_reduce", a, "simple_read", rows, HIDDEN, q)
-                for a in ("two_shot", "one_shot")
-            ]
-            for config in [None, *(c for c in forced if c is not None)]:
+            forced = comm.kernel_config(
+                "all_reduce", "two_shot", "simple_read", rows, HIDDEN, q
+            )
+            for config in [None, *([forced] if forced is not None else [])]:
                 used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
                 x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
                 y = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
