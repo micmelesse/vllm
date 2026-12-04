@@ -6,6 +6,7 @@
 #include "common/load.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
+#include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
 #include "common/store.cuh"
@@ -266,83 +267,32 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       }
     }
   } else {
+    // A phase a call of each primitive: the block's chunks of it to their
+    // ranks (send, which posts), each chunk's parts summed and the sum to every
+    // rank (recv_reduce_send, which waits, then posts), each chunk's sums
+    // stored (recv, which waits). Each wait advances the step.
     constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
     const int64_t total = int64_t{input_size_m} * input_size_n;
     const int64_t units =
         TAIL ? (total + kPackElems - 1) / kPackElems : total / kPackElems;
     const int slice =
         static_cast<int>((units + WORLD - 1) / WORLD * kPackElems);
-    constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
-    // The reduce-scatter's chunks: the inbox's run, or with ZERO_COPY the
-    // input's own layout, where the peers read them.
-    constexpr Layout kScattered = ZERO_COPY ? kTensor : Layout::run;
-    constexpr int kLanes = BLOCK_X / WORLD;
-    static_assert(kLanes * WORLD == BLOCK_X,
-                  "a block is a group of threads a rank");
     constexpr int kChunkN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-    constexpr int kPacks =
-        (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
     const int chunks = (slice + kChunkN - 1) / kChunkN;
-    const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
-    // A rank's share of the slices is slice long, the last one cut at the
-    // end; a chunk ends at the share's end.
-    const int share_w = static_cast<int>(
-        max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
-    const int share_me = static_cast<int>(
-        max(int64_t{0}, min(int64_t{slice}, total - int64_t{rank} * slice)));
-    // Each chunk's part to its rank, a sync; each chunk's parts summed and the
-    // sum to every rank, a sync; each chunk's sums stored.
-    // A phase's worth of chunks at a time (ProtocolBuffers' tiles_a_phase).
     const int per_phase = protocol_buffers.tiles_a_phase;
     for (int first = blockIdx.x; first < chunks; first += per_phase * grid) {
-      for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += grid, ++k) {
-        const int lo = chunk * kChunkN;
-        const int end_w = min(share_w, lo + kChunkN);
-        DTYPE part[1][kPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-              input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-              input_size_m, input_size_n, input_size_m, end_w, part, 0, lo, 1);
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
-             false, ZERO_COPY>(part, protocol_buffers, w, 1, 1,
-                               max(end_w - lo, 0), int64_t{w} * slice + lo, k);
-      }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
-          protocol_buffers);
-      for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += grid, ++k) {
-        const int lo = chunk * kChunkN;
-        const int end_me = min(share_me, lo + kChunkN);
-        // A recv reads at least a pack, past the end when the share is empty
-        // here: those values go nowhere.
-        const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL, kScattered,
-             false, ZERO_COPY>(protocol_buffers, w, 1, read_me,
-                               int64_t{rank} * slice + lo, k, got);
-        DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-        // The same sum from every lane group, to every rank (BROADCAST).
-        send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1,
-                                              max(end_me - lo, 0),
-                                              int64_t{rank} * slice + lo, k);
-      }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-           chunk += grid, ++k) {
-        const int lo = chunk * kChunkN;
-        const int end_w = min(share_w, lo + kChunkN);
-        const int read_w = max(end_w - lo, kPackElems);
-        DTYPE out[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run, false, false, true>(protocol_buffers, w, 1, read_w,
-                                              int64_t{w} * slice + lo, k, out);
-        store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-            out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
-            input_size_m, input_size_n, 1, end_w, 0, lo, 1);
-      }
+      next::send<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                 PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          protocol_buffers, first, chunks, slice);
+      next::recv_reduce_send<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                             WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                             ZERO_COPY>(input_size_m, input_size_n,
+                                        protocol_buffers, first, chunks, slice);
+      next::recv<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                 PACK_BYTES, CONTIGUOUS, TAIL>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, protocol_buffers, first, chunks, slice);
     }
   }
 }
