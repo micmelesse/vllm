@@ -297,7 +297,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
              Layout::run>(sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
                           int64_t{rank} * slice + lo, k);
       }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
+      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, false, true>(
+          protocol_buffers);
       for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
            chunk += grid, ++k) {
         const int lo = chunk * kChunkN;
