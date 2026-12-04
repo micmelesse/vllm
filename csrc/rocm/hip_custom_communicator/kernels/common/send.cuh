@@ -1098,9 +1098,11 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
     // The Simple protocols' step is the phase's (ProtocolBuffers' step): read
     // from the wave's slot once a launch, then sync's.
     if (protocol_buffers.step == 0)
-      protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+      protocol_buffers.step = (uint64_t{1} << 32) |
+                              __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
                                                      __MEMORY_SCOPE_SYSTEM);
-    step[0][0][0] = static_cast<int32_t>(protocol_buffers.step);
+    step[0][0][0] =
+        static_cast<int32_t>(static_cast<uint32_t>(protocol_buffers.step));
   } else if constexpr (!ZERO_COPY) {
     step[0][0][0] = static_cast<int32_t>(__scoped_atomic_load_n(
         step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));

@@ -214,7 +214,10 @@ struct ProtocolBuffers {
   // register, and nothing it places from changes within a phase. The
   // kernel's argument is the block's copy, which the primitives keep; the
   // stages hand it on unread.
-  uint32_t step;
+  // EXPERIMENT post-add-assume: held as (1 << 32) | step once read, so a held
+  // step is never 0 whatever its value (the Simple step wraps plainly), and 0
+  // alone means "not read yet".
+  uint64_t step;
 };
 
 namespace internal {

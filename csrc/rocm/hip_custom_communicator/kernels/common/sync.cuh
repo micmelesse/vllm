@@ -22,7 +22,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
                          int64_t counters_stride_kind,
                          int64_t counters_stride_block,
                          int64_t counters_stride_peer, int counters_size_block,
-                         int counters_size_peer, uint32_t& step,
+                         int counters_size_peer, uint64_t& step,
                          uint32_t* step_at, uint32_t* block_steps,
                          int64_t steps_stride_wave, uint32_t* status_ptr,
                          int64_t status_stride_field, int status_size_field,
@@ -64,7 +64,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
   // holds 0: the same value). The Simple step wraps plainly, as the counters
   // do (its banks of two still alternate).
   const uint32_t last = step != 0
-                            ? step
+                            ? static_cast<uint32_t>(step)
                             : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
                                                      __MEMORY_SCOPE_SYSTEM);
   const uint32_t next = last + 1u;
@@ -109,7 +109,7 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
     if constexpr (!STARTED) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
   if constexpr (kWaves > 1) __syncthreads();
-  step = next;
+  step = (uint64_t{1} << 32) | next;
 }
 
 }  // namespace internal
