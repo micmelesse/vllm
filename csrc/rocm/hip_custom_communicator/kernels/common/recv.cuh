@@ -592,6 +592,14 @@ DINLINE void recv_simple_push(ProtocolBuffers& protocol_buffers, int input_rank,
                                   protocol_buffers.inbox_size_m
                             : protocol_buffers.inbox_size_m,
             size_n = protocol_buffers.inbox_size_n;
+  // This rank's inbox: its address is scalar, read before the step, which
+  // gives the region in it.
+  const char* const inbox_base = static_cast<const char*>(
+      __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
+              protocol_buffers.inbox_ptr_array_size == 1
+          ? protocol_buffers.inbox_ptr_array[0]
+          : ptr_array_at(protocol_buffers.inbox_ptr_array,
+                         protocol_buffers.inbox_ptr_array_size, self));
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then sync's, which also advances it.
@@ -616,15 +624,7 @@ DINLINE void recv_simple_push(ProtocolBuffers& protocol_buffers, int input_rank,
       int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
           protocol_buffers.inbox_stride_bank;
-  // This rank's inbox: its address is scalar.
-  const char* const inbox =
-      static_cast<const char*>(
-          __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-                  protocol_buffers.inbox_ptr_array_size == 1
-              ? protocol_buffers.inbox_ptr_array[0]
-              : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, self)) +
-      region;
+  const char* const inbox = inbox_base + region;
   const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (k + 1) * tile_rows > protocol_buffers.inbox_size_m)
