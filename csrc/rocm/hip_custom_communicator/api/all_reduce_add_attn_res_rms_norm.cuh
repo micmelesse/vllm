@@ -289,38 +289,21 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
       : quantization == Quantization::int4
           ? block_x / s.world * kInt4Group
           : (tile_n + elems - 1) / elems * elems;
-  // A block's tiles a phase, as the kernel walks them: rows a block times
-  // the one-shot's spans a row, or the two-shot's tiles of a share.
-  int64_t tiles_a_block = 0;
+  // A row of the inbox: the two-shot's no longer than its share. A phase is
+  // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t row_elems = span;
-  {
-    const int64_t rows = input_size_m;
-    const int64_t rows_a_block = (rows + grid_x - 1) / grid_x;
-    if (!simple_two_shot) {
-      tiles_a_block = rows_a_block * ((n + span - 1) / span);
-    } else {
-      const int64_t unit =
-          quantization == Quantization::int4 ? kInt4Group : elems;
-      const int64_t units =
-          quantization == Quantization::int4 ? int4_groups(n) : n / elems;
-      const int64_t slice = (units + s.world - 1) / s.world * unit;
-      row_elems = std::min(span, slice);
-      tiles_a_block = rows_a_block * ((slice + span - 1) / span);
-    }
-    tiles_a_block = std::max<int64_t>(1, tiles_a_block);
-  }
-  // A phase is as many of a block's tiles as the inbox holds.
-  {
-    const int64_t fits =
-        s.symmetric.inbox_bytes / (int64_t{s.world} * kSimpleBanks * row_elems *
-                                   e * int64_t{grid_x} * int64_t{1});
-    tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
+  if (simple_two_shot) {
+    const int64_t unit =
+        quantization == Quantization::int4 ? kInt4Group : elems;
+    const int64_t units =
+        quantization == Quantization::int4 ? int4_groups(n) : n / elems;
+    const int64_t slice = (units + s.world - 1) / s.world * unit;
+    row_elems = std::min(span, slice);
   }
   const std::optional<ProtocolBuffers> protocol_buffers =
-      layout_protocol_buffers(s, protocol, grid_x, grid_x * tiles_a_block,
-                              row_elems, e, pack,
-                              quantization == Quantization::int4, tiles_a_block,
-                              nullptr, 0, 0, 0, 0);
+      layout_protocol_buffers(s, protocol, grid_x, row_elems, e, pack,
+                              quantization == Quantization::int4, nullptr, 0, 0,
+                              0, 0);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

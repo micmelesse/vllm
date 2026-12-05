@@ -1,6 +1,8 @@
 #pragma once
 
 // Opens the communicator: allocates its buffers and maps every peer's over IPC.
+// The Simple inboxes' regions (REGIONS, kernels/common/types.cuh) are the
+// caller's: simple_blocks blocks', chunk_bytes a writer in each bank.
 
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
@@ -10,6 +12,8 @@
 
 OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
                                       int64_t max_rows, int64_t max_cols,
+                                      int64_t simple_blocks,
+                                      int64_t chunk_bytes,
                                       double timeout_seconds) {
   using namespace hip_custom_communicator;
   using namespace hip_custom_communicator::internal;
@@ -29,7 +33,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   if (rank < 0 || rank >= world ||
       std::find(kWorlds.begin(), kWorlds.end(), world) == kWorlds.end())
     return {error_code(Error::world_not_built), 0, ""};
-  if (max_rows < 1 || max_cols < 1)
+  if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 || chunk_bytes < 1)
     return {error_code(Error::field_not_positive), 0, ""};
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, static_cast<int>(device)) != hipSuccess) {
@@ -79,6 +83,11 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   const int64_t lamport_blocks = 1024;
   const int64_t lamport_bytes =
       kLamportBanks * lamport_blocks * world * unfenced_slot_bytes;
+  // The Simple inboxes' regions (REGIONS): no more blocks than the steps and
+  // counters hold, and each region where an INT4 payload's scales align.
+  if (simple_blocks > std::min(max_blocks, lamport_blocks) ||
+      chunk_bytes % kInt4ScalesAlign != 0)
+    return {error_code(Error::field_out_of_range), 0, ""};
 
   const int64_t scratch_shares = 16;
 
@@ -121,13 +130,11 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   symmetric.lamport_blocks = lamport_blocks;
   symmetric.unfenced_bytes = unfenced_bytes;
   symmetric.lamport_bytes = lamport_bytes;
-  // A Simple inbox holds a phase in each of its banks (sync): every writer's
-  // share of the widest message (2-byte elements; INT4 payloads are smaller),
-  // a chunk of rounding a writer, and no less than a row a block's rounds.
-  const int64_t simple_phase_bytes =
-      std::max(max_rows * max_cols * 2 + world * int64_t{64 << 10},
-               lamport_blocks * world * unfenced_slot_bytes);
-  symmetric.inbox_bytes = kSimpleBanks * simple_phase_bytes;
+  // A Simple inbox (REGIONS): a block's own region in each of its banks (a
+  // phase a bank, sync), a chunk a writer.
+  symmetric.simple_blocks = simple_blocks;
+  symmetric.chunk_bytes = chunk_bytes;
+  symmetric.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
   symmetric.counters_bytes = counters_bytes;
   s->step_blocks = lamport_blocks;
   s->input_tables.slots = input_table_slots;

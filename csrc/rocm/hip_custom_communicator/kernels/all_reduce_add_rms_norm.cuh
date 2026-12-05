@@ -186,15 +186,15 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
   if constexpr (!CHUNKED)
     load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
         weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, n, 1, n, w, 0, 0, 1);
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
-  // every rank (the k-th its k), a sync, then every rank's copy of each,
-  // summed.
+  // A phase at a time (a chunk's rows of tiles, a tile a row): each of its
+  // tiles to every rank (the k-th its k), a sync, then every rank's copy of
+  // each, summed.
   const int spans = (n + kSpan - 1) / kSpan;
   const int stride_m = static_cast<int>(gridDim.x) * TILE_M;
   const int first_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int tiles =
       first_m < m ? (m - first_m + stride_m - 1) / stride_m * spans : 0;
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  const int per_phase = protocol_buffers.inbox_size_m;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
     for (int q = first, k = 0; q < last; ++q, ++k) {
@@ -296,15 +296,16 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles (the
-  // k-th its k) through the reduce-scatter, a sync, the sums through the
-  // all-gather, a sync, then each stored, a row normalized at its last tile.
+  // A phase at a time (a chunk's rows of tiles, a tile a row): each of its
+  // tiles (the k-th its k) through the reduce-scatter, a sync, the sums through
+  // the all-gather, a sync, then each stored, a row normalized at its last
+  // tile.
   const int tiles_a_row = (slice + kTileN - 1) / kTileN;
   const int first_m = static_cast<int>(blockIdx.x);
   const int stride_m = static_cast<int>(gridDim.x);
   const int tiles =
       first_m < m ? (m - first_m + stride_m - 1) / stride_m * tiles_a_row : 0;
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  const int per_phase = protocol_buffers.inbox_size_m;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
     for (int q = first, k = 0; q < last; ++q, ++k) {

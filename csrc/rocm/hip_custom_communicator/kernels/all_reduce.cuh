@@ -44,9 +44,13 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
   const int grid = static_cast<int>(gridDim.x);
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles to
-  // every rank, a sync, then every rank's copy of each, summed.
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  // A phase at a time: each of its tiles to every rank, a sync, then every
+  // rank's copy of each, summed. A Simple phase is as many tiles as a chunk
+  // has rows (a tile a row, ProtocolBuffers' inbox_size_m); LL's and
+  // Lamport's, one.
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
+  const int per_phase = kSimple ? protocol_buffers.inbox_size_m : 1;
   for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
     for (int t = first, k = 0; k < per_phase && t < tiles; t += grid, ++k) {
       const int offs_m = t / tiles_n * TILE_M, offs_n = t % tiles_n * kTileN;
@@ -162,8 +166,9 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     // The payload's scales follow every slot's and row's values. Each tile's
     // part to its rank, a sync; each tile's parts summed and the sum to every
     // rank, a sync; each tile's sums stored.
-    // A phase's worth of tiles at a time (ProtocolBuffers' tiles_a_phase).
-    const int per_phase = protocol_buffers.tiles_a_phase;
+    // A phase at a time: a chunk's rows of tiles, a tile a row
+    // (ProtocolBuffers' inbox_size_m).
+    const int per_phase = protocol_buffers.inbox_size_m;
     for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
       for (int tile = first, k = 0; k < per_phase && tile < tiles;
            tile += grid, ++k) {
@@ -187,9 +192,10 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         // the phase's tiles q, q + WORLD, ..., so no shared memory is needed
         // and a sum is quantized once, not once a lane group.
         const int q = static_cast<int>(threadIdx.x) / kLanes;
-        for (int k0 = 0; k0 < per_phase; k0 += WORLD) {
+        const int in_phase = min(per_phase, (tiles - first + grid - 1) / grid);
+        for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
           const int k = k0 + q, tile = first + k * grid;
-          if (k >= per_phase || tile >= tiles) continue;
+          if (k >= in_phase) continue;
           const int lo = tile * kTileN;
           const int end_me = min(share_me, lo + kTileN);
           // A recv reads at least a group, past the end when the share is
@@ -279,7 +285,8 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         static_cast<int>((units + WORLD - 1) / WORLD * kPackElems);
     constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
     const int tiles = (slice + kTileN - 1) / kTileN;
-    const int per_phase = protocol_buffers.tiles_a_phase;
+    // A phase at a time: a chunk's rows of tiles, a tile a row.
+    const int per_phase = protocol_buffers.inbox_size_m;
     for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
       next::send<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                  PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(

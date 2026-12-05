@@ -391,16 +391,16 @@ DINLINE void send_simple_push(const INPUT& input,
   // The tile's rows, in the next step's bank (sync); the Simple step wraps
   // plainly (sync, post-add).
   const uint32_t next = protocol_buffers.step + 1u;
-  const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
+  // The block's own region (REGIONS) in it.
+  const int64_t region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+      static_cast<int64_t>(next % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
   const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-  const int rows_a_block = protocol_buffers.rows_a_block;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      ((k + 1) * tile_rows > rows_a_block ||
-       rows_a_block * static_cast<int>(gridDim.x) > bank_rows))
+      (k + 1) * tile_rows > protocol_buffers.inbox_size_m)
     internal::check_failed();
-  const int offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
-                     static_cast<int>(blockIdx.x) * rows_a_block +
-                     k * tile_rows;
+  const int offs_m = k * tile_rows;
   const int clip_m = offs_m + rows;
   const int tid = static_cast<int>(threadIdx.x);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && BROADCAST && output_rank_count != 1)
@@ -422,7 +422,7 @@ DINLINE void send_simple_push(const INPUT& input,
       char* const slot =
           ptr_array_at(protocol_buffers.inbox_ptr_array,
                        protocol_buffers.inbox_ptr_array_size, owner) +
-          int64_t{self} * stride_slot * int64_t{sizeof(U)};
+          region + int64_t{self} * stride_slot * int64_t{sizeof(U)};
       const uint32_t row_bytes =
           static_cast<uint32_t>(stride_m * int64_t{sizeof(U)});
 #pragma unroll
@@ -452,12 +452,15 @@ DINLINE void send_simple_push(const INPUT& input,
       // lane.
       const int first_rank = __builtin_amdgcn_readfirstlane(r);
       char* const output =
-          __builtin_amdgcn_ballot_w64(r != first_rank) == 0
-              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, first_rank)
-              : lane_ptr_array_at<void, WORLD>(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, r);
+          static_cast<char*>(
+              __builtin_amdgcn_ballot_w64(r != first_rank) == 0
+                  ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                 protocol_buffers.inbox_ptr_array_size,
+                                 first_rank)
+                  : lane_ptr_array_at<void, WORLD>(
+                        protocol_buffers.inbox_ptr_array,
+                        protocol_buffers.inbox_ptr_array_size, r)) +
+          region;
       U* const to = reinterpret_cast<U*>(output) + int64_t{offs_m} * stride_m;
       const int64_t first = int64_t{self} * stride_slot;
       if constexpr (!kGroup) {
@@ -679,24 +682,25 @@ DINLINE void send_simple_pull(const INPUT& input,
     // The tile's rows, in the next step's bank (sync); the Simple step wraps
     // plainly (sync, post-add).
     const uint32_t next = protocol_buffers.step + 1u;
-    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
+    // The block's own region (REGIONS) in it.
+    const int64_t region =
+        int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+        static_cast<int64_t>(next % kSimpleBanks) *
+            protocol_buffers.inbox_stride_bank;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
-    const int rows_a_block = protocol_buffers.rows_a_block;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        ((k + 1) * tile_rows > rows_a_block ||
-         rows_a_block * static_cast<int>(gridDim.x) > bank_rows))
+        (k + 1) * tile_rows > protocol_buffers.inbox_size_m)
       internal::check_failed();
-    const int offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
-                       static_cast<int>(blockIdx.x) * rows_a_block +
-                       k * tile_rows;
+    const int offs_m = k * tile_rows;
     const int clip_m = offs_m + rows;
     const int tid = static_cast<int>(threadIdx.x);
     if constexpr (BROADCAST)
       if (output_rank != self) return;
     // This rank's own inbox: its address is scalar.
-    char* const output =
-        ptr_array_at(protocol_buffers.inbox_ptr_array,
-                     protocol_buffers.inbox_ptr_array_size, self);
+    char* const output = static_cast<char*>(ptr_array_at(
+                             protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, self)) +
+                         region;
     if constexpr (LAYOUT == Layout::tile) {
       static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                     "a simple_pull tile is an exact one of one row");
@@ -875,7 +879,7 @@ DINLINE void send_simple_pull(const INPUT& input,
 // THE NEXT PRIMITIVES (next::, the phase-level ones the stages move to; the
 // per-tile leaves above go when the last stage has moved, and next:: with
 // them). A phase is a block's tiles of it: the tiles first, first + grid, ...,
-// tiles_a_phase of them at most, k the tile's index among them.
+// a chunk's rows of them at most, k the tile's index among them.
 namespace next {
 
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
@@ -916,7 +920,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int share_w = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
   const int grid = static_cast<int>(gridDim.x);
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  const int per_phase = protocol_buffers.inbox_size_m;
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -938,12 +942,12 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
         __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
   const uint32_t next = protocol_buffers.step + 1u;
-  const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
-  const int rows_a_block = protocol_buffers.rows_a_block;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && rows_a_block * grid > bank_rows)
-    internal::check_failed();
-  const int offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
-                     static_cast<int>(blockIdx.x) * rows_a_block;
+  // The block's own region (REGIONS) in it.
+  const int64_t region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+      static_cast<int64_t>(next % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
                 stride_n = protocol_buffers.inbox_stride_n;
@@ -951,18 +955,20 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
   char* const output =
-      __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-          ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                         protocol_buffers.inbox_ptr_array_size, first_rank)
-          : lane_ptr_array_at<void, WORLD>(
-                protocol_buffers.inbox_ptr_array,
-                protocol_buffers.inbox_ptr_array_size, w);
+      static_cast<char*>(
+          __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, first_rank)
+              : lane_ptr_array_at<void, WORLD>(
+                    protocol_buffers.inbox_ptr_array,
+                    protocol_buffers.inbox_ptr_array_size, w)) +
+      region;
   const int64_t slot = int64_t{self} * stride_slot;
 
   // The phase's tiles.
   for (int tile = first, k = 0; k < per_phase && tile < tiles;
        tile += grid, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -972,8 +978,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
           input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
           size_n, size_m, end_w, part, 0, lo, 1);
     const int cols = max(end_w - lo, 0);
-    DTYPE* const to =
-        reinterpret_cast<DTYPE*>(output) + int64_t{offs_m + k} * stride_m;
+    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int c = tid % kLanes + p * kLanes;
@@ -1056,7 +1061,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     const int share_w = static_cast<int>(
         max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
     const int grid = static_cast<int>(gridDim.x);
-    const int per_phase = protocol_buffers.tiles_a_phase;
+    const int per_phase = protocol_buffers.inbox_size_m;
 
     // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
     // the wave's slot once a launch, then the waits'.
@@ -1074,26 +1079,27 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
           __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
     const uint32_t next = protocol_buffers.step + 1u;
-    const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
-    const int rows_a_block = protocol_buffers.rows_a_block;
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && rows_a_block * grid > bank_rows)
-      internal::check_failed();
-    const int offs_m = static_cast<int>(next % kSimpleBanks) * bank_rows +
-                       static_cast<int>(blockIdx.x) * rows_a_block;
+    // The block's own region (REGIONS) in it.
+    const int64_t region =
+        int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+        static_cast<int64_t>(next % kSimpleBanks) *
+            protocol_buffers.inbox_stride_bank;
+    const int rows_a_chunk = protocol_buffers.inbox_size_m;
     const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                   stride_m = protocol_buffers.inbox_stride_m,
                   stride_n = protocol_buffers.inbox_stride_n;
 
     // This rank's own inbox: its address is scalar; at receiver w's slot.
-    char* const output =
-        ptr_array_at(protocol_buffers.inbox_ptr_array,
-                     protocol_buffers.inbox_ptr_array_size, self);
+    char* const output = static_cast<char*>(ptr_array_at(
+                             protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, self)) +
+                         region;
     const int64_t slot = int64_t{w} * stride_slot;
 
     // The phase's tiles.
     for (int tile = first, k = 0; k < per_phase && tile < tiles;
          tile += grid, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
       const int lo = tile * kTileN;
       const int end_w = min(share_w, lo + kTileN);
@@ -1104,7 +1110,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
             size_n, size_m, end_w, part, 0, lo, 1);
       const int cols = max(end_w - lo, 0);
       DTYPE* const to =
-          reinterpret_cast<DTYPE*>(output) + int64_t{offs_m + k} * stride_m;
+          reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int c = tid % kLanes + p * kLanes;

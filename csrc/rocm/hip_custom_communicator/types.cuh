@@ -142,6 +142,9 @@ struct InputTables {
 struct SymmetricMemory {
   int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0,
           lamport_blocks = 0;
+  // A Simple inbox's regions (REGIONS, kernels/common/types.cuh): a block's
+  // own for simple_blocks blocks, chunk_bytes a writer in each bank.
+  int64_t simple_blocks = 0, chunk_bytes = 0;
 
   int64_t unfenced_bytes = 0, lamport_bytes = 0, inbox_bytes = 0,
           counters_bytes = 0;
@@ -150,8 +153,8 @@ struct SymmetricMemory {
   // Lamport's inbox, LL's rows but lamport_blocks of them a bank, all data;
   // its every position is the sentinel until its data arrives.
   char* lamport = nullptr;
-  // simple_push's buffer and simple_pull's, one each: its inbox (Lamport's
-  // rows in one bank, inbox_bytes) then its counters (COUNTERS,
+  // simple_push's buffer and simple_pull's, one each: its inbox (REGIONS,
+  // inbox_bytes) then its counters (COUNTERS,
   // kernels/common/types.cuh; [tail, head][block][peer], counters_bytes).
   // A protocol owns its buffer and its steps and touches no other
   // protocol's, so any order of calls across protocols is safe.

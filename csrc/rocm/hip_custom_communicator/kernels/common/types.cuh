@@ -179,6 +179,14 @@ constexpr int kTilePackElems =
 // another's.
 enum class Counter : int { tail, head };
 
+// REGIONS, a Simple inbox's layout, fixed at open: [block][bank][slot][chunk],
+// a chunk chunk_size bytes, the most a block moves to one peer in one phase.
+// Block b writes and reads only its own regions, b's in each bank, so its
+// counters and banks (COUNTERS, sync) order every access to them, whatever the
+// grid and rows of the launches before and after; a launch lays only its rows
+// out within a region (a chunk a slot, rows of row_elems; an INT4 payload's
+// values for every slot, then their scales).
+//
 // A launch's protocol buffers, read-only: this rank (its slot in every inbox),
 // the protocol's inbox (every rank's address, and its layout), the registered
 // inputs (ZERO_COPY's), its counters, its steps (STEPS), and the status record
@@ -190,6 +198,11 @@ struct ProtocolBuffers {
   int inbox_ptr_array_size;
   int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
   int inbox_size_slot, inbox_size_m, inbox_size_n;
+  // A Simple inbox's region strides (bytes, REGIONS): block b's region in
+  // bank j is at b * inbox_stride_block + j * inbox_stride_bank, its slots
+  // and rows (inbox_size_m of them, a chunk's) within it. LL and Lamport,
+  // 0: their lines are fixed.
+  int64_t inbox_stride_block, inbox_stride_bank;
   // A zero-copy launch's source: every rank's address of the launch's input
   // (its slot of the input tables, filled after the capture, before any
   // replay) and the input's layout, in elements, every rank's the same; a
@@ -210,11 +223,6 @@ struct ProtocolBuffers {
   int64_t status_stride_field;
   int status_size_field;
   uint64_t timeout_ticks;
-  // How many of a block's tiles a phase holds (sync), and the Simple
-  // protocols' rows a block in a bank (a block's tiles of a phase), the
-  // host's layout.
-  int tiles_a_phase;
-  int rows_a_block;
   // THE PHASE, the Simple protocols' own (the host leaves it 0): this wave's
   // step, held in a register from the launch's first send, recv or sync,
   // which reads it from the wave's slot (STEPS), and advanced by each sync,

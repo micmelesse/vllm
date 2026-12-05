@@ -131,35 +131,16 @@ ErrorCode hip_custom_communicator_all_reduce(
       : simple_protocol
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
           : tile_n;
-  // A block's tiles (the two-shot's of its share) a phase, as the kernel walks
-  // them: K rows a block for the Simple protocols; ll and lamport have a tile a
-  // block a phase.
-  int64_t tiles = 0;
+  // A row of the inbox: the two-shot's no longer than its share. A Simple
+  // phase is as many of a block's tiles as a chunk has rows (REGIONS); ll's
+  // and lamport's, a tile a block.
   int64_t layout_row_elems = row_elems;
   if (two_shot) {
     const int64_t unit = quantize_int4 ? kInt4Group : elems;
     const int64_t total = m * n;
     const int64_t units = (total + unit - 1) / unit;
     const int64_t slice = (units + s.world - 1) / s.world * unit;
-    tiles = (slice + row_elems - 1) / row_elems;
     layout_row_elems = std::min(row_elems, slice);
-  } else {
-    const int64_t unit =
-        quantize_int4 ? kInt4Group
-        : protocol == Protocol::ll
-            ? std::min<int64_t>(pack_bytes, kLinePayloadBytes) / e
-            : elems;
-    const int64_t tile_cols = (tile_n + unit - 1) / unit * unit;
-    tiles = (m + tile_m - 1) / tile_m * ((n + tile_cols - 1) / tile_cols);
-  }
-  int64_t tiles_a_block = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
-  const int64_t tile_rows = two_shot ? 1 : tile_m;
-  // A phase is as many of a block's tiles as the inbox holds.
-  {
-    const int64_t fits = s.symmetric.inbox_bytes /
-                         (int64_t{s.world} * kSimpleBanks * layout_row_elems *
-                          e * int64_t{grid_x} * tile_rows);
-    tiles_a_block = std::max<int64_t>(1, std::min(tiles_a_block, fits));
   }
   // A captured simple_pull exact two-shot is zero-copy, its build's ZERO_COPY
   // twin: its input takes the next slot of the input tables (InputTables),
@@ -179,8 +160,7 @@ ErrorCode hip_custom_communicator_all_reduce(
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
-          int64_t{grid_x} * tiles_a_block * tile_rows, layout_row_elems, e,
-          pack_bytes, quantize_int4, tiles_a_block, inputs_ptr_array,
+          layout_row_elems, e, pack_bytes, quantize_int4, inputs_ptr_array,
           input_stride_m, input_stride_n, input_size_m, input_size_n);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;

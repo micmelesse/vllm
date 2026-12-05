@@ -44,25 +44,26 @@ inline std::optional<std::vector<std::string>> all_gathered(
 }
 
 // A launch's protocol buffers (ProtocolBuffers, kernels/common/types.cuh): the
-// protocol's inbox laid out for `blocks` blocks and a message of `rows` rows of
-// `row_elems` elements of `elem_bytes` each, its counters and its steps; none
-// when the inbox cannot hold the message. Each protocol has one layout. LL's
-// and Lamport's are fixed lines, a row a block, so a row keeps its place from
-// launch to launch (their arrival signal is in the data); the Simple protocols'
-// are packed, a slot a writer, the message's rows in each of kSimpleBanks banks
-// (a phase a bank, sync), `tiles_a_phase` of a block's tiles a phase (ll's and
-// lamport's one). A zero-copy launch's registered inputs (`inputs_ptr_array`,
-// a slot of the input tables, and the input's layout) go beside the inbox;
-// null when the launch is not zero-copy.
+// protocol's inbox laid out for `blocks` blocks and rows of `row_elems`
+// elements of `elem_bytes` each, its counters and its steps; none when the
+// inbox cannot hold a row. Each protocol has one layout. LL's and Lamport's
+// are fixed lines, a row a block, so a row keeps its place from launch to
+// launch (their arrival signal is in the data); the Simple protocols' are
+// fixed regions (REGIONS), a block's own in each of kSimpleBanks banks (a
+// phase a bank, sync), each a chunk a writer: a launch's rows fill a chunk,
+// as many of a block's tiles a phase as it has rows (a tile a row). A
+// zero-copy launch's registered inputs (`inputs_ptr_array`, a slot of the
+// input tables, and the input's layout) go beside the inbox; null when the
+// launch is not zero-copy.
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
-    const CommsState& s, Protocol protocol, int64_t blocks, int64_t rows,
-    int64_t row_elems, int64_t elem_bytes, int64_t pack_bytes,
-    bool quantize_int4, int64_t tiles_a_phase,
+    const CommsState& s, Protocol protocol, int64_t blocks, int64_t row_elems,
+    int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4,
     const void* const* inputs_ptr_array, int64_t inputs_stride_m,
     int64_t inputs_stride_n, int64_t inputs_size_m, int64_t inputs_size_n) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
-  int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0;
+  int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0,
+          stride_block = 0, stride_bank = 0;
   if (protocol == Protocol::ll || protocol == Protocol::lamport) {
     const bool ll = protocol == Protocol::ll;
     if (ll) {
@@ -87,11 +88,19 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     stride_m = m.unfenced_slot_bytes / e;
     size_m = banks * blocks, size_n = m.unfenced_slot_bytes / e;
   } else {
-    if (s.world * kSimpleBanks * rows * row_elems * e > m.inbox_bytes ||
-        blocks > s.step_blocks || blocks > m.max_blocks)
+    // A chunk's rows: an INT4 payload's values and scales for every slot fit
+    // the region its exact rows would fill.
+    const int64_t rows_a_chunk = m.chunk_bytes / (row_elems * e);
+    if (rows_a_chunk < 1 || blocks > m.simple_blocks ||
+        blocks > s.step_blocks || blocks > m.max_blocks ||
+        (quantize_int4 &&
+         int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
+             s.world * m.chunk_bytes))
       return std::nullopt;
-    stride_slot = kSimpleBanks * rows * row_elems, stride_m = row_elems;
-    size_m = kSimpleBanks * rows, size_n = row_elems;
+    stride_slot = rows_a_chunk * row_elems, stride_m = row_elems;
+    size_m = rows_a_chunk, size_n = row_elems;
+    stride_bank = s.world * m.chunk_bytes;
+    stride_block = kSimpleBanks * stride_bank;
   }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll            ? m.unfenced_ptr_array
@@ -103,20 +112,16 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
                                         : m.simple_push_counters_ptr_array;
   uint32_t* const steps =
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
-  const bool simple =
-      protocol == Protocol::simple_push || protocol == Protocol::simple_pull;
   return ProtocolBuffers{
       s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
-      s.world, static_cast<int>(size_m), static_cast<int>(size_n),
-      inputs_ptr_array, inputs_ptr_array == nullptr ? 0 : s.world,
+      s.world, static_cast<int>(size_m), static_cast<int>(size_n), stride_block,
+      stride_bank, inputs_ptr_array, inputs_ptr_array == nullptr ? 0 : s.world,
       inputs_stride_m, inputs_stride_n, static_cast<int>(inputs_size_m),
       static_cast<int>(inputs_size_n), counters_ptr_array, s.world,
       m.max_blocks * s.world, int64_t{s.world}, int64_t{1},
       static_cast<int>(m.max_blocks), s.world, steps, int64_t{kStepWaves},
       int64_t{1}, static_cast<int>(s.step_blocks), kStepWaves, s.status_device,
       int64_t{1}, kStatusFields, s.timeout_ticks,
-      simple ? static_cast<int>(tiles_a_phase) : 1,
-      simple ? static_cast<int>(rows / blocks) : 0,
       // The phase's step: none until the kernel reads it.
       0u};
 }

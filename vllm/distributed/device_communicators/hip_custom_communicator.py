@@ -631,6 +631,75 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     return TunedTable(picks, tuple(configs))
 
 
+def _cdiv(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+def simple_regions(
+    table: TunedTable, world: int, max_rows: int, max_cols: int
+) -> tuple[int, int]:
+    """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
+    blocks that own one (the widest Simple grid among the table's configs) and
+    a region's chunk, the bytes a block moves to one peer in one phase: the
+    most any of this world's Simple picks moves a phase today (its tiles a
+    block, as many as the old shared inbox held, of max_rows rows of
+    max_cols), so no pick takes more phases than it did. The layout mirrors
+    the C++ API's (api/*.cuh); one place, so a table field can replace it."""
+    blocks = max(
+        (
+            c.grid_x
+            for c in table.configs
+            if c.protocol in ("simple_push", "simple_pull")
+        ),
+        default=1,
+    )
+    chunk = 1
+    for i, c in table.picks.items():
+        if (
+            i.world != world
+            or i.hidden > max_cols
+            or c.protocol not in ("simple_push", "simple_pull")
+        ):
+            continue
+        e = _DTYPE_BYTES[i.dtype]
+        m, n, g = min(i.tokens, max_rows), i.hidden, c.grid_x
+        elems = c.pack_bytes // e
+        int4 = c.quantization == "int4"
+        two_shot = c.algorithm == "two_shot"
+        unit = 32 if int4 else elems
+        if two_shot:
+            row = c.block_x // world * 32 if int4 else _cdiv(c.tile_n, elems) * elems
+        else:
+            row = _cdiv(c.tile_n, elems * c.block_x) * elems * c.block_x
+        tile_rows = 1
+        if c.kernel == "all_reduce":
+            if two_shot:
+                share = _cdiv(_cdiv(m * n, unit), world) * unit
+                tiles, row = _cdiv(share, row), min(row, share)
+            else:
+                tile_rows = c.tile_m
+                tiles = _cdiv(m, c.tile_m) * _cdiv(n, _cdiv(c.tile_n, unit) * unit)
+            tiles_a_block = max(1, _cdiv(tiles, g))
+        else:
+            rows_a_block = _cdiv(m, g)
+            if two_shot:
+                units = _cdiv(n, 32) if int4 else n // elems
+                share = _cdiv(units, world) * unit
+                tiles_a_block = rows_a_block * _cdiv(share, row)
+                row = min(row, share)
+            else:
+                tiles_a_block = rows_a_block * _cdiv(n, row)
+            tiles_a_block = max(1, tiles_a_block)
+        # The old inbox, its two banks shared by the grid's blocks.
+        shared = 2 * max(
+            max_rows * max_cols * 2 + world * (64 << 10), 1024 * world * 2048
+        )
+        fits = shared // (world * 2 * row * e * g * tile_rows)
+        chunk = max(chunk, max(1, min(tiles_a_block, fits)) * tile_rows * row * e)
+    # A region keeps an INT4 payload's scales aligned (kInt4ScalesAlign).
+    return blocks, _cdiv(chunk, 256) * 256
+
+
 def open_state(
     cpu_group: ProcessGroup,
     device_group: ProcessGroup,
@@ -658,20 +727,27 @@ def open_state(
             f"not the communicator's {device.index}",
         )
         return Error.wrong_device
+    # The table first: the inboxes' regions are its (simple_regions).
+    tuned_table = parse_tuned_table(
+        tuned_path, torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    )
+    if not isinstance(tuned_table, TunedTable):
+        return tuned_table
+    simple_blocks, chunk_bytes = simple_regions(
+        tuned_table, device_group.size(), max_rows, max_cols
+    )
     error, handle, arch = torch.ops._rocm_C.hip_custom_communicator_open(
         group=cpu_group.group_name,
         device=device.index,
         max_rows=max_rows,
         max_cols=max_cols,
+        simple_blocks=simple_blocks,
+        chunk_bytes=chunk_bytes,
         timeout_seconds=timeout_seconds,
     )
     if error is not None:
         logger.error("HipCustomCommunicator open: C++'s open: %s", Error(error).name)
         return Error(error)
-    tuned_table = parse_tuned_table(tuned_path, arch)
-    if not isinstance(tuned_table, TunedTable):
-        close_state(handle, alone=False)
-        return tuned_table
     global _exit_hooks_installed
     if not _exit_hooks_installed:
         _exit_hooks_installed = True

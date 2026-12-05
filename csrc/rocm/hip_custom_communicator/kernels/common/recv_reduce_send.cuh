@@ -51,7 +51,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
   const int grid = static_cast<int>(gridDim.x);
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  const int per_phase = protocol_buffers.inbox_size_m;
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -132,40 +132,44 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   if constexpr (kWaves > 1) __syncthreads();
   protocol_buffers.step = next;
 
-  // The read tiles' rows, in the step's bank (the wait's); the sent ones', in
-  // the next step's.
-  const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
-  const int rows_a_block = protocol_buffers.rows_a_block;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && rows_a_block * grid > bank_rows)
-    internal::check_failed();
-  const int from_m =
-      static_cast<int>(protocol_buffers.step % kSimpleBanks) * bank_rows +
-      static_cast<int>(blockIdx.x) * rows_a_block;
-  const int to_m =
-      static_cast<int>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          bank_rows +
-      static_cast<int>(blockIdx.x) * rows_a_block;
+  // The block's own regions (a chunk a slot): the read tiles', in the step's
+  // bank (the wait's); the sent ones', in the next step's.
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
                 stride_n = protocol_buffers.inbox_stride_n;
 
   // This rank's own inbox: its address is scalar.
-  const void* const inbox =
-      __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-              protocol_buffers.inbox_ptr_array_size == 1
-          ? protocol_buffers.inbox_ptr_array[0]
-          : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                         protocol_buffers.inbox_ptr_array_size, self);
+  const char* const inbox =
+      static_cast<const char*>(
+          __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
+                  protocol_buffers.inbox_ptr_array_size == 1
+              ? protocol_buffers.inbox_ptr_array[0]
+              : ptr_array_at(protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, self)) +
+      from_region;
 
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
   char* const output =
-      __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-          ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                         protocol_buffers.inbox_ptr_array_size, first_rank)
-          : lane_ptr_array_at<void, WORLD>(
-                protocol_buffers.inbox_ptr_array,
-                protocol_buffers.inbox_ptr_array_size, w);
+      static_cast<char*>(
+          __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, first_rank)
+              : lane_ptr_array_at<void, WORLD>(
+                    protocol_buffers.inbox_ptr_array,
+                    protocol_buffers.inbox_ptr_array_size, w)) +
+      to_region;
   // Read at writer w's slot; sent at this rank's.
   const int64_t from_slot = int64_t{w} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -173,7 +177,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   // The phase's tiles.
   for (int tile = first, k = 0; k < per_phase && tile < tiles;
        tile += grid, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
     const int lo = tile * kTileN;
     const int end_me = min(share_me, lo + kTileN);
@@ -183,7 +187,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     DTYPE got[1][kPacks][kPackElems];
     // A pack past the tile reads the tile's last: it goes nowhere.
     const DTYPE* const from =
-        reinterpret_cast<const DTYPE*>(inbox) + int64_t{from_m + k} * stride_m;
+        reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int n = tid % kLanes + p * kLanes;
@@ -202,8 +206,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
     // The same sum from every lane group.
     const int cols = max(end_me - lo, 0);
-    DTYPE* const to =
-        reinterpret_cast<DTYPE*>(output) + int64_t{to_m + k} * stride_m;
+    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int c = tid % kLanes + p * kLanes;
@@ -282,7 +285,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
   const int grid = static_cast<int>(gridDim.x);
-  const int per_phase = protocol_buffers.tiles_a_phase;
+  const int per_phase = protocol_buffers.inbox_size_m;
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -365,19 +368,19 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   if constexpr (kWaves > 1) __syncthreads();
   protocol_buffers.step = next;
 
-  // The read tiles' rows, in the step's bank (the wait's); the sent ones', in
-  // the next step's.
-  const int bank_rows = protocol_buffers.inbox_size_m / kSimpleBanks;
-  const int rows_a_block = protocol_buffers.rows_a_block;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && rows_a_block * grid > bank_rows)
-    internal::check_failed();
-  const int from_m =
-      static_cast<int>(protocol_buffers.step % kSimpleBanks) * bank_rows +
-      static_cast<int>(blockIdx.x) * rows_a_block;
-  const int to_m =
-      static_cast<int>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          bank_rows +
-      static_cast<int>(blockIdx.x) * rows_a_block;
+  // The block's own regions (a chunk a slot): the read tiles', in the step's
+  // bank (the wait's); the sent ones', in the next step's.
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
                 stride_n = protocol_buffers.inbox_stride_n;
@@ -385,7 +388,8 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   // This rank's own inbox, where the sum is stored: its address is scalar.
   char* const output =
       ptr_array_at(protocol_buffers.inbox_ptr_array,
-                   protocol_buffers.inbox_ptr_array_size, self);
+                   protocol_buffers.inbox_ptr_array_size, self) +
+      to_region;
   // Read at this rank's slot; the sum stored at its own too.
   const int64_t from_slot = int64_t{self} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -408,22 +412,24 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   } else {
     // Writer w's inbox: one for the wave, its address scalar, or one a lane.
     const int first_rank = __builtin_amdgcn_readfirstlane(w);
-    inbox =
-        __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-                protocol_buffers.inbox_ptr_array_size == 1
-            ? protocol_buffers.inbox_ptr_array[0]
-        : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-            ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                           protocol_buffers.inbox_ptr_array_size, first_rank)
-            : lane_ptr_array_at<void, WORLD>(
-                  protocol_buffers.inbox_ptr_array,
-                  protocol_buffers.inbox_ptr_array_size, w);
+    inbox = static_cast<const char*>(
+                __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
+                        protocol_buffers.inbox_ptr_array_size == 1
+                    ? protocol_buffers.inbox_ptr_array[0]
+                : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+                    ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                   protocol_buffers.inbox_ptr_array_size,
+                                   first_rank)
+                    : lane_ptr_array_at<void, WORLD>(
+                          protocol_buffers.inbox_ptr_array,
+                          protocol_buffers.inbox_ptr_array_size, w)) +
+            from_region;
   }
 
   // The phase's tiles.
   for (int tile = first, k = 0; k < per_phase && tile < tiles;
        tile += grid, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
     const int lo = tile * kTileN;
     const int end_me = min(share_me, lo + kTileN);
@@ -467,8 +473,8 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       __builtin_amdgcn_sched_barrier(0);
     } else {
       // A pack past the tile reads the tile's last: it goes nowhere.
-      const DTYPE* const from = reinterpret_cast<const DTYPE*>(inbox) +
-                                int64_t{from_m + k} * stride_m;
+      const DTYPE* const from =
+          reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int n = tid % kLanes + p * kLanes;
@@ -488,8 +494,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
     // The same sum from every lane group.
     const int cols = max(end_me - lo, 0);
-    DTYPE* const to =
-        reinterpret_cast<DTYPE*>(output) + int64_t{to_m + k} * stride_m;
+    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int c = tid % kLanes + p * kLanes;
