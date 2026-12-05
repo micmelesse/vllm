@@ -108,6 +108,12 @@ DINLINE void sync_simple(int self, uint32_t* const* counters_ptr_array,
       __builtin_amdgcn_endpgm();
     }
     if constexpr (!STARTED) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    // REPRO ONLY: rank 1 reads each phase 2 ms after its sync, so a peer's
+    // next launch runs while rank 1 still reads this one's inbox.
+    if (self == 1) {
+      const uint64_t d0 = wall_clock64();
+      while (wall_clock64() - d0 < 200000) __builtin_amdgcn_s_sleep(10);
+    }
   }
   if constexpr (kWaves > 1) __syncthreads();
   step = next;
