@@ -127,7 +127,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   const int64_t simple_phase_bytes =
       std::max(max_rows * max_cols * 2 + world * int64_t{64 << 10},
                lamport_blocks * world * unfenced_slot_bytes);
-  symmetric.inbox_bytes = kSimpleBanks * simple_phase_bytes;
+  symmetric.inbox_bytes = std::max<int64_t>(kSimpleBanks * simple_phase_bytes, int64_t{256} * kSimpleBanks * world * 150528);  // EXPERIMENT
   symmetric.counters_bytes = counters_bytes;
   s->step_blocks = lamport_blocks;
   s->input_tables.slots = input_table_slots;
