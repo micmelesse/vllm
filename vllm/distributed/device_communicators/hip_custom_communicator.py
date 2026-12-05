@@ -661,6 +661,8 @@ def simple_regions(
             or c.protocol not in ("simple_push", "simple_pull")
         ):
             continue
+        if i.tokens > 512:  # EXPERIMENT: a chunk for the decode picks only
+            continue
         e = _DTYPE_BYTES[i.dtype]
         m, n, g = min(i.tokens, max_rows), i.hidden, c.grid_x
         elems = c.pack_bytes // e
