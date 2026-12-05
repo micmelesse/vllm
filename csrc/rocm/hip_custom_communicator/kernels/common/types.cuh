@@ -69,6 +69,15 @@ constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
 
+// LAYOUTS: a Simple inbox's layout follows its launch's shape (the grid, a
+// block's rows, a row's elements), so one launch's rows of a block may be
+// another block's in the next. The banks keep a block's sends off the rows its
+// peers' blocks still read only while the layout stays (sync_layout). A
+// Simple protocol keeps, a slot a block, the layout of its last launch that
+// had the block: the grid, the rows a block, the inbox's row stride and rows;
+// a slot of zeros is none.
+constexpr int kLayoutWords = 4;
+
 typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 
 #ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
@@ -181,9 +190,10 @@ enum class Counter : int { tail, head };
 
 // A launch's protocol buffers, read-only: this rank (its slot in every inbox),
 // the protocol's inbox (every rank's address, and its layout), the registered
-// inputs (ZERO_COPY's), its counters, its steps (STEPS), and the status record
-// and wait limit a send or recv waits by. The host lays it out and passes it
-// as one kernel argument; stages hand it to send and recv unread.
+// inputs (ZERO_COPY's), its counters, its steps (STEPS), its layouts
+// (LAYOUTS), and the status record and wait limit a send or recv waits by. The
+// host lays it out and passes it as one kernel argument; stages hand it to send
+// and recv unread.
 struct ProtocolBuffers {
   int rank;
   char* const* inbox_ptr_array;
@@ -206,6 +216,10 @@ struct ProtocolBuffers {
   uint32_t* steps_ptr;
   int64_t steps_stride_block, steps_stride_wave;
   int steps_size_block, steps_size_wave;
+  // The protocol's layouts (LAYOUTS), this rank's: a slot a block.
+  uint32_t* layouts_ptr;
+  int64_t layouts_stride_block;
+  int layouts_size_block;
   uint32_t* status_ptr;
   int64_t status_stride_field;
   int status_size_field;

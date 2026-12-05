@@ -478,6 +478,8 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_rms_norm is simple_push or simple_pull");
+  // Where the inbox's layout moved since the last launch, a sync first.
+  sync_layout<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
   if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::one_shot)
     all_reduce_add_rms_norm_one_shot<
         PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,

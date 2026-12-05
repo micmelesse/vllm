@@ -173,6 +173,9 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   allocate(symmetric.simple_pull_inbox_ptr_array, ptr_array_bytes, false);
   allocate(s->steps,
            4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
+  allocate(s->layouts,
+           2 * lamport_blocks * kLayoutWords * int64_t{sizeof(uint32_t)},
+           false);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
   allocate(s->input_tables.device,
            input_table_slots * world * int64_t{sizeof(void*)}, false);

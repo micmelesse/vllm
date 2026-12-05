@@ -194,6 +194,10 @@ struct CommsState {
   // step_blocks blocks of kStepWaves waves each.
   uint32_t* steps = nullptr;
   int64_t step_blocks = 0;
+  // The Simple protocols' layouts (LAYOUTS, kernels/common/types.cuh): a
+  // region a protocol (simple_push, simple_pull), step_blocks slots of
+  // kLayoutWords each.
+  uint32_t* layouts = nullptr;
   uint32_t* status_device = nullptr;
   InputTables input_tables;
 };

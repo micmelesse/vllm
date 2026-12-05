@@ -312,6 +312,8 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   // returns, so it has none yet.
   static_assert(!ZERO_COPY || ALGORITHM == AllReduceAlgorithm::two_shot,
                 "zero-copy is the two-shot's");
+  // Where the inbox's layout moved since the last launch, a sync first.
+  sync_layout<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
   if constexpr (ALGORITHM == AllReduceAlgorithm::one_shot)
     all_reduce_one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,

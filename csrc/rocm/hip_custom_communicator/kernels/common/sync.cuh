@@ -147,4 +147,80 @@ DINLINE void sync(ProtocolBuffers& protocol_buffers) {
   }
 }
 
+// A Simple launch's opening, every block before its first send (LAYOUTS): a
+// sync, started (nothing sent yet), where the launch's layout is not the last
+// launch's. The banks order a block's sends after its peers' blocks' reads of
+// the same rows only while the layout stays: a peer that has passed a launch's
+// last sync runs the next launch while this rank still reads the last phase,
+// and where the layout moved, that launch's first sends land in rows this
+// rank is reading. A peer's block posts the opening sync once its launch has
+// begun, so its last launch has ended, and its reads with it. Each block reads
+// its slot, the last launch's layout or none, and writes this launch's; block
+// 0's slot holds the last launch's grid, so block 0 clears the slots of the
+// blocks that launch had and this one does not (the others are clear): every
+// rank's block decides alike. Each wave's step is read here, beside the slot.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Protocol PROTOCOL>
+DINLINE void sync_layout(ProtocolBuffers& protocol_buffers) {
+  if constexpr (PROTOCOL == Protocol::simple_push ||
+                PROTOCOL == Protocol::simple_pull) {
+    constexpr int kThreads = BLOCK_X * BLOCK_Y;
+    constexpr int kWaves = kThreads / WAVE_SIZE;
+    const int tid = static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x);
+    const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE_SIZE);
+    const int grid = static_cast<int>(gridDim.x);
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (grid > protocol_buffers.layouts_size_block ||
+         static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block))
+      internal::check_failed();
+    const uint32_t layout[kLayoutWords] = {
+        static_cast<uint32_t>(grid),
+        static_cast<uint32_t>(protocol_buffers.rows_a_block),
+        static_cast<uint32_t>(protocol_buffers.inbox_stride_m),
+        static_cast<uint32_t>(protocol_buffers.inbox_size_m)};
+    uint32_t* const layouts = protocol_buffers.layouts_ptr;
+    const int64_t stride = protocol_buffers.layouts_stride_block;
+    uint32_t* const mine = layouts + int64_t{blockIdx.x} * stride;
+    // The wave's step, in hand before the barrier: the opening sync's wave 0
+    // writes every wave's slot.
+    if (protocol_buffers.step == 0)
+      protocol_buffers.step =
+          __builtin_amdgcn_readfirstlane(__scoped_atomic_load_n(
+              protocol_buffers.steps_ptr +
+                  int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
+                  int64_t{wave} * protocol_buffers.steps_stride_wave,
+              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+    uint32_t last[kLayoutWords];
+    bool moved = false;
+#pragma unroll
+    for (int w = 0; w < kLayoutWords; ++w) {
+      last[w] = __scoped_atomic_load_n(mine + w, __ATOMIC_RELAXED,
+                                       __MEMORY_SCOPE_DEVICE);
+      moved = moved || last[w] != layout[w];
+    }
+    moved = __builtin_amdgcn_readfirstlane(moved);
+    // Every wave has read the slot before any writes it.
+    if constexpr (kWaves > 1) __syncthreads();
+    if (tid < kLayoutWords) {
+      const uint32_t word = tid == 0   ? layout[0]
+                            : tid == 1 ? layout[1]
+                            : tid == 2 ? layout[2]
+                                       : layout[3];
+      __scoped_atomic_store_n(mine + tid, word, __ATOMIC_RELAXED,
+                              __MEMORY_SCOPE_DEVICE);
+    }
+    if (blockIdx.x == 0) {
+      const int cleared =
+          static_cast<int>(__builtin_amdgcn_readfirstlane(last[0]));
+      for (int i = grid * kLayoutWords + tid; i < cleared * kLayoutWords;
+           i += kThreads)
+        __scoped_atomic_store_n(
+            layouts + int64_t{i / kLayoutWords} * stride + i % kLayoutWords, 0u,
+            __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    if (moved)
+      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, true>(
+          protocol_buffers);
+  }
+}
+
 }  // namespace hip_custom_communicator
