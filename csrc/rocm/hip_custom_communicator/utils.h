@@ -97,10 +97,13 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
          int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
              s.world * m.chunk_bytes))
       return std::nullopt;
-    stride_slot = rows_a_chunk * row_elems, stride_m = row_elems;
+    // EXPERIMENT: rows interleaved, block fastest: [bank][row][slot][block].
+    const int64_t pitch = row_elems * e;
+    stride_slot = m.simple_blocks * row_elems;
+    stride_m = s.world * stride_slot;
     size_m = rows_a_chunk, size_n = row_elems;
-    stride_bank = s.world * m.chunk_bytes;
-    stride_block = kSimpleBanks * stride_bank;
+    stride_block = pitch;
+    stride_bank = rows_a_chunk * s.world * m.simple_blocks * pitch;
   }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll            ? m.unfenced_ptr_array

@@ -561,11 +561,9 @@ DINLINE void send_simple_push(const INPUT& input,
                            : cols / kInt4Group))
               continue;
             const int64_t at = first + int64_t{offs_m} * stride_m;
-            uint8_t* const values = reinterpret_cast<uint8_t*>(output) + at / 2;
-            __fp16* const scales =
-                reinterpret_cast<__fp16*>(reinterpret_cast<uint8_t*>(output) +
-                                          int4_scales_offset(size_m, size_n)) +
-                at / kInt4Group;
+            uint8_t* const values = reinterpret_cast<uint8_t*>(output) + at * 2;
+            __fp16* const scales = reinterpret_cast<__fp16*>(
+                values + int4_scales_offset(1, size_n));
             uint32_t value_at = static_cast<uint32_t>(g) * 16;
             uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
             asm volatile("" : "+v"(value_at));
@@ -845,11 +843,9 @@ DINLINE void send_simple_pull(const INPUT& input,
                            : cols / kInt4Group))
               continue;
             const int64_t at = first + int64_t{offs_m} * stride_m;
-            uint8_t* const values = reinterpret_cast<uint8_t*>(output) + at / 2;
-            __fp16* const scales =
-                reinterpret_cast<__fp16*>(reinterpret_cast<uint8_t*>(output) +
-                                          int4_scales_offset(size_m, size_n)) +
-                at / kInt4Group;
+            uint8_t* const values = reinterpret_cast<uint8_t*>(output) + at * 2;
+            __fp16* const scales = reinterpret_cast<__fp16*>(
+                values + int4_scales_offset(1, size_n));
             uint32_t value_at = static_cast<uint32_t>(g) * 16;
             uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
             asm volatile("" : "+v"(value_at));

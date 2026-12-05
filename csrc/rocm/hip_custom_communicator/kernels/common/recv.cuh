@@ -785,7 +785,7 @@ DINLINE void recv_simple_push(ProtocolBuffers& protocol_buffers, int input_rank,
           static_assert(kRaw && kRun,
                         "an INT4 group is read raw from a dense payload");
           // Each copy's payload, at its slot: of writers input_rank on.
-          const int64_t scales_offset = int4_scales_offset(size_m, size_n);
+          const int64_t scales_offset = int4_scales_offset(1, size_n);
           const uint8_t* values[kCopies];
           const __fp16* scales[kCopies];
 #pragma unroll
@@ -794,11 +794,8 @@ DINLINE void recv_simple_push(ProtocolBuffers& protocol_buffers, int input_rank,
                 int64_t{kSlots ? (input_rank + c) % WORLD : input_rank} *
                     stride_slot +
                 int64_t{offs_m} * stride_m;
-            values[c] = reinterpret_cast<const uint8_t*>(inbox) + slot / 2;
-            scales[c] =
-                reinterpret_cast<const __fp16*>(
-                    reinterpret_cast<const uint8_t*>(inbox) + scales_offset) +
-                slot / kInt4Group;
+            values[c] = reinterpret_cast<const uint8_t*>(inbox) + slot * 2;
+            scales[c] = reinterpret_cast<const __fp16*>(values[c] + scales_offset);
           }
           uint32_t value_at = static_cast<uint32_t>(at) * 16;
           uint32_t scale_at = static_cast<uint32_t>(at) * kInt4ScaleBytes;
@@ -1153,7 +1150,7 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
             static_assert(kRaw && kRun,
                           "an INT4 group is read raw from a dense payload");
             // Each copy's payload, at its slot: of writers slot_rank on.
-            const int64_t scales_offset = int4_scales_offset(size_m, size_n);
+            const int64_t scales_offset = int4_scales_offset(1, size_n);
             const uint8_t* values[kCopies];
             const __fp16* scales[kCopies];
 #pragma unroll
@@ -1162,11 +1159,8 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
                   int64_t{kSlots ? (slot_rank + c) % WORLD : slot_rank} *
                       stride_slot +
                   int64_t{offs_m} * stride_m;
-              values[c] = reinterpret_cast<const uint8_t*>(inbox) + slot / 2;
-              scales[c] =
-                  reinterpret_cast<const __fp16*>(
-                      reinterpret_cast<const uint8_t*>(inbox) + scales_offset) +
-                  slot / kInt4Group;
+              values[c] = reinterpret_cast<const uint8_t*>(inbox) + slot * 2;
+              scales[c] = reinterpret_cast<const __fp16*>(values[c] + scales_offset);
             }
             uint32_t value_at = static_cast<uint32_t>(at) * 16;
             uint32_t scale_at = static_cast<uint32_t>(at) * kInt4ScaleBytes;
