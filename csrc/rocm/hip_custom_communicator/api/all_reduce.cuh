@@ -12,7 +12,8 @@ ErrorCode hip_custom_communicator_all_reduce(
     const std::string& algorithm_name, const std::string& protocol_name,
     int64_t grid_x, int64_t grid_y, int64_t grid_z, int64_t block_x,
     int64_t block_y, int64_t block_z, int64_t waves_per_eu, int64_t tile_m,
-    int64_t tile_n, const std::string& quantization_name, int64_t pack_bytes) {
+    int64_t tile_n, const std::string& quantization_name, int64_t pack_bytes,
+    int64_t chunk_size) {
   using namespace hip_custom_communicator;
   using namespace hip_custom_communicator::internal;
 
@@ -160,8 +161,9 @@ ErrorCode hip_custom_communicator_all_reduce(
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
-          layout_row_elems, e, pack_bytes, quantize_int4, inputs_ptr_array,
-          input_stride_m, input_stride_n, input_size_m, input_size_n);
+          layout_row_elems, e, pack_bytes, quantize_int4, chunk_size,
+          inputs_ptr_array, input_stride_m, input_stride_n, input_size_m,
+          input_size_n);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 

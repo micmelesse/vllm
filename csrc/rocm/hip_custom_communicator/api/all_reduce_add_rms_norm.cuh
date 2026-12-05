@@ -17,7 +17,8 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
     const std::string& protocol_name, int64_t grid_x, int64_t grid_y,
     int64_t grid_z, int64_t block_x, int64_t block_y, int64_t block_z,
     int64_t waves_per_eu, int64_t tile_m, int64_t tile_n,
-    const std::string& quantization_name, int64_t pack_bytes) {
+    const std::string& quantization_name, int64_t pack_bytes,
+    int64_t chunk_size) {
   using namespace hip_custom_communicator;
   using namespace hip_custom_communicator::internal;
 
@@ -238,7 +239,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   }
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(s, protocol, grid_x, row_elems, e, pack_bytes,
-                              quantize_int4, nullptr, 0, 0, 0, 0);
+                              quantize_int4, chunk_size, nullptr, 0, 0, 0, 0);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

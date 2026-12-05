@@ -50,16 +50,19 @@ inline std::optional<std::vector<std::string>> all_gathered(
 // are fixed lines, a row a block, so a row keeps its place from launch to
 // launch (their arrival signal is in the data); the Simple protocols' are
 // fixed regions (REGIONS), a block's own in each of kSimpleBanks banks (a
-// phase a bank, sync), each a chunk a writer: a launch's rows fill a chunk,
-// as many of a block's tiles a phase as it has rows (a tile a row). A
+// phase a bank, sync), each the region's chunk a writer: a launch's rows fill
+// its own chunk (`chunk_bytes`, its config's chunk_size, at most the
+// region's; a row counted at its exact width), as many of a block's tiles a
+// phase as it has rows (a tile a row); LL and Lamport take none (0). A
 // zero-copy launch's registered inputs (`inputs_ptr_array`, a slot of the
 // input tables, and the input's layout) go beside the inbox; null when the
 // launch is not zero-copy.
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     const CommsState& s, Protocol protocol, int64_t blocks, int64_t row_elems,
     int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4,
-    const void* const* inputs_ptr_array, int64_t inputs_stride_m,
-    int64_t inputs_stride_n, int64_t inputs_size_m, int64_t inputs_size_n) {
+    int64_t chunk_bytes, const void* const* inputs_ptr_array,
+    int64_t inputs_stride_m, int64_t inputs_stride_n, int64_t inputs_size_m,
+    int64_t inputs_size_n) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0,
@@ -74,10 +77,12 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
           quantize_int4
               ? (row_elems + kInt4Group - 1) / kInt4Group * kInt4GroupPacks
               : (row_elems * e + line_pack - 1) / line_pack;
-      if (row_lines > m.unfenced_slot_bytes / kLinePayloadBytes ||
+      if (chunk_bytes != 0 ||
+          row_lines > m.unfenced_slot_bytes / kLinePayloadBytes ||
           blocks > m.unfenced_blocks)
         return std::nullopt;
-    } else if ((row_elems * e + pack_bytes - 1) / pack_bytes * pack_bytes >
+    } else if (chunk_bytes != 0 ||
+               (row_elems * e + pack_bytes - 1) / pack_bytes * pack_bytes >
                    m.unfenced_slot_bytes ||
                blocks > m.lamport_blocks) {
       return std::nullopt;
@@ -88,14 +93,15 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     stride_m = m.unfenced_slot_bytes / e;
     size_m = banks * blocks, size_n = m.unfenced_slot_bytes / e;
   } else {
-    // A chunk's rows: an INT4 payload's values and scales for every slot fit
-    // the region its exact rows would fill.
-    const int64_t rows_a_chunk = m.chunk_bytes / (row_elems * e);
+    // The launch's chunk's rows: an INT4 payload's values and scales for
+    // every slot fit the chunks its exact rows would fill.
+    if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
+    const int64_t rows_a_chunk = chunk_bytes / (row_elems * e);
     if (rows_a_chunk < 1 || blocks > m.simple_blocks ||
         blocks > s.step_blocks || blocks > m.max_blocks ||
         (quantize_int4 &&
          int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
-             s.world * m.chunk_bytes))
+             s.world * chunk_bytes))
       return std::nullopt;
     stride_slot = rows_a_chunk * row_elems, stride_m = row_elems;
     size_m = rows_a_chunk, size_n = row_elems;

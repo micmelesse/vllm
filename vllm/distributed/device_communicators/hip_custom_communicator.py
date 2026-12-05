@@ -113,7 +113,15 @@ _CONFIG_KEYS = (
     "tile_k",
     "quantization",
     "pack_bytes",
+    "chunk_size",
 )
+
+# The protocols whose inboxes are chunked (a block's region, a chunk a writer:
+# REGIONS, kernels/common/types.cuh); LL's and Lamport's are fixed lines.
+_CHUNKED: tuple[Protocol, ...] = ("simple_push", "simple_pull")
+
+# A chunk is whole INT4 scale alignments (kInt4ScalesAlign).
+_CHUNK_ALIGN = 256
 
 
 TORCH_COLLECTIVE_TIMEOUT_SECONDS = 600.0
@@ -226,6 +234,10 @@ class AllReduceConfig:
     tile_n: int
     quantization: Quantization
     pack_bytes: int
+    # The bytes a block moves to a peer in a phase (NCCL's chunkSize), a row
+    # counted at its exact width: a phase is as many of a block's tiles as
+    # fit; 0 for LL and Lamport.
+    chunk_size: int
 
 
 @dataclass(frozen=True)
@@ -246,6 +258,7 @@ class AllReduceAddRmsNormConfig:
     tile_n: int
     quantization: Quantization
     pack_bytes: int
+    chunk_size: int
 
 
 @dataclass(frozen=True)
@@ -268,6 +281,7 @@ class AllReduceAddAttnResRmsNormConfig:
     tile_k: int
     quantization: Quantization
     pack_bytes: int
+    chunk_size: int
 
 
 Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
@@ -506,6 +520,19 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 f"{where}: no protocol {c['protocol']}",
             )
             return Error.tuned_table_unsound
+        chunk = c["chunk_size"]
+        if not isinstance(chunk, int) or (
+            chunk < _CHUNK_ALIGN or chunk % _CHUNK_ALIGN
+            if c["protocol"] in _CHUNKED
+            else chunk != 0
+        ):
+            logger.error(
+                "HipCustomCommunicator open: %s: %s",
+                Error.tuned_table_unsound.name,
+                f"{where}: chunk_size {chunk}: a Simple config's is whole "
+                f"{_CHUNK_ALIGN}-byte units, LL's and Lamport's 0",
+            )
+            return Error.tuned_table_unsound
         for k in ("algorithm", "tile_k"):
             if k not in own and c[k] != getattr(cls, k):
                 logger.error(
@@ -631,73 +658,16 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     return TunedTable(picks, tuple(configs))
 
 
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
-
-
-def simple_regions(
-    table: TunedTable, world: int, max_rows: int, max_cols: int
-) -> tuple[int, int]:
+def simple_regions(table: TunedTable) -> tuple[int, int]:
     """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
-    blocks that own one (the widest Simple grid among the table's configs) and
-    a region's chunk, the bytes a block moves to one peer in one phase: the
-    most any of this world's Simple picks moves a phase today (its tiles a
-    block, as many as the old shared inbox held, of max_rows rows of
-    max_cols), so no pick takes more phases than it did. The layout mirrors
-    the C++ API's (api/*.cuh); one place, so a table field can replace it."""
-    blocks = max(
-        (
-            c.grid_x
-            for c in table.configs
-            if c.protocol in ("simple_push", "simple_pull")
-        ),
-        default=1,
+    blocks that own one, the widest Simple grid among the table's configs, and
+    a region's chunk, the largest chunk_size among them, so every config's
+    launch fits its region."""
+    chunked = [c for c in table.configs if c.protocol in _CHUNKED]
+    return (
+        max((c.grid_x for c in chunked), default=1),
+        max((c.chunk_size for c in chunked), default=_CHUNK_ALIGN),
     )
-    chunk = 1
-    for i, c in table.picks.items():
-        if (
-            i.world != world
-            or i.hidden > max_cols
-            or c.protocol not in ("simple_push", "simple_pull")
-        ):
-            continue
-        e = _DTYPE_BYTES[i.dtype]
-        m, n, g = min(i.tokens, max_rows), i.hidden, c.grid_x
-        elems = c.pack_bytes // e
-        int4 = c.quantization == "int4"
-        two_shot = c.algorithm == "two_shot"
-        unit = 32 if int4 else elems
-        if two_shot:
-            row = c.block_x // world * 32 if int4 else _cdiv(c.tile_n, elems) * elems
-        else:
-            row = _cdiv(c.tile_n, elems * c.block_x) * elems * c.block_x
-        tile_rows = 1
-        if c.kernel == "all_reduce":
-            if two_shot:
-                share = _cdiv(_cdiv(m * n, unit), world) * unit
-                tiles, row = _cdiv(share, row), min(row, share)
-            else:
-                tile_rows = c.tile_m
-                tiles = _cdiv(m, c.tile_m) * _cdiv(n, _cdiv(c.tile_n, unit) * unit)
-            tiles_a_block = max(1, _cdiv(tiles, g))
-        else:
-            rows_a_block = _cdiv(m, g)
-            if two_shot:
-                units = _cdiv(n, 32) if int4 else n // elems
-                share = _cdiv(units, world) * unit
-                tiles_a_block = rows_a_block * _cdiv(share, row)
-                row = min(row, share)
-            else:
-                tiles_a_block = rows_a_block * _cdiv(n, row)
-            tiles_a_block = max(1, tiles_a_block)
-        # The old inbox, its two banks shared by the grid's blocks.
-        shared = 2 * max(
-            max_rows * max_cols * 2 + world * (64 << 10), 1024 * world * 2048
-        )
-        fits = shared // (world * 2 * row * e * g * tile_rows)
-        chunk = max(chunk, max(1, min(tiles_a_block, fits)) * tile_rows * row * e)
-    # A region keeps an INT4 payload's scales aligned (kInt4ScalesAlign).
-    return blocks, _cdiv(chunk, 256) * 256
 
 
 def open_state(
@@ -733,9 +703,7 @@ def open_state(
     )
     if not isinstance(tuned_table, TunedTable):
         return tuned_table
-    simple_blocks, chunk_bytes = simple_regions(
-        tuned_table, device_group.size(), max_rows, max_cols
-    )
+    simple_blocks, chunk_bytes = simple_regions(tuned_table)
     error, handle, arch = torch.ops._rocm_C.hip_custom_communicator_open(
         group=cpu_group.group_name,
         device=device.index,
@@ -993,6 +961,7 @@ class HipCustomCommunicator:
             tile_n=config.tile_n,
             quantization=config.quantization,
             pack_bytes=config.pack_bytes,
+            chunk_size=config.chunk_size,
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1111,6 +1080,7 @@ class HipCustomCommunicator:
             tile_n=config.tile_n,
             quantization=config.quantization,
             pack_bytes=config.pack_bytes,
+            chunk_size=config.chunk_size,
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1273,6 +1243,7 @@ class HipCustomCommunicator:
                 tile_k=config.tile_k,
                 quantization=config.quantization,
                 pack_bytes=config.pack_bytes,
+                chunk_size=config.chunk_size,
             )
         )
         if error is not None:
