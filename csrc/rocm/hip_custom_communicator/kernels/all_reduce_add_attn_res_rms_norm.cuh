@@ -197,11 +197,11 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     ProtocolBuffers& protocol_buffers, int rank, int num_blocks, float eps,
     float output_eps) {
   // A row's columns are WORLD shares, share w rank w's. Two phases, each a
-  // sync: the reduce-scatter (share w's chunks to rank w, this rank's from
+  // sync: the reduce-scatter (share w's tiles to rank w, this rank's from
   // every rank, summed) and the all-gather (the sums to every rank, share w's
-  // chunks from rank w). Each lane group talks to one
+  // tiles from rank w). Each lane group talks to one
   // peer, w. The gathered row is stored and
-  // normalized there, a chunk at a time.
+  // normalized there, a tile at a time.
   // INT4: a share is whole groups, and a lane holds a group a
   // round; the parts go quantized, are summed in float from their
   // dequantized values, and the sum goes quantized again.
@@ -214,11 +214,11 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kChunkN =
+  constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   const int m = input_size_m, n = input_size_n;
   const int units =
       QUANTIZE_INT4 ? static_cast<int>(int4_groups(n)) : n / kPackElems;
@@ -228,21 +228,21 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // A share is slice long, the last one cut at the row's end.
   const int share_w = max(0, min(slice, n - w * slice));
   const int share_me = max(0, min(slice, n - rank * slice));
-  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its chunks (the
+  // A phase at a time (ProtocolBuffers' tiles_a_phase): each of its tiles (the
   // k-th its k) through the reduce-scatter, a sync, the sums through the
-  // all-gather, a sync, then each stored, a row normalized at its last chunk.
-  const int chunks_a_row = (slice + kChunkN - 1) / kChunkN;
+  // all-gather, a sync, then each stored, a row normalized at its last tile.
+  const int tiles_a_row = (slice + kTileN - 1) / kTileN;
   const int first_m = static_cast<int>(blockIdx.x);
   const int stride_m = static_cast<int>(gridDim.x);
   const int tiles =
-      first_m < m ? (m - first_m + stride_m - 1) / stride_m * chunks_a_row : 0;
+      first_m < m ? (m - first_m + stride_m - 1) / stride_m * tiles_a_row : 0;
   const int per_phase = protocol_buffers.tiles_a_phase;
   for (int first = 0; first < tiles; first += per_phase) {
     const int last = min(tiles, first + per_phase);
     for (int q = first, k = 0; q < last; ++q, ++k) {
-      const int row = first_m + q / chunks_a_row * stride_m;
-      const int lo = q % chunks_a_row * kChunkN;
-      const int end_w = min(share_w, lo + kChunkN);
+      const int row = first_m + q / tiles_a_row * stride_m;
+      const int lo = q % tiles_a_row * kTileN;
+      const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
         if (end_w > lo)
@@ -274,9 +274,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
       for (int q0 = first; q0 < last; q0 += WORLD) {
         const int q = q0 + g, k = q - first;
         if (q >= last) continue;
-        const int row = first_m + q / chunks_a_row * stride_m;
-        const int lo = q % chunks_a_row * kChunkN;
-        const int end_me = min(share_me, lo + kChunkN);
+        const int row = first_m + q / tiles_a_row * stride_m;
+        const int lo = q % tiles_a_row * kTileN;
+        const int end_me = min(share_me, lo + kTileN);
         // A recv reads at least a group, past the end when the share is
         // empty here: those values go nowhere.
         const int read_me = max(end_me - lo, kInt4Group);
@@ -301,9 +301,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
       }
     } else {
       for (int q = first, k = 0; q < last; ++q, ++k) {
-        const int row = first_m + q / chunks_a_row * stride_m;
-        const int lo = q % chunks_a_row * kChunkN;
-        const int end_me = min(share_me, lo + kChunkN);
+        const int row = first_m + q / tiles_a_row * stride_m;
+        const int lo = q % tiles_a_row * kTileN;
+        const int end_me = min(share_me, lo + kTileN);
         if constexpr (QUANTIZE_INT4) {
           // A recv reads at least a group, past the end when the share is
           // empty here: those values go nowhere.
@@ -342,9 +342,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
     for (int q = first, k = 0; q < last; ++q, ++k) {
-      const int row = first_m + q / chunks_a_row * stride_m;
-      const int lo = q % chunks_a_row * kChunkN;
-      const int end_w = min(share_w, lo + kChunkN);
+      const int row = first_m + q / tiles_a_row * stride_m;
+      const int lo = q % tiles_a_row * kTileN;
+      const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         const int read_w = max(end_w - lo, kInt4Group);
         uint32_t words[1][1][kInt4GroupPacks][2];
@@ -370,9 +370,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
             out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
             m, n, m, end_w, row, lo, 1);
       }
-      // A row's last chunk: the row is in output, each share stored by its
+      // A row's last tile: the row is in output, each share stored by its
       // lane group; the norm reads it a tile at a time.
-      if (q % chunks_a_row == chunks_a_row - 1) {
+      if (q % tiles_a_row == tiles_a_row - 1) {
         __syncthreads();
         all_reduce_add_attn_res_rms_norm_rows<DTYPE, 1, TILE_N, TILE_K, BLOCK_X,
                                               BLOCK_Y, WAVE_SIZE, PACK_BYTES,

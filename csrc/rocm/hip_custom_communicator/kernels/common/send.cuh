@@ -874,12 +874,12 @@ DINLINE void send_simple_pull(const INPUT& input,
 
 // THE NEXT PRIMITIVES (next::, the phase-level ones the stages move to; the
 // per-tile leaves above go when the last stage has moved, and next:: with
-// them). A phase is a block's tiles of it: the chunks first, first + grid, ...,
+// them). A phase is a block's tiles of it: the tiles first, first + grid, ...,
 // tiles_a_phase of them at most, k the tile's index among them.
 namespace next {
 
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
-// chunks, loaded from the input at slice w's place, into receiver w's inbox at
+// tiles, loaded from the input at slice w's place, into receiver w's inbox at
 // this rank's slot, at the rows of the block's k-th tile of the phase, in the
 // next step's bank; then the phase posted, one added to every peer's counters
 // (their tail from this rank, COUNTERS), once, however many tiles the block
@@ -889,7 +889,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
-                              int chunks, int slice) {
+                              int tiles, int slice) {
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -899,9 +899,9 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
-  constexpr int kChunkN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
@@ -960,12 +960,12 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int64_t slot = int64_t{self} * stride_slot;
 
   // The phase's tiles.
-  for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-       chunk += grid, ++k) {
+  for (int tile = first, k = 0; k < per_phase && tile < tiles;
+       tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
       internal::check_failed();
-    const int lo = chunk * kChunkN;
-    const int end_w = min(share_w, lo + kChunkN);
+    const int lo = tile * kTileN;
+    const int end_w = min(share_w, lo + kTileN);
     DTYPE part[1][kPacks][kPackElems] = {};
     if (end_w > lo)
       load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
@@ -1012,9 +1012,9 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 }
 
 // A simple_pull two-shot send (the reduce-scatter's): each of the phase's
-// chunks, loaded from the input at slice w's place, into this rank's own inbox
+// tiles, loaded from the input at slice w's place, into this rank's own inbox
 // at receiver w's slot, at the rows of the block's k-th tile of the phase, in
-// the next step's bank; then the phase posted, once. A ZERO_COPY chunk is
+// the next step's bank; then the phase posted, once. A ZERO_COPY tile is
 // already where its receiver reads it, this rank's registered input
 // (recv_reduce_send), so the send loads and stores nothing and only posts: the
 // input was written before the launch, so no store of the block's need land.
@@ -1024,7 +1024,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
-                              int chunks, int slice) {
+                              int tiles, int slice) {
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -1041,9 +1041,9 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
-    constexpr int kChunkN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+    constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
     constexpr int kPacks =
-        (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+        (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
     constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
     using V = vec<DTYPE, kPackElems>;
     using W = raw_t<sizeof(V)>;
@@ -1091,12 +1091,12 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     const int64_t slot = int64_t{w} * stride_slot;
 
     // The phase's tiles.
-    for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-         chunk += grid, ++k) {
+    for (int tile = first, k = 0; k < per_phase && tile < tiles;
+         tile += grid, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
         internal::check_failed();
-      const int lo = chunk * kChunkN;
-      const int end_w = min(share_w, lo + kChunkN);
+      const int lo = tile * kTileN;
+      const int end_w = min(share_w, lo + kTileN);
       DTYPE part[1][kPacks][kPackElems] = {};
       if (end_w > lo)
         load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
@@ -1119,7 +1119,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     }
   } else {
     (void)input_ptr, (void)input_stride_m, (void)input_stride_n, (void)size_m,
-        (void)size_n, (void)first, (void)chunks, (void)slice;
+        (void)size_n, (void)first, (void)tiles, (void)slice;
   }
 
   // The phase posted: the block's stores landed (none to land with ZERO_COPY),
@@ -1187,8 +1187,8 @@ DINLINE void send(const INPUT& input, ProtocolBuffers& protocol_buffers,
 
 namespace next {
 
-// A two-shot's send (the reduce-scatter's), a phase of it: the block's chunks
-// first, first + grid, ... of the input's slices (chunks of them, a slice
+// A two-shot's send (the reduce-scatter's), a phase of it: the block's tiles
+// first, first + grid, ... of the input's slices (tiles of them, a slice
 // `slice` elements of the size_m x size_n input), each to its lane group's
 // receiver, by PROTOCOL's leaf, then the phase posted once. The step is
 // advanced by the readers' wait (recv_reduce_send's), not here.
@@ -1197,7 +1197,7 @@ template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           bool TAIL, bool ZERO_COPY>
 DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int size_m, int size_n,
-                  ProtocolBuffers& protocol_buffers, int first, int chunks,
+                  ProtocolBuffers& protocol_buffers, int first, int tiles,
                   int slice) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
@@ -1209,13 +1209,13 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
     internal::next::send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, first, chunks, slice);
+        protocol_buffers, first, tiles, slice);
   else
     internal::next::send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
                                      ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, first, chunks, slice);
+        protocol_buffers, first, tiles, slice);
 }
 
 }  // namespace next

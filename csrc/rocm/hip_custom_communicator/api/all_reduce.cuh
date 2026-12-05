@@ -117,7 +117,7 @@ ErrorCode hip_custom_communicator_all_reduce(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // The message a block sends a round, in elements: the two-shot's chunk
+  // The message a block sends a round, in elements: the two-shot's tile
   // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
   if (two_shot && protocol != Protocol::simple_push &&
       protocol != Protocol::simple_pull)
@@ -131,7 +131,7 @@ ErrorCode hip_custom_communicator_all_reduce(
       : simple_protocol
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
           : tile_n;
-  // A block's tiles (chunks, the two-shot's) a phase, as the kernel walks
+  // A block's tiles (the two-shot's of its share) a phase, as the kernel walks
   // them: K rows a block for the Simple protocols; ll and lamport have a tile a
   // block a phase.
   int64_t tiles = 0;

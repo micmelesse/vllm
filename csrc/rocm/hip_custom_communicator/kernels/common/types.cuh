@@ -84,7 +84,7 @@ constexpr uint32_t kInt4ZeroWord = 0x88888888u;
 
 constexpr int kInt4GroupPacks = kInt4Group / (2 * kInt4WordBytes);
 
-// Whether an INT4 two-shot sums a chunk in one lane group's registers, every
+// Whether an INT4 two-shot sums a tile in one lane group's registers, every
 // rank's part of it in each thread, quantized once and sent to every rank
 // (true), or a lane group a rank, reduced across them (false). Measured on
 // gfx950 against release: the register sum is 1 to 6 us faster at TP 4 and

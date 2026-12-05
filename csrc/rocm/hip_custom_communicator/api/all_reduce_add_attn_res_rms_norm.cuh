@@ -279,7 +279,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
     return error_code(Error::grid_not_resident);
 
   // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
-  // the tile's span (the one-shot's) or a chunk of a share (the two-shot's).
+  // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
   // The message a block sends a round, in elements: the one-shot's tile
   // row, the two-shot's share (exact, the tile; INT4, a group a lane).
   const int64_t elems = pack / e;
@@ -290,7 +290,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
           ? block_x / s.world * kInt4Group
           : (tile_n + elems - 1) / elems * elems;
   // A block's tiles a phase, as the kernel walks them: rows a block times
-  // the one-shot's spans a row, or the two-shot's chunks of a share.
+  // the one-shot's spans a row, or the two-shot's tiles of a share.
   int64_t tiles_a_block = 0;
   int64_t row_elems = span;
   {

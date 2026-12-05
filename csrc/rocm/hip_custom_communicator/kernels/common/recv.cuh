@@ -1202,7 +1202,7 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
 namespace next {
 
 // A simple_push two-shot recv (the all-gather's): the phase's wait, then
-// each of the phase's chunks of slice w, read from this rank's inbox at writer
+// each of the phase's tiles of slice w, read from this rank's inbox at writer
 // w's slot, at the rows of the block's k-th tile of the phase, in the step's
 // bank, and stored into the output at slice w's place. A lane group a writer,
 // w.
@@ -1211,7 +1211,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                               int64_t output_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
-                              int chunks, int slice) {
+                              int tiles, int slice) {
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -1221,9 +1221,9 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
-  constexpr int kChunkN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
@@ -1341,12 +1341,12 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   const int64_t slot = int64_t{w} * stride_slot;
 
   // The phase's tiles.
-  for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-       chunk += grid, ++k) {
+  for (int tile = first, k = 0; k < per_phase && tile < tiles;
+       tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
       internal::check_failed();
-    const int lo = chunk * kChunkN;
-    const int end_w = min(share_w, lo + kChunkN);
+    const int lo = tile * kTileN;
+    const int end_w = min(share_w, lo + kTileN);
     // A recv reads at least a pack, past the end when the share is empty
     // here: those values go nowhere.
     const int read_w = max(end_w - lo, kPackElems);
@@ -1374,7 +1374,7 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 }
 
 // A simple_pull two-shot recv (the all-gather's): the phase's wait, then
-// each of the phase's chunks of slice w, read from writer w's own inbox at its
+// each of the phase's tiles of slice w, read from writer w's own inbox at its
 // own slot (the sum it sent every rank, BROADCAST: stored once), at the rows
 // of the block's k-th tile of the phase, in the step's bank, and stored into
 // the output at slice w's place. A lane group a writer, w.
@@ -1383,7 +1383,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                               int64_t output_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
-                              int chunks, int slice) {
+                              int tiles, int slice) {
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -1393,9 +1393,9 @@ DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
-  constexpr int kChunkN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kChunkN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
@@ -1518,12 +1518,12 @@ DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   const int64_t slot = int64_t{w} * stride_slot;
 
   // The phase's tiles.
-  for (int chunk = first, k = 0; k < per_phase && chunk < chunks;
-       chunk += grid, ++k) {
+  for (int tile = first, k = 0; k < per_phase && tile < tiles;
+       tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_block)
       internal::check_failed();
-    const int lo = chunk * kChunkN;
-    const int end_w = min(share_w, lo + kChunkN);
+    const int lo = tile * kTileN;
+    const int end_w = min(share_w, lo + kTileN);
     // A recv reads at least a pack, past the end when the share is empty
     // here: those values go nowhere.
     const int read_w = max(end_w - lo, kPackElems);
@@ -1589,7 +1589,7 @@ DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
 namespace next {
 
 // A two-shot's recv (the all-gather's), a phase of it: the phase's wait, then
-// the block's chunks first, first + grid, ... of every rank's slice (chunks of
+// the block's tiles first, first + grid, ... of every rank's slice (tiles of
 // them, a slice `slice` elements of the size_m x size_n output), each from its
 // lane group's writer, stored into the output, by PROTOCOL's leaf. The wait
 // advances the step; nothing is posted (the next phase's send posts).
@@ -1598,7 +1598,7 @@ template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           bool TAIL>
 DINLINE void recv(DTYPE* output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int size_m, int size_n,
-                  ProtocolBuffers& protocol_buffers, int first, int chunks,
+                  ProtocolBuffers& protocol_buffers, int first, int tiles,
                   int slice) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
@@ -1608,12 +1608,12 @@ DINLINE void recv(DTYPE* output_ptr, int64_t output_stride_m,
     internal::next::recv_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, first, chunks, slice);
+        protocol_buffers, first, tiles, slice);
   else
     internal::next::recv_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, first, chunks, slice);
+        protocol_buffers, first, tiles, slice);
 }
 
 }  // namespace next
