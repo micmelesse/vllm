@@ -59,7 +59,8 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     const CommsState& s, Protocol protocol, int64_t blocks, int64_t row_elems,
     int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4,
     const void* const* inputs_ptr_array, int64_t inputs_stride_m,
-    int64_t inputs_stride_n, int64_t inputs_size_m, int64_t inputs_size_n) {
+    int64_t inputs_stride_n, int64_t inputs_size_m, int64_t inputs_size_n,
+    int64_t old_rab = 0) {
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0,
@@ -101,6 +102,12 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     size_m = rows_a_chunk, size_n = row_elems;
     stride_bank = s.world * m.chunk_bytes;
     stride_block = kSimpleBanks * stride_bank;
+    if (old_rab > 0) {  // EXPERIMENT: the old placement, launch by launch
+      size_m = old_rab;
+      stride_slot = kSimpleBanks * blocks * old_rab * row_elems;
+      stride_bank = blocks * old_rab * row_elems * e;
+      stride_block = old_rab * row_elems * e;
+    }
   }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll            ? m.unfenced_ptr_array

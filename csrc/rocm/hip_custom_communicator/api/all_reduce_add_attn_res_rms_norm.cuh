@@ -300,10 +300,28 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
     const int64_t slice = (units + s.world - 1) / s.world * unit;
     row_elems = std::min(span, slice);
   }
+
+  int64_t old_rab = 0;
+  {
+    const int64_t rows_a_block = (input_size_m + grid_x - 1) / grid_x;
+    int64_t t = 0;
+    if (!simple_two_shot) {
+      t = rows_a_block * ((n + span - 1) / span);
+    } else {
+      const int64_t unit = quantization == Quantization::int4 ? kInt4Group : elems;
+      const int64_t units = quantization == Quantization::int4 ? int4_groups(n) : n / elems;
+      const int64_t slice = (units + s.world - 1) / s.world * unit;
+      t = rows_a_block * ((slice + span - 1) / span);
+    }
+    t = std::max<int64_t>(1, t);
+    const int64_t shared = 2 * std::max(s.max_rows * n * 2 + int64_t{s.world} * (64 << 10), int64_t{1024} * s.world * 2048);
+    const int64_t fits = shared / (int64_t{s.world} * 2 * row_elems * e * grid_x);
+    old_rab = std::max<int64_t>(1, std::min(t, fits));
+  }
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(s, protocol, grid_x, row_elems, e, pack,
                               quantization == Quantization::int4, nullptr, 0, 0,
-                              0, 0);
+                              0, 0, old_rab);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

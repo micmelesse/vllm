@@ -157,11 +157,23 @@ ErrorCode hip_custom_communicator_all_reduce(
     return error_code(Error::tables_full);
   const void* const* inputs_ptr_array =
       zero_copy ? tables.device + tables.next_slot * s.world : nullptr;
+
+  int64_t old_rab = 0;
+  if (two_shot) {
+    const int64_t unit = quantize_int4 ? kInt4Group : elems;
+    const int64_t units = (m * n + unit - 1) / unit;
+    const int64_t slice = (units + s.world - 1) / s.world * unit;
+    const int64_t tiles = (slice + row_elems - 1) / row_elems;
+    const int64_t t = std::max<int64_t>(1, (tiles + grid_x - 1) / grid_x);
+    const int64_t shared = 2 * std::max(s.max_rows * n * 2 + int64_t{s.world} * (64 << 10), int64_t{1024} * s.world * 2048);
+    const int64_t fits = shared / (int64_t{s.world} * 2 * layout_row_elems * e * grid_x);
+    old_rab = std::max<int64_t>(1, std::min(t, fits));
+  }
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
           layout_row_elems, e, pack_bytes, quantize_int4, inputs_ptr_array,
-          input_stride_m, input_stride_n, input_size_m, input_size_n);
+          input_stride_m, input_stride_n, input_size_m, input_size_n, old_rab);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 
