@@ -63,7 +63,7 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
   const SymmetricMemory& m = s.symmetric;
   const int64_t e = elem_bytes;
   int64_t stride_slot = 0, stride_m = 0, size_m = 0, size_n = 0,
-          stride_block = 0, stride_bank = 0;
+          stride_region = 0;
   if (protocol == Protocol::ll || protocol == Protocol::lamport) {
     const bool ll = protocol == Protocol::ll;
     if (ll) {
@@ -99,8 +99,7 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       return std::nullopt;
     stride_slot = rows_a_chunk * row_elems, stride_m = row_elems;
     size_m = rows_a_chunk, size_n = row_elems;
-    stride_bank = s.world * m.chunk_bytes;
-    stride_block = kSimpleBanks * stride_bank;
+    stride_region = s.world * m.chunk_bytes;
   }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll            ? m.unfenced_ptr_array
@@ -114,9 +113,10 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       s.steps + static_cast<int>(protocol) * s.step_blocks * kStepWaves;
   return ProtocolBuffers{
       s.rank, inbox_ptr_array, s.world, stride_slot, stride_m, int64_t{1},
-      s.world, static_cast<int>(size_m), static_cast<int>(size_n), stride_block,
-      stride_bank, inputs_ptr_array, inputs_ptr_array == nullptr ? 0 : s.world,
-      inputs_stride_m, inputs_stride_n, static_cast<int>(inputs_size_m),
+      s.world, static_cast<int>(size_m), static_cast<int>(size_n),
+      stride_region, inputs_ptr_array,
+      inputs_ptr_array == nullptr ? 0 : s.world, inputs_stride_m,
+      inputs_stride_n, static_cast<int>(inputs_size_m),
       static_cast<int>(inputs_size_n), counters_ptr_array, s.world,
       m.max_blocks * s.world, int64_t{s.world}, int64_t{1},
       static_cast<int>(m.max_blocks), s.world, steps, int64_t{kStepWaves},

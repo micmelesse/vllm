@@ -392,10 +392,9 @@ DINLINE void send_simple_push(const INPUT& input,
   // plainly (sync, post-add).
   const uint32_t next = protocol_buffers.step + 1u;
   // The block's own region (REGIONS) in it.
-  const int64_t region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
-      static_cast<int64_t>(next % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+  const int64_t region = int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+                                 static_cast<int>(next % kSimpleBanks)} *
+                         protocol_buffers.inbox_stride_region;
   const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (k + 1) * tile_rows > protocol_buffers.inbox_size_m)
@@ -451,17 +450,17 @@ DINLINE void send_simple_push(const INPUT& input,
       // The receiver's inbox: one for the wave, its address scalar, or one a
       // lane.
       const int first_rank = __builtin_amdgcn_readfirstlane(r);
-      char* const output =
-          static_cast<char*>(
-              __builtin_amdgcn_ballot_w64(r != first_rank) == 0
-                  ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                 protocol_buffers.inbox_ptr_array_size,
-                                 first_rank)
-                  : lane_ptr_array_at<void, WORLD>(
-                        protocol_buffers.inbox_ptr_array,
-                        protocol_buffers.inbox_ptr_array_size, r)) +
-          region;
-      U* const to = reinterpret_cast<U*>(output) + int64_t{offs_m} * stride_m;
+      // The region joins each scalar offset first, so a lane's address takes
+      // one add.
+      char* const output = static_cast<char*>(
+          __builtin_amdgcn_ballot_w64(r != first_rank) == 0
+              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                             protocol_buffers.inbox_ptr_array_size, first_rank)
+              : lane_ptr_array_at<void, WORLD>(
+                    protocol_buffers.inbox_ptr_array,
+                    protocol_buffers.inbox_ptr_array_size, r));
+      U* const to = reinterpret_cast<U*>(
+          output + (region + int64_t{offs_m} * stride_m * int64_t{sizeof(U)}));
       const int64_t first = int64_t{self} * stride_slot;
       if constexpr (!kGroup) {
         static_assert(!QUANTIZE_INT4 && kRows == 1,
@@ -561,11 +560,12 @@ DINLINE void send_simple_push(const INPUT& input,
                            : cols / kInt4Group))
               continue;
             const int64_t at = first + int64_t{offs_m} * stride_m;
-            uint8_t* const values = reinterpret_cast<uint8_t*>(output) + at / 2;
-            __fp16* const scales =
-                reinterpret_cast<__fp16*>(reinterpret_cast<uint8_t*>(output) +
-                                          int4_scales_offset(size_m, size_n)) +
-                at / kInt4Group;
+            uint8_t* const values =
+                reinterpret_cast<uint8_t*>(output) + (region + at / 2);
+            __fp16* const scales = reinterpret_cast<__fp16*>(
+                reinterpret_cast<uint8_t*>(output) +
+                (region + int4_scales_offset(size_m, size_n) +
+                 at / kInt4Group * int64_t{sizeof(__fp16)}));
             uint32_t value_at = static_cast<uint32_t>(g) * 16;
             uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
             asm volatile("" : "+v"(value_at));
@@ -683,10 +683,9 @@ DINLINE void send_simple_pull(const INPUT& input,
     // plainly (sync, post-add).
     const uint32_t next = protocol_buffers.step + 1u;
     // The block's own region (REGIONS) in it.
-    const int64_t region =
-        int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
-        static_cast<int64_t>(next % kSimpleBanks) *
-            protocol_buffers.inbox_stride_bank;
+    const int64_t region = int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+                                   static_cast<int>(next % kSimpleBanks)} *
+                           protocol_buffers.inbox_stride_region;
     const int tile_rows = LAYOUT == Layout::tile ? TILE_M : 1;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (k + 1) * tile_rows > protocol_buffers.inbox_size_m)
@@ -943,10 +942,9 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
   const uint32_t next = protocol_buffers.step + 1u;
   // The block's own region (REGIONS) in it.
-  const int64_t region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
-      static_cast<int64_t>(next % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+  const int64_t region = int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+                                 static_cast<int>(next % kSimpleBanks)} *
+                         protocol_buffers.inbox_stride_region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
@@ -954,15 +952,13 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
-  char* const output =
-      static_cast<char*>(
-          __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, first_rank)
-              : lane_ptr_array_at<void, WORLD>(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, w)) +
-      region;
+  char* const output = static_cast<char*>(
+      __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+          ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                         protocol_buffers.inbox_ptr_array_size, first_rank)
+          : lane_ptr_array_at<void, WORLD>(
+                protocol_buffers.inbox_ptr_array,
+                protocol_buffers.inbox_ptr_array_size, w));
   const int64_t slot = int64_t{self} * stride_slot;
 
   // The phase's tiles.
@@ -978,7 +974,10 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
           input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
           size_n, size_m, end_w, part, 0, lo, 1);
     const int cols = max(end_w - lo, 0);
-    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
+    // The region joins the scalar offset first: a lane's address takes one
+    // add.
+    DTYPE* const to = reinterpret_cast<DTYPE*>(
+        output + (region + int64_t{k} * stride_m * int64_t{sizeof(DTYPE)}));
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int c = tid % kLanes + p * kLanes;
@@ -1080,10 +1079,9 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
     const uint32_t next = protocol_buffers.step + 1u;
     // The block's own region (REGIONS) in it.
-    const int64_t region =
-        int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
-        static_cast<int64_t>(next % kSimpleBanks) *
-            protocol_buffers.inbox_stride_bank;
+    const int64_t region = int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+                                   static_cast<int>(next % kSimpleBanks)} *
+                           protocol_buffers.inbox_stride_region;
     const int rows_a_chunk = protocol_buffers.inbox_size_m;
     const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                   stride_m = protocol_buffers.inbox_stride_m,

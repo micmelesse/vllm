@@ -198,11 +198,10 @@ struct ProtocolBuffers {
   int inbox_ptr_array_size;
   int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
   int inbox_size_slot, inbox_size_m, inbox_size_n;
-  // A Simple inbox's region strides (bytes, REGIONS): block b's region in
-  // bank j is at b * inbox_stride_block + j * inbox_stride_bank, its slots
-  // and rows (inbox_size_m of them, a chunk's) within it. LL and Lamport,
-  // 0: their lines are fixed.
-  int64_t inbox_stride_block, inbox_stride_bank;
+  // A Simple inbox's region stride (bytes, REGIONS): block b's region in
+  // bank j is region b * kSimpleBanks + j, its slots and rows (inbox_size_m
+  // of them, a chunk's) within it. LL and Lamport, 0: their lines are fixed.
+  int64_t inbox_stride_region;
   // A zero-copy launch's source: every rank's address of the launch's input
   // (its slot of the input tables, filled after the capture, before any
   // replay) and the input's layout, in elements, every rank's the same; a

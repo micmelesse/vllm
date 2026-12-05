@@ -134,16 +134,14 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
 
   // The block's own regions (a chunk a slot): the read tiles', in the step's
   // bank (the wait's); the sent ones', in the next step's.
-  const int64_t block_region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
   const int64_t from_region =
-      block_region +
-      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+      int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+              static_cast<int>(protocol_buffers.step % kSimpleBanks)} *
+      protocol_buffers.inbox_stride_region;
   const int64_t to_region =
-      block_region +
-      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+      int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+              static_cast<int>((protocol_buffers.step + 1u) % kSimpleBanks)} *
+      protocol_buffers.inbox_stride_region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
@@ -161,15 +159,13 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
 
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
-  char* const output =
-      static_cast<char*>(
-          __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, first_rank)
-              : lane_ptr_array_at<void, WORLD>(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, w)) +
-      to_region;
+  char* const output = static_cast<char*>(
+      __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+          ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                         protocol_buffers.inbox_ptr_array_size, first_rank)
+          : lane_ptr_array_at<void, WORLD>(
+                protocol_buffers.inbox_ptr_array,
+                protocol_buffers.inbox_ptr_array_size, w));
   // Read at writer w's slot; sent at this rank's.
   const int64_t from_slot = int64_t{w} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -206,7 +202,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
     // The same sum from every lane group.
     const int cols = max(end_me - lo, 0);
-    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
+    // The region joins the scalar offset first: a lane's address takes one
+    // add.
+    DTYPE* const to = reinterpret_cast<DTYPE*>(
+        output + (to_region + int64_t{k} * stride_m * int64_t{sizeof(DTYPE)}));
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int c = tid % kLanes + p * kLanes;
@@ -370,16 +369,14 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
 
   // The block's own regions (a chunk a slot): the read tiles', in the step's
   // bank (the wait's); the sent ones', in the next step's.
-  const int64_t block_region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
   const int64_t from_region =
-      block_region +
-      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+      int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+              static_cast<int>(protocol_buffers.step % kSimpleBanks)} *
+      protocol_buffers.inbox_stride_region;
   const int64_t to_region =
-      block_region +
-      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+      int64_t{static_cast<int>(blockIdx.x) * kSimpleBanks +
+              static_cast<int>((protocol_buffers.step + 1u) % kSimpleBanks)} *
+      protocol_buffers.inbox_stride_region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
                 stride_m = protocol_buffers.inbox_stride_m,
@@ -413,17 +410,15 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     // Writer w's inbox: one for the wave, its address scalar, or one a lane.
     const int first_rank = __builtin_amdgcn_readfirstlane(w);
     inbox = static_cast<const char*>(
-                __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-                        protocol_buffers.inbox_ptr_array_size == 1
-                    ? protocol_buffers.inbox_ptr_array[0]
-                : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-                    ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                   protocol_buffers.inbox_ptr_array_size,
-                                   first_rank)
-                    : lane_ptr_array_at<void, WORLD>(
-                          protocol_buffers.inbox_ptr_array,
-                          protocol_buffers.inbox_ptr_array_size, w)) +
-            from_region;
+        __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
+                protocol_buffers.inbox_ptr_array_size == 1
+            ? protocol_buffers.inbox_ptr_array[0]
+        : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+            ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                           protocol_buffers.inbox_ptr_array_size, first_rank)
+            : lane_ptr_array_at<void, WORLD>(
+                  protocol_buffers.inbox_ptr_array,
+                  protocol_buffers.inbox_ptr_array_size, w));
   }
 
   // The phase's tiles.
@@ -473,8 +468,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       __builtin_amdgcn_sched_barrier(0);
     } else {
       // A pack past the tile reads the tile's last: it goes nowhere.
-      const DTYPE* const from =
-          reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+      const DTYPE* const from = reinterpret_cast<const DTYPE*>(
+          static_cast<const char*>(inbox) +
+          (from_region + int64_t{k} * stride_m * int64_t{sizeof(DTYPE)}));
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int n = tid % kLanes + p * kLanes;
