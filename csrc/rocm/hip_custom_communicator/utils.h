@@ -104,9 +104,10 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     stride_block = kSimpleBanks * stride_bank;
     if (old_rab > 0) {  // EXPERIMENT: the old placement, launch by launch
       size_m = old_rab;
-      stride_slot = kSimpleBanks * blocks * old_rab * row_elems;
-      stride_bank = blocks * old_rab * row_elems * e;
-      stride_block = old_rab * row_elems * e;
+      // slot-major fixed regions: [bank][slot][block][chunk]
+      stride_slot = m.simple_blocks * m.chunk_bytes / e;
+      stride_bank = s.world * m.simple_blocks * m.chunk_bytes;
+      stride_block = m.chunk_bytes;
     }
   }
   char* const* const inbox_ptr_array =
