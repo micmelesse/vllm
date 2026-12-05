@@ -6,6 +6,38 @@
 
 namespace hip_custom_communicator {
 
+namespace internal {
+
+// Group g of the row at `at` of an INT4 payload in an inbox region (int4_put),
+// of `cols` elements there (at least a group): its words, each with the scale.
+// A group past them reads the last; a last group's words past them are zeros.
+template <bool TAIL>
+DINLINE void int4_get(const char* region, int64_t at, int64_t scales_offset,
+                      int g, int cols, uint32_t (&got)[kInt4GroupPacks][2]) {
+  const int a = TAIL ? min(g, static_cast<int>(int4_groups(cols)) - 1)
+                     : min(g, cols / kInt4Group - 1);
+  const uint8_t* const values =
+      reinterpret_cast<const uint8_t*>(region) + at / 2;
+  const char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(a) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(a) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int last =
+      cols / (kInt4Group / kInt4GroupPacks) - 1 - a * kInt4GroupPacks;
+  const u32x4 words = *(const global_u32x4*)(values + value_at);
+  const uint32_t scale =
+      __builtin_bit_cast(uint16_t, *(const global_f16*)(scales + scale_at));
+#pragma unroll
+  for (int k = 0; k < kInt4GroupPacks; ++k) {
+    got[k][0] = TAIL && k > last ? kInt4ZeroWord : words[k];
+    got[k][1] = scale;
+  }
+}
+
+}  // namespace internal
+
 // An encoded INT4 pack is a word of 8 values and its group's fp16 scale.
 // Only quantize and dequantize read inside it.
 template <int LOWEST = kInt4Lowest, int HIGHEST = kInt4Highest, typename U,

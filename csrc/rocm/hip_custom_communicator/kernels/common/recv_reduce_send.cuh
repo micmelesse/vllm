@@ -29,7 +29,8 @@ namespace next {
 // every rank (BROADCAST: each lane group's to its w), into w's inbox at this
 // rank's slot, in the next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL, Walk WALK>
+          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
+          bool QUANTIZE_INT4, Walk WALK>
 DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                                           ProtocolBuffers& protocol_buffers,
                                           int first, int tiles, int slice) {
@@ -42,7 +43,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  // INT4: a group a lane, the shares whole groups.
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? kLanes * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   using V = vec<DTYPE, kPackElems>;
@@ -182,53 +186,123 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   const int64_t from_slot = int64_t{w} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
 
+  [[maybe_unused]] const int64_t scales_offset =
+      QUANTIZE_INT4
+          ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
+                                   protocol_buffers.inbox_size_m,
+                               protocol_buffers.inbox_size_n)
+          : 0;
   // The phase's tiles.
-  for (int tile = first, k = 0; k < per_phase && tile < tiles;
-       tile += grid, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      internal::check_failed();
-    int row = 0, lo = tile * kTileN;
-    if constexpr (WALK == Walk::rows) {
-      const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
-      row = at.x, lo = at.y * kTileN;
-    }
-    const int end_me = min(share_me, lo + kTileN);
-    // A recv reads at least a pack, past the end when the share is empty
-    // here: those values go nowhere.
-    const int read_me = max(end_me - lo, kPackElems);
-    DTYPE got[1][kPacks][kPackElems];
-    // A pack past the tile reads the tile's last: it goes nowhere.
-    const DTYPE* const from =
-        reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+  if constexpr (QUANTIZE_INT4 && kInt4SumInRegisters<WORLD>) {
+    // Each tile summed by one lane group, every rank's part of it in each
+    // thread (a group a thread), summed in registers, quantized once and sent
+    // to every rank: lane group q takes the phase's tiles q, q + WORLD, ..., so
+    // no shared memory is needed and a sum is quantized once.
+    const int q = tid / kLanes;
+    const int in_phase = min(per_phase, (tiles - first + grid - 1) / grid);
+    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
+      const int k = k0 + q, tile = first + k * grid;
+      if (k >= in_phase) continue;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+        internal::check_failed();
+      int row = 0, lo = tile * kTileN;
+      if constexpr (WALK == Walk::rows) {
+        const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+        row = at.x, lo = at.y * kTileN;
+      }
+      const int end_me = min(share_me, lo + kTileN);
+      // A recv reads at least a group, past the end when the share is empty
+      // here: those values go nowhere.
+      const int read_me = max(end_me - lo, kInt4Group);
+      uint32_t got[WORLD][1][kInt4GroupPacks][2];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int n = tid % kLanes + p * kLanes;
-      const int col = n < read_me / kPackElems ? n : read_me / kPackElems - 1;
-      uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-      asm volatile("" : "+v"(offset));
-      const W raw =
-          *(const __attribute__((address_space(1)))
-            W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                offset);
-      __builtin_memcpy(got[0][p], &raw, sizeof(V));
-    }
-    asm volatile("" ::: "memory");
-    __builtin_amdgcn_sched_barrier(0);
-    DTYPE sum[1][kPacks][kPackElems];
-    reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-    // The same sum from every lane group.
-    const int cols = max(end_me - lo, 0);
-    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
+      for (int i = 0; i < WORLD; ++i)
+        int4_get<TAIL>(
+            inbox,
+            int64_t{(self + i) % WORLD} * stride_slot + int64_t{k} * stride_m,
+            scales_offset, tid % kLanes, read_me, got[i][0]);
+      float sum[1][kInt4GroupPacks][kPackElems];
+      dequantize<DTYPE>(got, sum);
+      uint32_t payload[1][kInt4GroupPacks][2];
+      quantize(sum, payload);
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int c = tid % kLanes + p * kLanes;
-      if (c >= cols / kPackElems) continue;
-      uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
-      asm volatile("" : "+v"(offset));
-      W raw;
-      __builtin_memcpy(&raw, sum[0][p], sizeof(V));
-      *(__attribute__((address_space(1)))
-        W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) = raw;
+      for (int i = 0; i < WORLD; ++i)
+        int4_put<TAIL>(ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                    protocol_buffers.inbox_ptr_array_size,
+                                    (self + i) % WORLD) +
+                           to_region,
+                       to_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, max(end_me - lo, 0), payload[0]);
+    }
+  } else {
+    for (int tile = first, k = 0; k < per_phase && tile < tiles;
+         tile += grid, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+        internal::check_failed();
+      int row = 0, lo = tile * kTileN;
+      if constexpr (WALK == Walk::rows) {
+        const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+        row = at.x, lo = at.y * kTileN;
+      }
+      const int end_me = min(share_me, lo + kTileN);
+      if constexpr (QUANTIZE_INT4) {
+        // Writer w's part, every lane group's summed (reduce), quantized again.
+        // A recv reads at least a group, past the end when the share is empty
+        // here: those values go nowhere.
+        uint32_t got[kInt4GroupPacks][2];
+        int4_get<TAIL>(inbox, from_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, max(end_me - lo, kInt4Group), got);
+        DTYPE parts[kInt4GroupPacks][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        float sum[1][kInt4GroupPacks][kPackElems];
+        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+        uint32_t payload[1][kInt4GroupPacks][2];
+        quantize(sum, payload);
+        int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, max(end_me - lo, 0), payload[0]);
+      } else {
+        // A recv reads at least a pack, past the end when the share is empty
+        // here: those values go nowhere.
+        const int read_me = max(end_me - lo, kPackElems);
+        DTYPE got[1][kPacks][kPackElems];
+        // A pack past the tile reads the tile's last: it goes nowhere.
+        const DTYPE* const from =
+            reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p) {
+          const int n = tid % kLanes + p * kLanes;
+          const int col =
+              n < read_me / kPackElems ? n : read_me / kPackElems - 1;
+          uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+          asm volatile("" : "+v"(offset));
+          const W raw =
+              *(const __attribute__((address_space(1)))
+                W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                    offset);
+          __builtin_memcpy(got[0][p], &raw, sizeof(V));
+        }
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        DTYPE sum[1][kPacks][kPackElems];
+        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+        // The same sum from every lane group.
+        const int cols = max(end_me - lo, 0);
+        DTYPE* const to =
+            reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p) {
+          const int c = tid % kLanes + p * kLanes;
+          if (c >= cols / kPackElems) continue;
+          uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+          asm volatile("" : "+v"(offset));
+          W raw;
+          __builtin_memcpy(&raw, sum[0][p], sizeof(V));
+          *(__attribute__((address_space(1)))
+            W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
+              raw;
+        }
+      }
     }
   }
 
@@ -268,7 +342,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
 // next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool ZERO_COPY, Walk WALK>
+          bool ZERO_COPY, bool QUANTIZE_INT4, Walk WALK>
 DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                                           ProtocolBuffers& protocol_buffers,
                                           int first, int tiles, int slice) {
@@ -281,7 +355,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  // INT4: a group a lane, the shares whole groups.
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? kLanes * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   using V = vec<DTYPE, kPackElems>;
@@ -439,89 +516,161 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
             from_region;
   }
 
+  [[maybe_unused]] const int64_t scales_offset =
+      QUANTIZE_INT4
+          ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
+                                   protocol_buffers.inbox_size_m,
+                               protocol_buffers.inbox_size_n)
+          : 0;
   // The phase's tiles.
-  for (int tile = first, k = 0; k < per_phase && tile < tiles;
-       tile += grid, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      internal::check_failed();
-    int row = 0, lo = tile * kTileN;
-    if constexpr (WALK == Walk::rows) {
-      const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
-      row = at.x, lo = at.y * kTileN;
-    }
-    const int end_me = min(share_me, lo + kTileN);
-    // A recv reads at least a pack, past the end when the share is empty
-    // here: those values go nowhere.
-    const int read_me = max(end_me - lo, kPackElems);
-    DTYPE got[1][kPacks][kPackElems];
-    if constexpr (ZERO_COPY) {
-      // A pack past the tile or the input reads the last pack of both, which
-      // is the input's: those values go nowhere. Counted from `place` (the
-      // tile's packs are few), so a pack's clamp is one 32-bit min.
-      const int64_t place = int64_t{self} * slice + lo;
-      const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
-                               protocol_buffers.inputs_size_n -
-                           place;
-      const int last =
-          static_cast<int>((read_me < left ? int64_t{read_me} : left) /
-                           kPackElems) -
-          1;
+  if constexpr (QUANTIZE_INT4 && kInt4SumInRegisters<WORLD>) {
+    // Each tile summed by one lane group, every rank's part of it in each
+    // thread (a group a thread), summed in registers, quantized once and sent
+    // to every rank: lane group q takes the phase's tiles q, q + WORLD, ..., so
+    // no shared memory is needed and a sum is quantized once.
+    const int q = tid / kLanes;
+    const int in_phase = min(per_phase, (tiles - first + grid - 1) / grid);
+    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
+      const int k = k0 + q, tile = first + k * grid;
+      if (k >= in_phase) continue;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+        internal::check_failed();
+      int row = 0, lo = tile * kTileN;
+      if constexpr (WALK == Walk::rows) {
+        const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+        row = at.x, lo = at.y * kTileN;
+      }
+      const int end_me = min(share_me, lo + kTileN);
+      // A recv reads at least a group, past the end when the share is empty
+      // here: those values go nowhere.
+      const int read_me = max(end_me - lo, kInt4Group);
+      uint32_t got[WORLD][1][kInt4GroupPacks][2];
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int n = tid % kLanes + p * kLanes;
-        const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
-        const DTYPE* at;
-        if constexpr (CONTIGUOUS) {
-          at = source + e;
+      for (int i = 0; i < WORLD; ++i)
+        int4_get<TAIL>(ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                    protocol_buffers.inbox_ptr_array_size,
+                                    (self + i) % WORLD) +
+                           from_region,
+                       from_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, read_me, got[i][0]);
+      float sum[1][kInt4GroupPacks][kPackElems];
+      dequantize<DTYPE>(got, sum);
+      uint32_t payload[1][kInt4GroupPacks][2];
+      quantize(sum, payload);
+      // Stored once, at this rank's own slot (BROADCAST): every rank reads it
+      // there.
+      int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
+                     tid % kLanes, max(end_me - lo, 0), payload[0]);
+    }
+  } else {
+    for (int tile = first, k = 0; k < per_phase && tile < tiles;
+         tile += grid, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+        internal::check_failed();
+      int row = 0, lo = tile * kTileN;
+      if constexpr (WALK == Walk::rows) {
+        const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+        row = at.x, lo = at.y * kTileN;
+      }
+      const int end_me = min(share_me, lo + kTileN);
+      if constexpr (QUANTIZE_INT4) {
+        // Writer w's part, every lane group's summed (reduce), quantized again.
+        // A recv reads at least a group, past the end when the share is empty
+        // here: those values go nowhere.
+        uint32_t got[kInt4GroupPacks][2];
+        int4_get<TAIL>(static_cast<const char*>(inbox),
+                       from_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, max(end_me - lo, kInt4Group), got);
+        DTYPE parts[kInt4GroupPacks][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        float sum[1][kInt4GroupPacks][kPackElems];
+        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+        uint32_t payload[1][kInt4GroupPacks][2];
+        quantize(sum, payload);
+        // Stored once, by the lanes whose w is this rank (BROADCAST).
+        int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
+                       tid % kLanes, w == self ? max(end_me - lo, 0) : 0,
+                       payload[0]);
+      } else {
+        // A recv reads at least a pack, past the end when the share is empty
+        // here: those values go nowhere.
+        const int read_me = max(end_me - lo, kPackElems);
+        DTYPE got[1][kPacks][kPackElems];
+        if constexpr (ZERO_COPY) {
+          // A pack past the tile or the input reads the last pack of both,
+          // which is the input's: those values go nowhere. Counted from `place`
+          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
+          const int64_t place = int64_t{self} * slice + lo;
+          const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
+                                   protocol_buffers.inputs_size_n -
+                               place;
+          const int last =
+              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
+                               kPackElems) -
+              1;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = source + e;
+            } else {
+              const int64_t row =
+                  e < (int64_t{1} << 31)
+                      ? int64_t{static_cast<uint32_t>(e) /
+                                static_cast<uint32_t>(
+                                    protocol_buffers.inputs_size_n)}
+                      : e / protocol_buffers.inputs_size_n;
+              at = source + row * protocol_buffers.inputs_stride_m +
+                   (e - row * protocol_buffers.inputs_size_n) *
+                       protocol_buffers.inputs_stride_n;
+            }
+            const W raw = *(const __attribute__((address_space(1))) W*)(at);
+            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
         } else {
-          const int64_t row = e < (int64_t{1} << 31)
-                                  ? int64_t{static_cast<uint32_t>(e) /
-                                            static_cast<uint32_t>(
-                                                protocol_buffers.inputs_size_n)}
-                                  : e / protocol_buffers.inputs_size_n;
-          at = source + row * protocol_buffers.inputs_stride_m +
-               (e - row * protocol_buffers.inputs_size_n) *
-                   protocol_buffers.inputs_stride_n;
+          // A pack past the tile reads the tile's last: it goes nowhere.
+          const DTYPE* const from =
+              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int col =
+                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
+            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(offset));
+            const W raw = *(
+                const __attribute__((address_space(1)))
+                W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                    offset);
+            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
         }
-        const W raw = *(const __attribute__((address_space(1))) W*)(at);
-        __builtin_memcpy(got[0][p], &raw, sizeof(V));
-      }
-      asm volatile("" ::: "memory");
-      __builtin_amdgcn_sched_barrier(0);
-    } else {
-      // A pack past the tile reads the tile's last: it goes nowhere.
-      const DTYPE* const from =
-          reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+        DTYPE sum[1][kPacks][kPackElems];
+        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+        // The same sum from every lane group.
+        const int cols = max(end_me - lo, 0);
+        DTYPE* const to =
+            reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int n = tid % kLanes + p * kLanes;
-        const int col = n < read_me / kPackElems ? n : read_me / kPackElems - 1;
-        uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-        asm volatile("" : "+v"(offset));
-        const W raw =
-            *(const __attribute__((address_space(1)))
-              W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                  offset);
-        __builtin_memcpy(got[0][p], &raw, sizeof(V));
+        for (int p = 0; p < kPacks; ++p) {
+          const int c = tid % kLanes + p * kLanes;
+          if (w != self || c >= cols / kPackElems) continue;
+          uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+          asm volatile("" : "+v"(offset));
+          W raw;
+          __builtin_memcpy(&raw, sum[0][p], sizeof(V));
+          *(__attribute__((address_space(1)))
+            W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
+              raw;
+        }
       }
-      asm volatile("" ::: "memory");
-      __builtin_amdgcn_sched_barrier(0);
-    }
-    DTYPE sum[1][kPacks][kPackElems];
-    reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-    // The same sum from every lane group.
-    const int cols = max(end_me - lo, 0);
-    DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int c = tid % kLanes + p * kLanes;
-      if (w != self || c >= cols / kPackElems) continue;
-      uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
-      asm volatile("" : "+v"(offset));
-      W raw;
-      __builtin_memcpy(&raw, sum[0][p], sizeof(V));
-      *(__attribute__((address_space(1)))
-        W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) = raw;
     }
   }
 
@@ -1482,9 +1631,10 @@ namespace next {
 // them, a slice `slice` elements of the size_m x size_n input), every rank's
 // part of each read, summed and the sum sent to every rank, by PROTOCOL's
 // leaf, then the phase posted once. The wait advances the step.
-template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
-          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS,
-          bool TAIL, bool ZERO_COPY, Walk WALK = Walk::interleaved>
+template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
+          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
+          Walk WALK = Walk::interleaved>
 DINLINE void recv_reduce_send(int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
                               int tiles, int slice) {
@@ -1494,18 +1644,20 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
       "come with the one-shot's)");
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is simple_pull's");
+  static_assert(!ZERO_COPY || !QUANTIZE_INT4,
+                "a ZERO_COPY tile is read as written: exact");
   static_assert(!ZERO_COPY || WALK == Walk::interleaved,
                 "a ZERO_COPY tile is read where it lies, along the slice");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                                 BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                                 CONTIGUOUS, TAIL, WALK>(
-        size_m, size_n, protocol_buffers, first, tiles, slice);
+    internal::next::recv_reduce_send_simple_push<
+        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+        CONTIGUOUS, TAIL, QUANTIZE_INT4, WALK>(size_m, size_n, protocol_buffers,
+                                               first, tiles, slice);
   else
     internal::next::recv_reduce_send_simple_pull<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, ZERO_COPY, WALK>(size_m, size_n, protocol_buffers,
-                                           first, tiles, slice);
+        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4, WALK>(
+        size_m, size_n, protocol_buffers, first, tiles, slice);
 }
 
 // A one-shot's recv_reduce_copy, a phase of it: the block's tiles first,

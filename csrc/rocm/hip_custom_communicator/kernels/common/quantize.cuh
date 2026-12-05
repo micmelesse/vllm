@@ -6,6 +6,45 @@
 
 namespace hip_custom_communicator {
 
+namespace internal {
+
+// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
+// element 4 bits, then a scale a group. A row's group g: its words at
+// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
+// its scale at scales_offset + (at / kInt4Group + g) scales.
+
+// Group g of the row at `at` stored, of `cols` elements there (TAIL: a last
+// group cut short stores its words alone).
+template <bool TAIL>
+DINLINE void int4_put(char* region, int64_t at, int64_t scales_offset, int g,
+                      int cols, const uint32_t (&encoded)[kInt4GroupPacks][2]) {
+  if (g >= (TAIL ? static_cast<int>(int4_groups(cols)) : cols / kInt4Group))
+    return;
+  uint8_t* const values = reinterpret_cast<uint8_t*>(region) + at / 2;
+  char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(g) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int words_in =
+      cols / (kInt4Group / kInt4GroupPacks) - g * kInt4GroupPacks;
+  if (!TAIL || words_in >= kInt4GroupPacks) {
+    *(global_u32x4*)(values + value_at) =
+        u32x4{encoded[0][0], encoded[1][0], encoded[2][0], encoded[3][0]};
+  } else {
+#pragma unroll
+    for (int k = 0; k < kInt4GroupPacks; ++k)
+      if (k < words_in)
+        *(global_u32*)(values + value_at + k * kInt4WordBytes) = encoded[k][0];
+  }
+  *(global_f16*)(scales + scale_at) =
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[0][1]));
+}
+
+}  // namespace internal
+
 template <int LOWEST = kInt4Lowest, int HIGHEST = kInt4Highest, int PACKS,
           typename T, int P>
 DINLINE void quantize(const T (&input)[PACKS][P],

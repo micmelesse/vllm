@@ -10,7 +10,6 @@
 #include "common/reduce.cuh"
 #include "common/send.cuh"
 #include "common/store.cuh"
-#include "common/sync.cuh"
 #include "common/types.cuh"
 #include "rms_normalize.cuh"
 
@@ -229,7 +228,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
     int64_t output_stride_m, int64_t output_stride_n,
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
     int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
-    int rank, float eps) {
+    float eps) {
   // A row's columns are WORLD shares, share w rank w's. Two phases, each a
   // sync: the reduce-scatter (share w's tiles to rank w, this rank's from
   // every rank, summed) and the all-gather (the sums to every rank, share w's
@@ -255,222 +254,88 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   const int units =
       QUANTIZE_INT4 ? static_cast<int>(int4_groups(n)) : n / kPackElems;
   const int slice = (units + WORLD - 1) / WORLD * kUnit;
-  // The INT4 payload's scales follow every slot's and row's values.
-  const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
-  // A share is slice long, the last one cut at the row's end.
-  const int share_w = max(0, min(slice, n - w * slice));
-  const int share_me = max(0, min(slice, n - rank * slice));
   const int tiles_a_row = (slice + kTileN - 1) / kTileN;
-  if constexpr (!QUANTIZE_INT4) {
-    // A phase a call of each primitive, a rows walk (block b takes rows b, b +
-    // grid, ..., a row's tiles of each share in order): the block's tiles to
-    // their ranks (send, which posts), each tile's parts summed and the sum to
-    // every rank (recv_reduce_send, which waits, then posts), each tile's sums
-    // stored into the output (recv, which waits); then each row whose last
-    // tile the phase had, normalized from the output.
-    const int tiles = rows_walk_tiles(m, tiles_a_row);
-    const int grid = static_cast<int>(gridDim.x);
-    const int per_phase = protocol_buffers.inbox_size_m;
-    for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
-      next::send<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                 PACK_BYTES, false, TAIL, false, Walk::rows>(
-          input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
-          first, tiles, slice);
-      next::recv_reduce_send<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                             WAVE_SIZE, PACK_BYTES, false, TAIL, false,
-                             Walk::rows>(m, n, protocol_buffers, first, tiles,
-                                         slice);
-      next::recv<PROTOCOL, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                 PACK_BYTES, false, TAIL, Walk::rows>(
-          output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
-          first, tiles, slice);
-      for (int tile = first, k = 0; k < per_phase && tile < tiles;
-           tile += grid, ++k) {
-        const int2 at = rows_walk_at(tile, tiles_a_row);
-        if (at.y != tiles_a_row - 1) continue;
-        // The row is in the output, each share stored by its lane group.
-        __syncthreads();
-        all_reduce_add_rms_norm_rows<RESIDUAL, DTYPE, WEIGHT_DTYPE, 1, TILE_N,
-                                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                     CHUNKED>(
-            at.x, output_ptr, output_stride_m, output_stride_n, m, n,
-            residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-            weight_stride_n, output_ptr, output_stride_m, output_stride_n,
-            residual_output_ptr, residual_output_stride_m,
-            residual_output_stride_n, eps);
-      }
-    }
-    return;
-  }
-  // INT4, a phase at a time (a chunk's rows of tiles, a tile a row): each of
-  // its tiles (the k-th its k) through the reduce-scatter, a sync, the sums
-  // through the all-gather, a sync, then each stored, a row normalized at its
-  // last tile.
-  const int first_m = static_cast<int>(blockIdx.x);
-  const int stride_m = static_cast<int>(gridDim.x);
-  const int tiles =
-      first_m < m ? (m - first_m + stride_m - 1) / stride_m * tiles_a_row : 0;
+  // A phase a call of each primitive, a rows walk (block b takes rows b, b +
+  // grid, ..., a row's tiles of each share in order): the block's tiles to
+  // their ranks (send, which posts), each tile's parts summed and the sum to
+  // every rank (recv_reduce_send, which waits, then posts), each tile's sums
+  // stored into the output (recv, which waits); then each row whose last
+  // tile the phase had, normalized from the output.
+  const int tiles = rows_walk_tiles(m, tiles_a_row);
+  const int grid = static_cast<int>(gridDim.x);
   const int per_phase = protocol_buffers.inbox_size_m;
-  for (int first = 0; first < tiles; first += per_phase) {
-    const int last = min(tiles, first + per_phase);
-    for (int q = first, k = 0; q < last; ++q, ++k) {
-      const int row = first_m + q / tiles_a_row * stride_m;
-      const int lo = q % tiles_a_row * kTileN;
-      const int end_w = min(share_w, lo + kTileN);
-      {
-        DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, Layout::group_flat,
-               TAIL>(input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-                     m, n, m, end_w, part, row, lo, 1);
-        send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::group_run, TAIL>(part, protocol_buffers, w, 1, 1,
-                                      max(end_w - lo, 0),
-                                      int64_t{row} * n + w * slice + lo, k);
-      }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      if constexpr (kInt4SumInRegisters<WORLD>) {
-        // Each tile summed by one lane group, every rank's part of it in each
-        // thread, summed in registers, quantized once and sent to every rank:
-        // lane group g takes the phase's tiles g, g + WORLD, ..., so no shared
-        // memory is needed and a sum is quantized once, not once a lane group.
-        const int g = static_cast<int>(threadIdx.x) / kLanes;
-        for (int q0 = first; q0 < last; q0 += WORLD) {
-          const int q = q0 + g, k = q - first;
-          if (q >= last) continue;
-          const int row = first_m + q / tiles_a_row * stride_m;
-          const int lo = q % tiles_a_row * kTileN;
-          const int end_me = min(share_me, lo + kTileN);
-          // A recv reads at least a group, past the end when the share is
-          // empty here: those values go nowhere.
-          const int read_me = max(end_me - lo, kInt4Group);
-          uint32_t got[WORLD][1][kInt4GroupPacks][2];
-#pragma unroll
-          for (int i = 0; i < WORLD; ++i)
-            recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-                 Layout::group_run, TAIL>(
-                protocol_buffers, (rank + i) % WORLD, 1, read_me,
-                int64_t{row} * n + rank * slice + lo, k,
-                reinterpret_cast<uint32_t (&)[1][1][kInt4GroupPacks][2]>(
-                    got[i]));
-          float sum[1][kInt4GroupPacks][kPackElems];
-          dequantize<DTYPE>(got, sum);
-          uint32_t payload[1][kInt4GroupPacks][2];
-          quantize(sum, payload);
-#pragma unroll
-          for (int i = 0; i < WORLD; ++i)
-            send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-                 Layout::group_run, TAIL>(
-                payload, protocol_buffers, (rank + i) % WORLD, 1, 1,
-                max(end_me - lo, 0), int64_t{row} * n + rank * slice + lo, k);
-        }
-      } else {
-        for (int q = first, k = 0; q < last; ++q, ++k) {
-          const int row = first_m + q / tiles_a_row * stride_m;
-          const int lo = q % tiles_a_row * kTileN;
-          const int end_me = min(share_me, lo + kTileN);
-          {
-            // A recv reads at least a group, past the end when the share is
-            // empty here: those values go nowhere.
-            const int read_me = max(end_me - lo, kInt4Group);
-            uint32_t got[1][1][kInt4GroupPacks][2];
-            recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-                 Layout::group_run, TAIL>(protocol_buffers, w, 1, read_me,
-                                          int64_t{row} * n + rank * slice + lo,
-                                          k, got);
-            DTYPE parts[kInt4GroupPacks][kPackElems];
-#pragma unroll
-            for (int p = 0; p < kInt4GroupPacks; ++p)
-              dequantize(got[0][0][p], parts[p]);
-            float sum[1][kInt4GroupPacks][kPackElems];
-            reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
-            send<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-                 Layout::group_run, TAIL>(
-                sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
-                int64_t{row} * n + rank * slice + lo, k);
-          }
-        }
-      }
-      sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-      for (int q = first, k = 0; q < last; ++q, ++k) {
-        const int row = first_m + q / tiles_a_row * stride_m;
-        const int lo = q % tiles_a_row * kTileN;
-        const int end_w = min(share_w, lo + kTileN);
-        {
-          const int read_w = max(end_w - lo, kInt4Group);
-          uint32_t words[1][1][kInt4GroupPacks][2];
-          recv<WORLD, WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-               Layout::group_run, TAIL>(protocol_buffers, w, 1, read_w,
-                                        int64_t{row} * n + w * slice + lo, k,
-                                        words);
-          DTYPE out[1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-          for (int p = 0; p < kInt4GroupPacks; ++p)
-            dequantize(words[0][0][p], out[0][p]);
-          store<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, Layout::group_flat,
-                TAIL>(out, output_ptr, w, slice, output_stride_m,
-                      output_stride_n, WORLD, m, n, m, end_w, row, lo, 1);
-        }
-        // A row's last tile: the row is in output, each share stored by its
-        // lane group; the norm reads it a tile at a time.
-        if (q % tiles_a_row == tiles_a_row - 1) {
-          __syncthreads();
-          all_reduce_add_rms_norm_rows<RESIDUAL, DTYPE, WEIGHT_DTYPE, 1, TILE_N,
-                                       BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                       CHUNKED>(
-              row, output_ptr, output_stride_m, output_stride_n, m, n,
-              residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-              weight_stride_n, output_ptr, output_stride_m, output_stride_n,
-              residual_output_ptr, residual_output_stride_m,
-              residual_output_stride_n, eps);
-        }
-      }
+  for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
+    next::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+               WAVE_SIZE, PACK_BYTES, false, TAIL, false, Walk::rows>(
+        input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
+        first, tiles, slice);
+    next::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
+                           BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL,
+                           false, Walk::rows>(m, n, protocol_buffers, first,
+                                              tiles, slice);
+    next::recv<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+               WAVE_SIZE, PACK_BYTES, false, TAIL, Walk::rows>(
+        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
+        first, tiles, slice);
+    for (int tile = first, k = 0; k < per_phase && tile < tiles;
+         tile += grid, ++k) {
+      const int2 at = rows_walk_at(tile, tiles_a_row);
+      if (at.y != tiles_a_row - 1) continue;
+      // The row is in the output, each share stored by its lane group.
+      __syncthreads();
+      all_reduce_add_rms_norm_rows<RESIDUAL, DTYPE, WEIGHT_DTYPE, 1, TILE_N,
+                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                   CHUNKED>(
+          at.x, output_ptr, output_stride_m, output_stride_n, m, n,
+          residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
+          weight_stride_n, output_ptr, output_stride_m, output_stride_n,
+          residual_output_ptr, residual_output_stride_m,
+          residual_output_stride_n, eps);
     }
   }
+}
 
-  template <AllReduceAddRmsNormKernelAlgorithm ALGORITHM, Protocol PROTOCOL,
-            bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
-            typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N,
-            int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-            int WAVES_PER_EU, bool CHUNKED, bool TAIL>
-  __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y, WAVES_PER_EU)
-      all_reduce_add_rms_norm(
-          const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
-          int64_t input_stride_n, int input_size_m, int input_size_n,
-          const DTYPE* residual_ptr, int64_t residual_stride_m,
-          int64_t residual_stride_n, int residual_size_m, int residual_size_n,
-          const WEIGHT_DTYPE* __restrict__ weight_ptr, int64_t weight_stride_n,
-          int weight_size_n, DTYPE* output_ptr, int64_t output_stride_m,
-          int64_t output_stride_n, int output_size_m, int output_size_n,
-          DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
-          int64_t residual_output_stride_n, int residual_output_size_m,
-          int residual_output_size_n, ProtocolBuffers protocol_buffers,
-          float eps) {
-    // Every stage's sends and recvs meet at a sync between them (sync.cuh),
-    // which a Simple protocol needs: simple_push or simple_pull.
-    static_assert(
-        PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
-        "the fused add_rms_norm is simple_push or simple_pull");
-    if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::one_shot)
-      all_reduce_add_rms_norm_one_shot<
-          PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,
-          TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
-          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-          weight_stride_n, output_ptr, output_stride_m, output_stride_n,
-          residual_output_ptr, residual_output_stride_m,
-          residual_output_stride_n, protocol_buffers, eps);
-    else if constexpr (ALGORITHM ==
-                       AllReduceAddRmsNormKernelAlgorithm::two_shot)
-      all_reduce_add_rms_norm_two_shot<
-          PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,
-          TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
-          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-          weight_stride_n, output_ptr, output_stride_m, output_stride_n,
-          residual_output_ptr, residual_output_stride_m,
-          residual_output_stride_n, protocol_buffers, protocol_buffers.rank,
-          eps);
-  }
+template <AllReduceAddRmsNormKernelAlgorithm ALGORITHM, Protocol PROTOCOL,
+          bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
+          typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
+          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
+          bool CHUNKED, bool TAIL>
+__global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
+    all_reduce_add_rms_norm(
+        const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
+        int64_t input_stride_n, int input_size_m, int input_size_n,
+        const DTYPE* residual_ptr, int64_t residual_stride_m,
+        int64_t residual_stride_n, int residual_size_m, int residual_size_n,
+        const WEIGHT_DTYPE* __restrict__ weight_ptr, int64_t weight_stride_n,
+        int weight_size_n, DTYPE* output_ptr, int64_t output_stride_m,
+        int64_t output_stride_n, int output_size_m, int output_size_n,
+        DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
+        int64_t residual_output_stride_n, int residual_output_size_m,
+        int residual_output_size_n, ProtocolBuffers protocol_buffers,
+        float eps) {
+  // The fused kernels are the Simple protocols' (a phase's wait and post):
+  // simple_push or simple_pull.
+  static_assert(
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
+      "the fused add_rms_norm is simple_push or simple_pull");
+  if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::one_shot)
+    all_reduce_add_rms_norm_one_shot<
+        PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,
+        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
+        weight_stride_n, output_ptr, output_stride_m, output_stride_n,
+        residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
+        protocol_buffers, eps);
+  else if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::two_shot)
+    all_reduce_add_rms_norm_two_shot<
+        PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,
+        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
+        weight_stride_n, output_ptr, output_stride_m, output_stride_n,
+        residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
+        protocol_buffers, eps);
+}
 
 }  // namespace hip_custom_communicator
