@@ -93,6 +93,15 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     stride_slot = kSimpleBanks * rows * row_elems, stride_m = row_elems;
     size_m = kSimpleBanks * rows, size_n = row_elems;
   }
+  // EXPERIMENT: the regions' placement with the base kernels: a block's rows
+  // at a fixed pitch of a chunk's rows, 256 blocks a bank.
+  int64_t fixed_rab = rows / blocks;
+  if (protocol == Protocol::simple_push || protocol == Protocol::simple_pull) {
+    fixed_rab = std::max<int64_t>(150528 / (row_elems * e), tiles_a_phase);
+    size_m = kSimpleBanks * 256 * fixed_rab;
+    stride_slot = size_m * row_elems;
+    if (s.world * stride_slot * e > m.inbox_bytes) return std::nullopt;
+  }
   char* const* const inbox_ptr_array =
       protocol == Protocol::ll            ? m.unfenced_ptr_array
       : protocol == Protocol::lamport     ? m.lamport_ptr_array
@@ -116,7 +125,7 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       int64_t{1}, static_cast<int>(s.step_blocks), kStepWaves, s.status_device,
       int64_t{1}, kStatusFields, s.timeout_ticks,
       simple ? static_cast<int>(tiles_a_phase) : 1,
-      simple ? static_cast<int>(rows / blocks) : 0,
+      simple ? static_cast<int>(fixed_rab) : 0,
       // The phase's step: none until the kernel reads it.
       0u};
 }
