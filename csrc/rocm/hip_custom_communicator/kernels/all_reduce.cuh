@@ -29,88 +29,31 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int64_t output_stride_m,
                                  int64_t output_stride_n,
                                  ProtocolBuffers& protocol_buffers) {
-  constexpr int kThreadsM = BLOCK_X % TILE_M == 0 ? TILE_M : 1;
-  constexpr int kThreadsN = BLOCK_X / kThreadsM;
-  constexpr int kRows = TILE_M / kThreadsM;
-
   constexpr int kPackElems =
       kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
-
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
-  constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   const int tiles_n = (input_size_n + kTileN - 1) / kTileN;
   const int tiles = (input_size_m + TILE_M - 1) / TILE_M * tiles_n;
   const int grid = static_cast<int>(gridDim.x);
-  // A phase at a time: each of its tiles to every rank, a sync, then every
-  // rank's copy of each, summed. A Simple phase is as many tiles as a chunk
-  // has rows (a tile a row, ProtocolBuffers' inbox_size_m); LL's and
-  // Lamport's, one.
+  // A phase a call of each primitive: the block's tiles of it to every rank
+  // (send_all, which posts a Simple phase), then every rank's copy of each,
+  // summed and stored (recv_reduce_copy, which waits on a Simple phase, polls
+  // LL's and Lamport's data, and advances the step). A Simple phase is as
+  // many tiles as a chunk has rows (a tile a row, ProtocolBuffers'
+  // inbox_size_m); LL's and Lamport's, one.
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
   const int per_phase = kSimple ? protocol_buffers.inbox_size_m : 1;
   for (int first = blockIdx.x; first < tiles; first += per_phase * grid) {
-    for (int t = first, k = 0; k < per_phase && t < tiles; t += grid, ++k) {
-      const int offs_m = t / tiles_n * TILE_M, offs_n = t % tiles_n * kTileN;
-      const int clip_m = min(TILE_M, input_size_m - offs_m);
-      const int clip_n =
-          kWhole ? input_size_n : min(input_size_n, offs_n + kTileN);
-      const int lines_n = min(kTileN, input_size_n - offs_n);
-      DTYPE mine[kRows][kPacks][kPackElems];
-      load<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-          input_ptr, 0, 0, input_stride_m, input_stride_n, 1, input_size_m,
-          input_size_n, input_size_m, clip_n, mine, offs_m, offs_n, 1);
-      // Quantized once, then sent to every rank.
-      if constexpr (QUANTIZE_INT4) {
-        uint32_t payload[kRows][kPacks][2];
-#pragma unroll
-        for (int i = 0; i < kRows; ++i)
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p)
-            quantize(
-                reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
-                reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
-        send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, true, PROTOCOL,
-             Layout::tile>(payload, protocol_buffers, 0, WORLD, clip_m, lines_n,
-                           int64_t{offs_m} * input_size_n + offs_n, k);
-      } else {
-        send<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::tile>(mine, protocol_buffers, 0, WORLD, clip_m, lines_n,
-                           int64_t{offs_m} * input_size_n + offs_n, k);
-      }
-    }
-    sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL>(protocol_buffers);
-    for (int t = first, k = 0; k < per_phase && t < tiles; t += grid, ++k) {
-      const int offs_m = t / tiles_n * TILE_M, offs_n = t % tiles_n * kTileN;
-      const int clip_m = min(TILE_M, input_size_m - offs_m);
-      const int clip_n =
-          kWhole ? input_size_n : min(input_size_n, offs_n + kTileN);
-
-      DTYPE copies[WORLD][kRows][kPacks][kPackElems];
-      recv<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4, PROTOCOL,
-           Layout::tile>(protocol_buffers, 0, clip_m,
-                         min(kTileN, input_size_n - offs_n),
-                         int64_t{offs_m} * input_size_n + offs_n, k, copies);
-
-      DTYPE rounded[kRows][kPacks][kPackElems];
-#pragma unroll
-      for (int i = 0; i < kRows; ++i)
-#pragma unroll
-        for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-          for (int j = 0; j < kPackElems; ++j) {
-            float acc = static_cast<float>(copies[0][i][p][j]);
-#pragma unroll
-            for (int r = 1; r < WORLD; ++r)
-              acc += static_cast<float>(copies[r][i][p][j]);
-            rounded[i][p][j] = static_cast<DTYPE>(acc);
-          }
-      store<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-          rounded, output_ptr, 0, 0, output_stride_m, output_stride_n, 1,
-          input_size_m, input_size_n, input_size_m, clip_n, offs_m, offs_n, 1);
-    }
+    next::send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        protocol_buffers, first, tiles);
+    next::recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                           TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, input_size_m,
+        input_size_n, protocol_buffers, first, tiles);
   }
 }
 
