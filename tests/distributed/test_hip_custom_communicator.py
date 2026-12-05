@@ -351,6 +351,19 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
                         else:
                             want = (rms_norm(summed, weight, EPS),)
                         for g_, w_ in zip(got, want, strict=True):
+                            bad = ~torch.isclose(
+                                g_.float(), w_.float(), atol=2e-2, rtol=2e-2
+                            )
+                            print(
+                                f"REPRO rank {rank} rows {rows} {dtype} "
+                                f"res {with_residual} {used.algorithm} "
+                                f"{used.protocol} grid {used.grid_x} "
+                                f"tile_n {used.tile_n} bad "
+                                f"{bad.float().mean().item():.3f} rows_bad "
+                                f"{bad.any(-1).nonzero().flatten().tolist()}",
+                                flush=True,
+                            )
+                        for g_, w_ in zip(got, want, strict=True):
                             _compare(g_, w_, used, (rows, dtype, with_residual))
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
