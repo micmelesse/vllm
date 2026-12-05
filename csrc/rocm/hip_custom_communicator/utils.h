@@ -98,8 +98,11 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
              s.world * m.chunk_bytes))
       return std::nullopt;
     // EXPERIMENT: rows interleaved, block fastest: [bank][row][slot][block].
-    const int64_t pitch = row_elems * e;
-    stride_slot = m.simple_blocks * row_elems;
+    // EXPERIMENT: an INT4 row at its payload's pitch (16-byte aligned).
+    const int64_t pitch =
+        quantize_int4 ? (int4_payload_bytes(1, row_elems) + 15) / 16 * 16
+                      : row_elems * e;
+    stride_slot = m.simple_blocks * (pitch / e);
     stride_m = s.world * stride_slot;
     size_m = rows_a_chunk, size_n = row_elems;
     stride_block = pitch;
