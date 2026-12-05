@@ -891,7 +891,7 @@ namespace next {
 // (their tail from this rank, COUNTERS), once, however many tiles the block
 // had. A lane group a receiver, w.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
+          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL, Walk WALK>
 DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
@@ -918,7 +918,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // Rank w's share of the slices is slice long, the last one cut at the end.
-  const int64_t total = int64_t{size_m} * size_n;
+  const int64_t total =
+      WALK == Walk::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
   const int share_w = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
   const int grid = static_cast<int>(gridDim.x);
@@ -972,13 +973,17 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
        tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int lo = tile * kTileN;
+    int row = 0, lo = tile * kTileN;
+    if constexpr (WALK == Walk::rows) {
+      const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+      row = at.x, lo = at.y * kTileN;
+    }
     const int end_w = min(share_w, lo + kTileN);
     DTYPE part[1][kPacks][kPackElems] = {};
     if (end_w > lo)
       load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
           input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
-          size_n, size_m, end_w, part, 0, lo, 1);
+          size_n, size_m, end_w, part, row, lo, 1);
     const int cols = max(end_w - lo, 0);
     DTYPE* const to = reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
 #pragma unroll
@@ -1027,7 +1032,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 // input was written before the launch, so no store of the block's need land.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool ZERO_COPY>
+          bool ZERO_COPY, Walk WALK>
 DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
@@ -1059,7 +1064,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       internal::check_failed();
     const int w = (self + tid / kLanes) % WORLD;
     // Rank w's share of the slices is slice long, the last one cut at the end.
-    const int64_t total = int64_t{size_m} * size_n;
+    const int64_t total =
+        WALK == Walk::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
     const int share_w = static_cast<int>(
         max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
     const int grid = static_cast<int>(gridDim.x);
@@ -1103,13 +1109,17 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
          tile += grid, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int lo = tile * kTileN;
+      int row = 0, lo = tile * kTileN;
+      if constexpr (WALK == Walk::rows) {
+        const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+        row = at.x, lo = at.y * kTileN;
+      }
       const int end_w = min(share_w, lo + kTileN);
       DTYPE part[1][kPacks][kPackElems] = {};
       if (end_w > lo)
         load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
             input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
-            size_n, size_m, end_w, part, 0, lo, 1);
+            size_n, size_m, end_w, part, row, lo, 1);
       const int cols = max(end_w - lo, 0);
       DTYPE* const to =
           reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -1453,7 +1463,7 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // wave; then the phase posted, one added to every peer's counters (their tail
 // from this rank, COUNTERS), once, however many tiles the block had.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, Walk WALK>
 DINLINE void send_all_simple_push(const DTYPE* input_ptr,
                                   int64_t input_stride_m,
                                   int64_t input_stride_n, int size_m,
@@ -1522,8 +1532,10 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
        tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int tile_m = tile / tiles_n * TILE_M,
-              tile_n = tile % tiles_n * kTileN;
+    const int2 at = WALK == Walk::rows
+                        ? rows_walk_at(tile, tiles_n)
+                        : make_int2(tile / tiles_n, tile % tiles_n);
+    const int tile_m = at.x * TILE_M, tile_n = at.y * kTileN;
     const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
     const int cols = min(kTileN, size_n - tile_n);
     DTYPE mine[1][kPacks][kPackElems];
@@ -1581,7 +1593,7 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
 // connection a pair of ranks, NCCL's), at the row of the block's k-th tile of
 // the phase, in the next step's bank; then the phase posted, once.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, Walk WALK>
 DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
                                   int64_t input_stride_m,
                                   int64_t input_stride_n, int size_m,
@@ -1654,8 +1666,10 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
        tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int tile_m = tile / tiles_n * TILE_M,
-              tile_n = tile % tiles_n * kTileN;
+    const int2 at = WALK == Walk::rows
+                        ? rows_walk_at(tile, tiles_n)
+                        : make_int2(tile / tiles_n, tile % tiles_n);
+    const int tile_m = at.x * TILE_M, tile_n = at.y * kTileN;
     const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
     const int cols = min(kTileN, size_n - tile_n);
     DTYPE mine[1][kPacks][kPackElems];
@@ -1751,7 +1765,7 @@ namespace next {
 // advanced by the readers' wait (recv_reduce_send's), not here.
 template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS,
-          bool TAIL, bool ZERO_COPY>
+          bool TAIL, bool ZERO_COPY, Walk WALK = Walk::interleaved>
 DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int size_m, int size_n,
                   ProtocolBuffers& protocol_buffers, int first, int tiles,
@@ -1762,15 +1776,18 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
       "come with the one-shot's)");
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is simple_pull's");
+  static_assert(!ZERO_COPY || WALK == Walk::interleaved,
+                "a ZERO_COPY tile is read where it lies, along the slice");
   if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                     WALK>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, first, tiles, slice);
   else
     internal::next::send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                     ZERO_COPY>(
+                                     ZERO_COPY, WALK>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, first, tiles, slice);
 }
@@ -1783,10 +1800,14 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
 // advanced by the readers' recv_reduce_copy, not here.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES>
+          int PACK_BYTES, Walk WALK = Walk::interleaved>
 DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
                       int64_t input_stride_n, int size_m, int size_n,
                       ProtocolBuffers& protocol_buffers, int first, int tiles) {
+  static_assert(WALK == Walk::interleaved ||
+                    PROTOCOL == Protocol::simple_push ||
+                    PROTOCOL == Protocol::simple_pull,
+                "a rows walk is the Simple protocols'");
   if constexpr (PROTOCOL == Protocol::ll)
     internal::next::send_all_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
@@ -1801,13 +1822,13 @@ DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
   else if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::send_all_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
                                          TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                         PACK_BYTES>(
+                                         PACK_BYTES, WALK>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, first, tiles);
   else
     internal::next::send_all_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
                                          TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                         PACK_BYTES>(
+                                         PACK_BYTES, WALK>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, first, tiles);
 }

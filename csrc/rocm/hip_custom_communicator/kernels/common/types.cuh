@@ -335,4 +335,29 @@ DINLINE void give_up(uint32_t* status_ptr, int64_t status_stride_field,
 
 }  // namespace internal
 
+// A walk: which of a launch's tiles a block takes, and where each lies. A
+// block's k-th tile of a phase is numbered first + k * grid either way, and
+// its tiles end before `tiles`. interleaved (the all-reduce's): the tiles are
+// numbered over the tensor's (a one-shot's row-major, a two-shot's along the
+// slice), block b taking b, b + grid, ...: at decode a row's tiles spread over
+// the blocks. rows (the fused norms'): block b takes whole rows, b, b + grid,
+// ..., each a row's tiles_n tiles in order, so a row is whole in the block
+// that took it, ready for its norm; its tiles end before rows_walk_tiles.
+enum class Walk { interleaved, rows };
+
+// A rows walk's tile, {row, its tile in the row}: the block's q-th.
+DINLINE int2 rows_walk_at(int tile, int tiles_n) {
+  const int grid = static_cast<int>(gridDim.x), q = tile / grid;
+  return make_int2(tile - q * grid + q / tiles_n * grid, q % tiles_n);
+}
+
+// A rows walk's end for this block: its rows (b, b + grid, ... below rows)
+// times tiles_n, numbered b + q * grid.
+DINLINE int rows_walk_tiles(int rows, int tiles_n) {
+  const int b = static_cast<int>(blockIdx.x),
+            grid = static_cast<int>(gridDim.x);
+  const int mine = b < rows ? (rows - b + grid - 1) / grid : 0;
+  return b + mine * tiles_n * grid;
+}
+
 }  // namespace hip_custom_communicator

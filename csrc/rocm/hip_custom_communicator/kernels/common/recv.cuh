@@ -1212,7 +1212,7 @@ namespace next {
 // bank, and stored into the output at slice w's place. A lane group a writer,
 // w.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
+          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL, Walk WALK>
 DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                               int64_t output_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
@@ -1239,7 +1239,8 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
-  const int64_t total = int64_t{size_m} * size_n;
+  const int64_t total =
+      WALK == Walk::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
   const int share_w = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
   const int grid = static_cast<int>(gridDim.x);
@@ -1350,7 +1351,11 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
        tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int lo = tile * kTileN;
+    int row = 0, lo = tile * kTileN;
+    if constexpr (WALK == Walk::rows) {
+      const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+      row = at.x, lo = at.y * kTileN;
+    }
     const int end_w = min(share_w, lo + kTileN);
     // A recv reads at least a pack, past the end when the share is empty
     // here: those values go nowhere.
@@ -1374,7 +1379,7 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
     __builtin_amdgcn_sched_barrier(0);
     store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
         out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
-        size_m, size_n, 1, end_w, 0, lo, 1);
+        size_m, size_n, WALK == Walk::rows ? size_m : 1, end_w, row, lo, 1);
   }
 }
 
@@ -1384,7 +1389,7 @@ DINLINE void recv_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 // of the block's k-th tile of the phase, in the step's bank, and stored into
 // the output at slice w's place. A lane group a writer, w.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
+          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL, Walk WALK>
 DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                               int64_t output_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int first,
@@ -1411,7 +1416,8 @@ DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
-  const int64_t total = int64_t{size_m} * size_n;
+  const int64_t total =
+      WALK == Walk::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
   const int share_w = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
   const int grid = static_cast<int>(gridDim.x);
@@ -1528,7 +1534,11 @@ DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
        tile += grid, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int lo = tile * kTileN;
+    int row = 0, lo = tile * kTileN;
+    if constexpr (WALK == Walk::rows) {
+      const int2 at = rows_walk_at(tile, (slice + kTileN - 1) / kTileN);
+      row = at.x, lo = at.y * kTileN;
+    }
     const int end_w = min(share_w, lo + kTileN);
     // A recv reads at least a pack, past the end when the share is empty
     // here: those values go nowhere.
@@ -1552,7 +1562,7 @@ DINLINE void recv_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
     __builtin_amdgcn_sched_barrier(0);
     store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
         out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
-        size_m, size_n, 1, end_w, 0, lo, 1);
+        size_m, size_n, WALK == Walk::rows ? size_m : 1, end_w, row, lo, 1);
   }
 }
 
@@ -1601,7 +1611,7 @@ namespace next {
 // advances the step; nothing is posted (the next phase's send posts).
 template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS,
-          bool TAIL>
+          bool TAIL, Walk WALK = Walk::interleaved>
 DINLINE void recv(DTYPE* output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int size_m, int size_n,
                   ProtocolBuffers& protocol_buffers, int first, int tiles,
@@ -1612,12 +1622,14 @@ DINLINE void recv(DTYPE* output_ptr, int64_t output_stride_m,
       "come with the one-shot's)");
   if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::recv_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                     WALK>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, first, tiles, slice);
   else
     internal::next::recv_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                     WALK>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, first, tiles, slice);
 }
