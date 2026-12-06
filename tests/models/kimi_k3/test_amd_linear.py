@@ -58,13 +58,17 @@ TINY_KIMI_K3 = {
 
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
-def test_kimi_k3_fused_capture_correctness(
+def test_kimi_linear_for_causal_lm_forward_correctness(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
     tmp_path: Path,
 ):
-    """Fused layers capture the same hidden states as unfused ones."""
-    from vllm.models.kimi_k3.amd.linear import KimiLinearModel
+    """Fused, forward returns the aux hidden states it returns unfused.
+
+    The engine calls forward and a speculative method sets and reads the aux
+    layers, as in serving; the arms differ only in the communicator.
+    """
+    from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM
 
     if torch.accelerator.device_count() < 2:
         pytest.skip("Not enough GPUs to run the test.")
@@ -122,7 +126,9 @@ def test_kimi_k3_fused_capture_correctness(
         ) as runner:
             assert runner.apply_model(
                 lambda m: any(
-                    k.fused for k in m.modules() if isinstance(k, KimiLinearModel)
+                    k.model.fused
+                    for k in m.modules()
+                    if isinstance(k, KimiLinearForCausalLM)
                 )
             ) == [fused, fused]
             outputs = runner.llm.generate(

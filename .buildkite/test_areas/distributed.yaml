@@ -947,9 +947,9 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/models/kimi_k3/amd/linear.py
   - tests/distributed/test_hip_custom_communicator.py
-  - tests/models/kimi_k3/test_amd_fused_all_reduce.py
+  - tests/models/kimi_k3/test_amd_linear.py
   commands:
   - >-
     pytest -v -s
     tests/distributed/test_hip_custom_communicator.py
-    tests/models/kimi_k3/test_amd_fused_all_reduce.py
+    tests/models/kimi_k3/test_amd_linear.py
