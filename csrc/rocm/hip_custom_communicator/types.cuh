@@ -24,8 +24,7 @@
 #include "kernels/all_reduce.cuh"
 #include "kernels/all_reduce_add_attn_res_rms_norm.cuh"
 #include "kernels/all_reduce_add_rms_norm.cuh"
-#include "kernels/common.cuh"
-#include "kernels/reduce_scatter.cuh"
+#include "kernels/common/types.cuh"
 
 namespace hip_custom_communicator {
 
@@ -44,9 +43,7 @@ enum class Error : int {
   dtype_not_built = 1,
   world_not_built = 2,
   row_not_packs = 3,
-  partials_too_small = 4,
   grid_not_resident = 5,
-  staging_too_small = 6,
   device_not_built = 7,
   weight_not_built = 9,
   no_such_kernel = 10,
@@ -79,86 +76,99 @@ enum class Error : int {
   exchange_failed = 39,
   peer_not_accessible = 40,
   peers_not_opened = 41,
+  no_such_protocol = 42,
 };
-
-enum class AllReduceAddRmsNormAlgorithm : int {
-  one_shot_pull,
-  two_shot_pull_rows,
-  two_shot_pull_columns,
-  two_shot_push,
-  one_shot_pull_split,
-  one_shot_push_split,
-  one_shot_push_staged_split,
-  two_shot_pull_split,
-  two_shot_push_split,
-};
-
-enum class AddRmsNormAlgorithm : int { rows };
-enum class AddAttnResRmsNormAlgorithm : int { rows };
 
 template <typename ALGORITHM>
 struct Instance {
   ALGORITHM algorithm;
+  Protocol protocol;
   int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
   int quantization, pack_bytes;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
+  // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
+  // a simple_pull exact two-shot, picked for a captured launch, not tuned.
+  bool zero_copy;
   void* kernel;
 };
 
 template <typename T, typename W>
 using AllReduceKernel =
-    decltype(&all_reduce<AllReduceAlgorithm{}, false, T, 2, 1, 1, 64, 64, 16, 1,
-                         false, false>);
+    decltype(&all_reduce<AllReduceAlgorithm{}, Protocol{}, false, T, 2, 1, 1,
+                         64, 1, 64, 16, 1, false, false, false>);
 template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
     decltype(&all_reduce_add_rms_norm<AllReduceAddRmsNormKernelAlgorithm{},
-                                      false, false, T, W, 2, 1, 1, 64, 64, 16,
-                                      1, false, false>);
+                                      Protocol{}, false, false, T, W, 2, 1, 1,
+                                      64, 1, 64, 16, 1, false, false>);
 template <typename T, typename W>
 using AllReduceAddAttnResRmsNormKernel =
     decltype(&all_reduce_add_attn_res_rms_norm<
-             AllReduceAddAttnResRmsNormAlgorithm{}, false, T, 2, 1, 1, 1, 64,
-             64, 16, 1, false, false>);
-template <typename T, typename W>
-using AddRmsNormKernel =
-    decltype(&add_rms_norm<false, T, W, 1, 1, 64, 64, 16, 1, false>);
-template <typename T, typename W>
-using AddAttnResRmsNormKernel =
-    decltype(&add_attn_res_rms_norm<T, 1, 1, 1, 64, 64, 16, 1, false>);
+             AllReduceAddAttnResRmsNormAlgorithm{}, Protocol{}, false, T, 2, 1,
+             1, 1, 64, 1, 64, 16, 1, false, false>);
 
 #include "hip_custom_communicator_instances.inc"
 #include "hip_custom_communicator_builds.inc"
 
+// The captured inputs' tables (register_graph): a slot a captured zero-copy
+// launch, every rank's address of that launch's input, which the kernel reads
+// at the address the capture recorded. A launch's input is known on its own
+// rank when it is captured, its peers' only after the capture ends: one
+// exchange of every pending input's IPC handle and offset then fills the
+// slots, before any replay.
 struct InputTables {
+  // `slots` slots of world pointers, fixed at open: a slot's address is baked
+  // into the graph that captured it, and torch captures in global mode, where
+  // nothing may be allocated, so the slab cannot grow during a capture.
   void** device = nullptr;
   int64_t slots = 0;
-
-  int64_t next_slot = 1;
-
-  std::vector<std::pair<int64_t, const void*>> pending;
-
+  // The next slot a capture reserves. A slot is never reused: the graph that
+  // recorded it keeps reading it.
+  int64_t next_slot = 0;
+  // The inputs the capture recorded since the last exchange, in launch order,
+  // the i-th in slot next_slot - pending.size() + i. Every captured zero-copy
+  // launch records its input, a repeated address too: the exchange is a
+  // collective, so every rank must record the same count in the same order,
+  // which deduplicating by address breaks when the caching allocator hands
+  // the ranks' graphs addresses differently (2026-08-19).
+  std::vector<const void*> pending;
+  // Each peer allocation the exchanges opened, by its IPC handle, once (a
+  // handle opened twice is not a second mapping), closed at close.
   std::map<std::vector<char>, char*> opened;
 };
 
 struct SymmetricMemory {
-  int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0;
+  int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0,
+          lamport_blocks = 0;
+  // A Simple inbox's regions (REGIONS, kernels/common/types.cuh): a block's
+  // own for simple_blocks blocks, chunk_bytes a writer in each bank.
+  int64_t simple_blocks = 0, chunk_bytes = 0;
 
-  int64_t signals_bytes = 0, staging_bytes = 0, partials_bytes = 0,
-          scales_bytes = 0, unfenced_bytes = 0;
+  int64_t unfenced_bytes = 0, lamport_bytes = 0, inbox_bytes = 0,
+          counters_bytes = 0;
 
-  uint32_t* signals = nullptr;
-  char* staging = nullptr;
-  char* partials = nullptr;
-  float* scales = nullptr;
   char* unfenced = nullptr;
+  // Lamport's inbox, LL's rows but lamport_blocks of them a bank, all data;
+  // its every position is the sentinel until its data arrives.
+  char* lamport = nullptr;
+  // simple_push's buffer and simple_pull's, one each: its inbox (REGIONS,
+  // inbox_bytes) then its counters (COUNTERS,
+  // kernels/common/types.cuh; [tail, head][block][peer], counters_bytes).
+  // A protocol owns its buffer and its steps and touches no other
+  // protocol's, so any order of calls across protocols is safe.
+  char* simple_push = nullptr;
+  char* simple_pull = nullptr;
 
-  uint32_t* const* signals_ptr_array = nullptr;
-  char* const* staging_ptr_array = nullptr;
-  char* const* partials_ptr_array = nullptr;
-  float* const* scales_ptr_array = nullptr;
+  // Each rank's simple_push counters and its simple_pull counters, in its
+  // buffer of that protocol.
+  uint32_t* const* simple_push_counters_ptr_array = nullptr;
+  uint32_t* const* simple_pull_counters_ptr_array = nullptr;
   char* const* unfenced_ptr_array = nullptr;
+  char* const* lamport_ptr_array = nullptr;
+  char* const* simple_push_inbox_ptr_array = nullptr;
+  char* const* simple_pull_inbox_ptr_array = nullptr;
 
   std::vector<char*> peers;
 };
@@ -182,8 +192,11 @@ struct CommsState {
   DeviceProperties device;
   SymmetricMemory symmetric;
 
-  int32_t* unfenced_epochs = nullptr;
-  int64_t unfenced_epoch_words = 0;
+  // The protocols' steps (STEPS, kernels/common/types.cuh): a region a
+  // protocol, at its Protocol value (LL, Lamport, simple_push, simple_pull),
+  // step_blocks blocks of kStepWaves waves each.
+  uint32_t* steps = nullptr;
+  int64_t step_blocks = 0;
   uint32_t* status_device = nullptr;
   InputTables input_tables;
 };
