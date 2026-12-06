@@ -19,6 +19,7 @@ from types import FrameType
 from typing import Any, ClassVar, Literal, cast, final, get_args
 
 import torch
+import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm.logger import init_logger
@@ -43,51 +44,27 @@ Quantization = Literal["exact", "int4"]
 
 _QUANTIZATIONS: tuple[Quantization, ...] = ("exact", "int4")
 
+Protocol = Literal["ll", "lamport", "simple_push", "simple_pull"]
+
+
 AllReduceAlgorithm = Literal[
-    "one_shot_pull",
-    "one_shot_push",
-    "two_shot_pull",
-    "two_shot_push",
-    "one_shot_push_staged",
+    "one_shot",
+    "two_shot",
 ]
 
 AllReduceAddRmsNormAlgorithm = Literal[
-    "one_shot_pull",
-    "two_shot_pull_rows",
-    "two_shot_pull_columns",
-    "two_shot_push",
-    "one_shot_pull_split",
-    "one_shot_push_split",
-    "one_shot_push_staged_split",
-    "two_shot_pull_split",
-    "two_shot_push_split",
+    "one_shot",
+    "two_shot",
 ]
 
 AllReduceAddAttnResRmsNormAlgorithm = Literal[
-    "one_shot_pull",
-    "two_shot_pull_rows",
-    "two_shot_pull_columns",
-    "two_shot_push",
-    "one_shot_pull_split",
-    "one_shot_push_split",
-    "one_shot_push_staged_split",
-    "two_shot_pull_split",
-    "two_shot_push_split",
+    "one_shot",
+    "two_shot",
 ]
 
 Algorithm = Literal[
-    "one_shot_pull",
-    "one_shot_push",
-    "two_shot_pull",
-    "two_shot_pull_rows",
-    "two_shot_pull_columns",
-    "two_shot_push",
-    "one_shot_push_staged",
-    "one_shot_pull_split",
-    "one_shot_push_split",
-    "one_shot_push_staged_split",
-    "two_shot_pull_split",
-    "two_shot_push_split",
+    "one_shot",
+    "two_shot",
 ]
 
 ABANDON_WAIT_S = 2.0
@@ -123,6 +100,7 @@ _DTYPE_BYTES: Mapping[str, int] = {"bf16": 2, "f16": 2, "fp16": 2, "f32": 4}
 _CONFIG_KEYS = (
     "kernel",
     "algorithm",
+    "protocol",
     "grid_x",
     "grid_y",
     "grid_z",
@@ -135,31 +113,16 @@ _CONFIG_KEYS = (
     "tile_k",
     "quantization",
     "pack_bytes",
+    "chunk_size",
 )
 
-_SPLIT_KERNELS: Mapping[str, str] = {
-    "all_reduce_add_rms_norm": "add_rms_norm",
-    "all_reduce_add_attn_res_rms_norm": "add_attn_res_rms_norm",
-}
-_LAUNCH_KEYS = (
-    "grid_x",
-    "grid_y",
-    "grid_z",
-    "block_x",
-    "block_y",
-    "block_z",
-    "waves_per_eu",
-    "tile_m",
-    "tile_n",
-)
-_SPLIT_KEYS: Mapping[str, tuple[str, ...]] = {
-    "all_reduce_add_rms_norm": tuple(
-        f"add_rms_norm_{k}" for k in (*_LAUNCH_KEYS, "pack_bytes")
-    ),
-    "all_reduce_add_attn_res_rms_norm": tuple(
-        f"add_attn_res_rms_norm_{k}" for k in (*_LAUNCH_KEYS, "tile_k", "pack_bytes")
-    ),
-}
+# The protocols whose inboxes are chunked (a block's region, a chunk a writer:
+# REGIONS, kernels/common/types.cuh); LL's and Lamport's are fixed lines.
+_CHUNKED: tuple[Protocol, ...] = ("simple_push", "simple_pull")
+
+# A chunk is whole INT4 scale alignments (kInt4ScalesAlign).
+_CHUNK_ALIGN = 256
+
 
 TORCH_COLLECTIVE_TIMEOUT_SECONDS = 600.0
 
@@ -173,9 +136,7 @@ class Error(IntEnum):
     dtype_not_built = 1
     world_not_built = 2
     row_not_packs = 3
-    partials_too_small = 4
     grid_not_resident = 5
-    staging_too_small = 6
     device_not_built = 7
     weight_not_built = 9
     no_such_kernel = 10
@@ -208,6 +169,7 @@ class Error(IntEnum):
     exchange_failed = 39
     peer_not_accessible = 40
     peers_not_opened = 41
+    no_such_protocol = 42
 
     no_problem_size = 100
     no_tuned_table = 101
@@ -226,6 +188,7 @@ class Error(IntEnum):
 @dataclass(frozen=True)
 class Build:
     algorithm: str
+    protocol: Protocol
     block_x: int
     block_y: int
     block_z: int
@@ -240,6 +203,7 @@ class Build:
     def of(cls, config: "Config") -> "Build":
         return cls(
             algorithm=config.algorithm,
+            protocol=config.protocol,
             block_x=config.block_x,
             block_y=config.block_y,
             block_z=config.block_z,
@@ -258,6 +222,7 @@ class AllReduceConfig:
     algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAlgorithm)
     tile_k: ClassVar[int] = 1
     algorithm: AllReduceAlgorithm
+    protocol: Protocol
     grid_x: int
     grid_y: int
     grid_z: int
@@ -269,6 +234,10 @@ class AllReduceConfig:
     tile_n: int
     quantization: Quantization
     pack_bytes: int
+    # The bytes a block moves to a peer in a phase (NCCL's chunkSize), a row
+    # counted at its exact width: a phase is as many of a block's tiles as
+    # fit; 0 for LL and Lamport.
+    chunk_size: int
 
 
 @dataclass(frozen=True)
@@ -277,6 +246,7 @@ class AllReduceAddRmsNormConfig:
     algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAddRmsNormAlgorithm)
     tile_k: ClassVar[int] = 1
     algorithm: AllReduceAddRmsNormAlgorithm
+    protocol: Protocol
     grid_x: int
     grid_y: int
     grid_z: int
@@ -288,20 +258,7 @@ class AllReduceAddRmsNormConfig:
     tile_n: int
     quantization: Quantization
     pack_bytes: int
-    add_rms_norm_grid_x: int | None = None
-    add_rms_norm_grid_y: int | None = None
-    add_rms_norm_grid_z: int | None = None
-    add_rms_norm_block_x: int | None = None
-    add_rms_norm_block_y: int | None = None
-    add_rms_norm_block_z: int | None = None
-    add_rms_norm_waves_per_eu: int | None = None
-    add_rms_norm_tile_m: int | None = None
-    add_rms_norm_tile_n: int | None = None
-    add_rms_norm_pack_bytes: int | None = None
-
-    @property
-    def split(self) -> bool:
-        return self.algorithm.endswith("_split")
+    chunk_size: int
 
 
 @dataclass(frozen=True)
@@ -311,6 +268,7 @@ class AllReduceAddAttnResRmsNormConfig:
         AllReduceAddAttnResRmsNormAlgorithm
     )
     algorithm: AllReduceAddAttnResRmsNormAlgorithm
+    protocol: Protocol
     grid_x: int
     grid_y: int
     grid_z: int
@@ -323,21 +281,7 @@ class AllReduceAddAttnResRmsNormConfig:
     tile_k: int
     quantization: Quantization
     pack_bytes: int
-    add_attn_res_rms_norm_grid_x: int | None = None
-    add_attn_res_rms_norm_grid_y: int | None = None
-    add_attn_res_rms_norm_grid_z: int | None = None
-    add_attn_res_rms_norm_block_x: int | None = None
-    add_attn_res_rms_norm_block_y: int | None = None
-    add_attn_res_rms_norm_block_z: int | None = None
-    add_attn_res_rms_norm_waves_per_eu: int | None = None
-    add_attn_res_rms_norm_tile_m: int | None = None
-    add_attn_res_rms_norm_tile_n: int | None = None
-    add_attn_res_rms_norm_tile_k: int | None = None
-    add_attn_res_rms_norm_pack_bytes: int | None = None
-
-    @property
-    def split(self) -> bool:
-        return self.algorithm.endswith("_split")
+    chunk_size: int
 
 
 Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
@@ -350,12 +294,6 @@ _CONFIGS: Mapping[str, type[Config]] = {
         AllReduceAddAttnResRmsNormConfig,
     )
 }
-
-
-def _packs(config: Config) -> tuple[int, ...]:
-    second = _SPLIT_KERNELS.get(config.kernel)
-    pack = getattr(config, f"{second}_pack_bytes", None) if second else None
-    return (config.pack_bytes,) if pack is None else (config.pack_bytes, pack)
 
 
 @dataclass(frozen=True)
@@ -401,7 +339,7 @@ class TunedTable:
         fitting = [
             (i, c)
             for i, c in tuned
-            if all(cols * _DTYPE_BYTES[i.dtype] % pack == 0 for pack in _packs(c))
+            if all(cols * _DTYPE_BYTES[i.dtype] % pack == 0 for pack in (c.pack_bytes,))
         ]
         tuned = fitting or tuned
         width = min((i.hidden for i, _ in tuned), key=lambda h: abs(h - cols))
@@ -416,6 +354,7 @@ class TunedTable:
         self,
         kernel: str,
         algorithm: Algorithm,
+        protocol: Protocol,
         rows: int,
         cols: int,
         quantization: Quantization,
@@ -428,6 +367,7 @@ class TunedTable:
             return (
                 c.kernel == kernel
                 and c.algorithm == algorithm
+                and c.protocol == protocol
                 and c.quantization == moving
                 and replace(Build.of(c), quantization=quantization) in builds
             )
@@ -463,6 +403,9 @@ class Lifecycle:
     status: Status = "closed"
     error: Error | None = None
     detail: str = ""
+    # What a capture recorded, a line a launch: every rank must record the
+    # same, or a replay's rounds do not meet.
+    captured: list[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     teardown: threading.Lock = field(default_factory=threading.Lock)
 
@@ -555,8 +498,7 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
             return Error.tuned_table_unsound
         cls = _CONFIGS[c["kernel"]]
         own = {f.name for f in fields(cls)}
-        split_keys = _SPLIT_KEYS.get(kernel, ())
-        keys = ["op", *_CONFIG_KEYS, *split_keys]
+        keys = ["op", *_CONFIG_KEYS]
         if list(c) != keys:
             logger.error(
                 "HipCustomCommunicator open: %s: %s",
@@ -571,6 +513,26 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 f"{where}: {c['kernel']} has no algorithm {c['algorithm']}",
             )
             return Error.tuned_table_unsound
+        if c["protocol"] not in get_args(Protocol):
+            logger.error(
+                "HipCustomCommunicator open: %s: %s",
+                Error.tuned_table_unsound.name,
+                f"{where}: no protocol {c['protocol']}",
+            )
+            return Error.tuned_table_unsound
+        chunk = c["chunk_size"]
+        if not isinstance(chunk, int) or (
+            chunk < _CHUNK_ALIGN or chunk % _CHUNK_ALIGN
+            if c["protocol"] in _CHUNKED
+            else chunk != 0
+        ):
+            logger.error(
+                "HipCustomCommunicator open: %s: %s",
+                Error.tuned_table_unsound.name,
+                f"{where}: chunk_size {chunk}: a Simple config's is whole "
+                f"{_CHUNK_ALIGN}-byte units, LL's and Lamport's 0",
+            )
+            return Error.tuned_table_unsound
         for k in ("algorithm", "tile_k"):
             if k not in own and c[k] != getattr(cls, k):
                 logger.error(
@@ -579,17 +541,6 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                     f"{where}: {c['kernel']}'s {k} is {getattr(cls, k)}, not {c[k]}",
                 )
                 return Error.tuned_table_unsound
-        second = [c[k] for k in split_keys]
-        split = str(c["algorithm"]).endswith("_split")
-        if (split and (not second or None in second)) or (
-            not split and second != [None] * len(second)
-        ):
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: {split_keys} are a split's, every one, a split's alone",
-            )
-            return Error.tuned_table_unsound
         config = cls(**{k: c[k] for k in keys if k in own})
         configs.append(config)
     picks: dict[TunedInput, Config] = {}
@@ -707,6 +658,18 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     return TunedTable(picks, tuple(configs))
 
 
+def simple_regions(table: TunedTable) -> tuple[int, int]:
+    """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
+    blocks that own one, the widest Simple grid among the table's configs, and
+    a region's chunk, the largest chunk_size among them, so every config's
+    launch fits its region."""
+    chunked = [c for c in table.configs if c.protocol in _CHUNKED]
+    return (
+        max((c.grid_x for c in chunked), default=1),
+        max((c.chunk_size for c in chunked), default=_CHUNK_ALIGN),
+    )
+
+
 def open_state(
     cpu_group: ProcessGroup,
     device_group: ProcessGroup,
@@ -734,20 +697,25 @@ def open_state(
             f"not the communicator's {device.index}",
         )
         return Error.wrong_device
+    # The table first: the inboxes' regions are its (simple_regions).
+    tuned_table = parse_tuned_table(
+        tuned_path, torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    )
+    if not isinstance(tuned_table, TunedTable):
+        return tuned_table
+    simple_blocks, chunk_bytes = simple_regions(tuned_table)
     error, handle, arch = torch.ops._rocm_C.hip_custom_communicator_open(
         group=cpu_group.group_name,
         device=device.index,
         max_rows=max_rows,
         max_cols=max_cols,
+        simple_blocks=simple_blocks,
+        chunk_bytes=chunk_bytes,
         timeout_seconds=timeout_seconds,
     )
     if error is not None:
         logger.error("HipCustomCommunicator open: C++'s open: %s", Error(error).name)
         return Error(error)
-    tuned_table = parse_tuned_table(tuned_path, arch)
-    if not isinstance(tuned_table, TunedTable):
-        close_state(handle, alone=False)
-        return tuned_table
     global _exit_hooks_installed
     if not _exit_hooks_installed:
         _exit_hooks_installed = True
@@ -948,6 +916,14 @@ class HipCustomCommunicator:
         capturing = torch.cuda.is_current_stream_capturing()
         if self.lifecycle.status == "capturing" and not capturing:
             return output
+        # A captured all-reduce may read its peers' inputs where they are,
+        # which capture() registers on exit: a graph captured outside it would
+        # replay reading inputs no one registered.
+        if capturing and self.lifecycle.status != "capturing":
+            raise RuntimeError(
+                f"{Error.capture_not_open.name}: an all_reduce captured outside "
+                "capture()"
+            )
 
         if config is None:
             rows, cols = input.shape
@@ -966,11 +942,14 @@ class HipCustomCommunicator:
                 f"an exact communicator given an INT4 config: {config}"
             )
 
+        if capturing:
+            self.lifecycle.captured.append(f"all_reduce {config}")
         error = torch.ops._rocm_C.hip_custom_communicator_all_reduce(
             state=self.state.handle,
             input=input,
             output=output,
             algorithm=config.algorithm,
+            protocol=config.protocol,
             grid_x=config.grid_x,
             grid_y=config.grid_y,
             grid_z=config.grid_z,
@@ -982,6 +961,7 @@ class HipCustomCommunicator:
             tile_n=config.tile_n,
             quantization=config.quantization,
             pack_bytes=config.pack_bytes,
+            chunk_size=config.chunk_size,
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1077,6 +1057,8 @@ class HipCustomCommunicator:
                 f"an exact communicator given an INT4 config: {config}"
             )
 
+        if torch.cuda.is_current_stream_capturing():
+            self.lifecycle.captured.append(f"all_reduce_add_rms_norm {add} {config}")
         error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_rms_norm(
             state=self.state.handle,
             input=input,
@@ -1086,6 +1068,7 @@ class HipCustomCommunicator:
             residual_output=residual_output,
             eps=eps,
             algorithm=config.algorithm,
+            protocol=config.protocol,
             grid_x=config.grid_x,
             grid_y=config.grid_y,
             grid_z=config.grid_z,
@@ -1097,16 +1080,7 @@ class HipCustomCommunicator:
             tile_n=config.tile_n,
             quantization=config.quantization,
             pack_bytes=config.pack_bytes,
-            add_rms_norm_grid_x=config.add_rms_norm_grid_x,
-            add_rms_norm_grid_y=config.add_rms_norm_grid_y,
-            add_rms_norm_grid_z=config.add_rms_norm_grid_z,
-            add_rms_norm_block_x=config.add_rms_norm_block_x,
-            add_rms_norm_block_y=config.add_rms_norm_block_y,
-            add_rms_norm_block_z=config.add_rms_norm_block_z,
-            add_rms_norm_waves_per_eu=config.add_rms_norm_waves_per_eu,
-            add_rms_norm_tile_m=config.add_rms_norm_tile_m,
-            add_rms_norm_tile_n=config.add_rms_norm_tile_n,
-            add_rms_norm_pack_bytes=config.add_rms_norm_pack_bytes,
+            chunk_size=config.chunk_size,
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1236,44 +1210,41 @@ class HipCustomCommunicator:
             )
 
         block_output = blocks[:, write_index] if write_index >= 0 else None
-        error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_attn_res_rms_norm(  # noqa: E501
-            state=self.state.handle,
-            input=input,
-            prefix=prefix,
-            blocks=blocks,
-            norm_weight=norm_weight,
-            qk_weight=qk_weight,
-            output_norm_weight=output_norm_weight,
-            prefix_output=prefix_output,
-            output=output,
-            block_output=block_output,
-            num_blocks=num_blocks,
-            eps=eps,
-            output_eps=output_eps,
-            algorithm=config.algorithm,
-            grid_x=config.grid_x,
-            grid_y=config.grid_y,
-            grid_z=config.grid_z,
-            block_x=config.block_x,
-            block_y=config.block_y,
-            block_z=config.block_z,
-            waves_per_eu=config.waves_per_eu,
-            tile_m=config.tile_m,
-            tile_n=config.tile_n,
-            tile_k=config.tile_k,
-            quantization=config.quantization,
-            pack_bytes=config.pack_bytes,
-            add_attn_res_rms_norm_grid_x=config.add_attn_res_rms_norm_grid_x,
-            add_attn_res_rms_norm_grid_y=config.add_attn_res_rms_norm_grid_y,
-            add_attn_res_rms_norm_grid_z=config.add_attn_res_rms_norm_grid_z,
-            add_attn_res_rms_norm_block_x=config.add_attn_res_rms_norm_block_x,
-            add_attn_res_rms_norm_block_y=config.add_attn_res_rms_norm_block_y,
-            add_attn_res_rms_norm_block_z=config.add_attn_res_rms_norm_block_z,
-            add_attn_res_rms_norm_waves_per_eu=config.add_attn_res_rms_norm_waves_per_eu,
-            add_attn_res_rms_norm_tile_m=config.add_attn_res_rms_norm_tile_m,
-            add_attn_res_rms_norm_tile_n=config.add_attn_res_rms_norm_tile_n,
-            add_attn_res_rms_norm_tile_k=config.add_attn_res_rms_norm_tile_k,
-            add_attn_res_rms_norm_pack_bytes=config.add_attn_res_rms_norm_pack_bytes,
+        if torch.cuda.is_current_stream_capturing():
+            self.lifecycle.captured.append(
+                f"all_reduce_add_attn_res_rms_norm {write_index} {config}"
+            )
+        error = (
+            torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_attn_res_rms_norm(  # noqa: E501
+                state=self.state.handle,
+                input=input,
+                prefix=prefix,
+                blocks=blocks,
+                norm_weight=norm_weight,
+                qk_weight=qk_weight,
+                output_norm_weight=output_norm_weight,
+                prefix_output=prefix_output,
+                output=output,
+                block_output=block_output,
+                num_blocks=num_blocks,
+                eps=eps,
+                output_eps=output_eps,
+                algorithm=config.algorithm,
+                protocol=config.protocol,
+                grid_x=config.grid_x,
+                grid_y=config.grid_y,
+                grid_z=config.grid_z,
+                block_x=config.block_x,
+                block_y=config.block_y,
+                block_z=config.block_z,
+                waves_per_eu=config.waves_per_eu,
+                tile_m=config.tile_m,
+                tile_n=config.tile_n,
+                tile_k=config.tile_k,
+                quantization=config.quantization,
+                pack_bytes=config.pack_bytes,
+                chunk_size=config.chunk_size,
+            )
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1289,11 +1260,22 @@ class HipCustomCommunicator:
                     f"capture_not_open: capture() while {self.lifecycle.status}"
                 )
             self.lifecycle.status = "capturing"
+            self.lifecycle.captured = []
         raised: BaseException | None = None
         try:
             yield
         except BaseException as e:
             raised = e
+        # Every rank recorded the same launches, or the graph's replays would
+        # wait on rounds a peer never runs.
+        everyone: list[list[str] | None] = [None] * self.arguments.world
+        dist.all_gather_object(
+            everyone, self.lifecycle.captured, group=self.arguments.cpu_group
+        )
+        disagree = any(theirs != everyone[0] for theirs in everyone)
+        # The captured launches' inputs exchanged and their tables filled
+        # before any replay, a collective every rank makes whatever its
+        # capture did; on an error their slots go back.
         assert self.state is not None
         error = torch.ops._rocm_C.hip_custom_communicator_register_graph(
             state=self.state.handle
@@ -1304,7 +1286,9 @@ class HipCustomCommunicator:
             and not str(raised).startswith(Error.hip_failed.name)
         )
         why = (
-            f"{Error(error).name}: the captured inputs"
+            f"{Error.ranks_disagree.name}: the captured calls"
+            if disagree
+            else f"{Error(error).name}: the captured inputs"
             if error is not None
             else None
             if raised is None or refused
@@ -1321,6 +1305,8 @@ class HipCustomCommunicator:
                 life.status = "open"
         if raised is not None:
             raise raised
+        if disagree:
+            raise RuntimeError(f"{Error.ranks_disagree.name}: the captured calls")
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: the captured inputs")
 
@@ -1339,13 +1325,20 @@ class HipCustomCommunicator:
         self,
         kernel: str,
         algorithm: Algorithm,
+        protocol: Protocol,
         rows: int,
         cols: int,
         quantization: Quantization = "exact",
     ) -> Config | None:
         assert self.state is not None, "an open communicator has its state"
         return self.state.tuned_table.kernel_config(
-            kernel, algorithm, rows, cols, quantization, self.arguments.world
+            kernel,
+            algorithm,
+            protocol,
+            rows,
+            cols,
+            quantization,
+            self.arguments.world,
         )
 
     @final
