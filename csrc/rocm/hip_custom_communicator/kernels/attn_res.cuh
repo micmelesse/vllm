@@ -4,7 +4,10 @@
 // then RMSNorm.
 
 #include <type_traits>
-#include "common.cuh"
+#include "common/load.cuh"
+#include "common/reduce.cuh"
+#include "common/store.cuh"
+#include "common/types.cuh"
 #include "rms_normalize.cuh"
 
 namespace hip_custom_communicator {
@@ -23,7 +26,7 @@ DINLINE void for_one_below(int value, F&& f) {
 }
 }  // namespace internal
 
-template <int TILE_K, int THREADS_PER_BLOCK, int WAVE_SIZE, Layout LAYOUT,
+template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Layout LAYOUT,
           bool TAIL, typename DTYPE, int ROWS, int K, int P>
 DINLINE void attn_res(
     const DTYPE (&sum)[ROWS][K][P], const DTYPE* prefix_ptr,
@@ -39,22 +42,21 @@ DINLINE void attn_res(
     int input_size_m, int input_size_n, int offs_m, int offs_n, int num_blocks,
     float eps, float output_eps, float inv_hidden) {
   [[maybe_unused]] const auto pack_at = [&](int k) {
-    const int t = static_cast<int>(threadIdx.x) % THREADS_PER_BLOCK;
+    const int t = static_cast<int>(threadIdx.x) % BLOCK_X;
     return LAYOUT == Layout::tile
-               ? offs_n / P + t + k * THREADS_PER_BLOCK
+               ? offs_n / P + t + k * BLOCK_X
                : offs_n / P +
-                     ((k / kInt4GroupPacks) * THREADS_PER_BLOCK + t) *
-                         kInt4GroupPacks +
+                     ((k / kInt4GroupPacks) * BLOCK_X + t) * kInt4GroupPacks +
                      k % kInt4GroupPacks;
   };
 
   DTYPE new_prefix[ROWS][K][P];
   if (prefix_ptr != nullptr) {
     DTYPE old_prefix[ROWS][K][P];
-    load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        &prefix_ptr, 1, 0, 0, 0, prefix_stride_m, prefix_stride_n, 1,
-        input_size_m, input_size_n, input_size_m, input_size_n, old_prefix,
-        offs_m, offs_n, 1);
+    load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        prefix_ptr, 0, 0, prefix_stride_m, prefix_stride_n, 1, input_size_m,
+        input_size_n, input_size_m, input_size_n, old_prefix, offs_m, offs_n,
+        1);
 #pragma unroll
     for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -72,13 +74,13 @@ DINLINE void attn_res(
 #pragma unroll
         for (int j = 0; j < P; ++j) new_prefix[i][k][j] = sum[i][k][j];
   }
-  store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-      new_prefix, &prefix_output_ptr, 1, 0, 0, 0, prefix_output_stride_m,
+  store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+      new_prefix, prefix_output_ptr, 0, 0, prefix_output_stride_m,
       prefix_output_stride_n, 1, input_size_m, input_size_n, input_size_m,
       input_size_n, offs_m, offs_n, 1);
   if (block_output_ptr != nullptr)
-    store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        new_prefix, &block_output_ptr, 1, 0, 0, 0, block_output_stride_m,
+    store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        new_prefix, block_output_ptr, 0, 0, block_output_stride_m,
         block_output_stride_n, 1, input_size_m, input_size_n, input_size_m,
         input_size_n, offs_m, offs_n, 1);
 
@@ -92,12 +94,12 @@ DINLINE void attn_res(
         acc[i][k][j] = static_cast<float>(new_prefix[i][k][j]);
   if (num_blocks != 0) {
     DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-    load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        &norm_weight_ptr, 1, 0, 0, 0, 0, norm_weight_stride_n, 1, 1,
-        input_size_n, 1, input_size_n, norm_weight, 0, offs_n, 1);
-    load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        &qk_weight_ptr, 1, 0, 0, 0, 0, qk_weight_stride_n, 1, 1, input_size_n,
-        1, input_size_n, qk_weight, 0, offs_n, 1);
+    load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        norm_weight_ptr, 0, 0, 0, norm_weight_stride_n, 1, 1, input_size_n, 1,
+        input_size_n, norm_weight, 0, offs_n, 1);
+    load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        qk_weight_ptr, 0, 0, 0, qk_weight_stride_n, 1, 1, input_size_n, 1,
+        input_size_n, qk_weight, 0, offs_n, 1);
     float w[1][K][P];
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -131,8 +133,8 @@ DINLINE void attn_res(
       DTYPE v[N][ROWS][K][P];
 #pragma unroll
       for (int s = 0; s < BLOCKS; ++s)
-        load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-            &blocks_ptr, 1, 0, src0 + s, blocks_stride_r, blocks_stride_m,
+        load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+            blocks_ptr, src0 + s, blocks_stride_r, blocks_stride_m,
             blocks_stride_n, num_blocks, input_size_m, input_size_n,
             input_size_m, input_size_n, v[s], offs_m, offs_n, 1);
       if constexpr (decltype(prefix)::value) {
@@ -175,7 +177,7 @@ DINLINE void attn_res(
           sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
-      reduce<1, THREADS_PER_BLOCK, WAVE_SIZE, ReduceAxis::all>(sums, sums);
+      reduce<1, BLOCK_X, WAVE_SIZE, ReduceAxis::all>(sums, sums);
 #pragma unroll
       for (int m = 0; m < ROWS; ++m) {
         float logit[N];
@@ -227,11 +229,11 @@ DINLINE void attn_res(
   DTYPE result[ROWS][K][P];
   if (output_norm_weight_ptr != nullptr) {
     DTYPE output_norm_weight[1][K][P];
-    load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        &output_norm_weight_ptr, 1, 0, 0, 0, 0, output_norm_weight_stride_n, 1,
-        1, input_size_n, 1, input_size_n, output_norm_weight, 0, offs_n, 1);
+    load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        output_norm_weight_ptr, 0, 0, 0, output_norm_weight_stride_n, 1, 1,
+        input_size_n, 1, input_size_n, output_norm_weight, 0, offs_n, 1);
     float scale[ROWS];
-    rms_normalize<THREADS_PER_BLOCK, WAVE_SIZE>(
+    rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
         acc, scale, output_norm_weight, result, output_eps, inv_hidden,
         input_size_n, offs_n, NormPart::row, false, LAYOUT);
   } else {
@@ -243,13 +245,13 @@ DINLINE void attn_res(
         for (int j = 0; j < P; ++j)
           result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
   }
-  store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-      result, &output_ptr, 1, 0, 0, 0, output_stride_m, output_stride_n, 1,
+  store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+      result, output_ptr, 0, 0, output_stride_m, output_stride_n, 1,
       input_size_m, input_size_n, input_size_m, input_size_n, offs_m, offs_n,
       1);
 }
 
-template <int TILE_K, int THREADS_PER_BLOCK, int WAVE_SIZE, Layout LAYOUT,
+template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Layout LAYOUT,
           bool TAIL, int ROWS, int K, int P, bool CHUNKED, typename DTYPE>
 DINLINE void attn_res(
     const DTYPE* sum_ptr, int64_t sum_stride_m, int64_t sum_stride_n,
@@ -265,30 +267,29 @@ DINLINE void attn_res(
     int64_t block_output_stride_n, int input_size_m, int input_size_n,
     int offs_m, int offs_n, int num_blocks, float eps, float output_eps,
     float inv_hidden) {
-  constexpr int tile_n = K * P * THREADS_PER_BLOCK;
+  constexpr int tile_n = K * P * BLOCK_X;
   if constexpr (CHUNKED) {
     const int n_all = input_size_n;
     [[maybe_unused]] const auto pack_at = [&](int k, int c) {
-      const int t = static_cast<int>(threadIdx.x) % THREADS_PER_BLOCK;
+      const int t = static_cast<int>(threadIdx.x) % BLOCK_X;
       return LAYOUT == Layout::tile
-                 ? c / P + t + k * THREADS_PER_BLOCK
+                 ? c / P + t + k * BLOCK_X
                  : c / P +
-                       ((k / kInt4GroupPacks) * THREADS_PER_BLOCK + t) *
-                           kInt4GroupPacks +
+                       ((k / kInt4GroupPacks) * BLOCK_X + t) * kInt4GroupPacks +
                        k % kInt4GroupPacks;
     };
 
     for (int c = 0; c < n_all; c += tile_n) {
       DTYPE d[ROWS][K][P];
-      load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-          &sum_ptr, 1, 0, 0, 0, sum_stride_m, sum_stride_n, 1, input_size_m,
-          n_all, input_size_m, n_all, d, offs_m, c, 1);
+      load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+          sum_ptr, 0, 0, sum_stride_m, sum_stride_n, 1, input_size_m, n_all,
+          input_size_m, n_all, d, offs_m, c, 1);
       DTYPE new_prefix[ROWS][K][P];
       if (prefix_ptr != nullptr) {
         DTYPE old_prefix[ROWS][K][P];
-        load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-            &prefix_ptr, 1, 0, 0, 0, prefix_stride_m, prefix_stride_n, 1,
-            input_size_m, n_all, input_size_m, n_all, old_prefix, offs_m, c, 1);
+        load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+            prefix_ptr, 0, 0, prefix_stride_m, prefix_stride_n, 1, input_size_m,
+            n_all, input_size_m, n_all, old_prefix, offs_m, c, 1);
 #pragma unroll
         for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -306,13 +307,13 @@ DINLINE void attn_res(
 #pragma unroll
             for (int j = 0; j < P; ++j) new_prefix[i][k][j] = d[i][k][j];
       }
-      store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-          new_prefix, &prefix_output_ptr, 1, 0, 0, 0, prefix_output_stride_m,
+      store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+          new_prefix, prefix_output_ptr, 0, 0, prefix_output_stride_m,
           prefix_output_stride_n, 1, input_size_m, n_all, input_size_m, n_all,
           offs_m, c, 1);
       if (block_output_ptr != nullptr)
-        store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-            new_prefix, &block_output_ptr, 1, 0, 0, 0, block_output_stride_m,
+        store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+            new_prefix, block_output_ptr, 0, 0, block_output_stride_m,
             block_output_stride_n, 1, input_size_m, n_all, input_size_m, n_all,
             offs_m, c, 1);
     }
@@ -320,8 +321,8 @@ DINLINE void attn_res(
     const auto source = [&](int src, int c, DTYPE(&v)[ROWS][K][P]) {
       const bool block = src < num_blocks;
       const DTYPE* const source_ptr = block ? blocks_ptr : prefix_output_ptr;
-      load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-          &source_ptr, 1, 0, block ? src : 0, block ? blocks_stride_r : 0,
+      load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+          source_ptr, block ? src : 0, block ? blocks_stride_r : 0,
           block ? blocks_stride_m : prefix_output_stride_m,
           block ? blocks_stride_n : prefix_output_stride_n,
           block ? num_blocks : 1, input_size_m, n_all, input_size_m, n_all, v,
@@ -342,12 +343,12 @@ DINLINE void attn_res(
         for (int q = 0; q < ROWS * 2 * TILE_K; ++q) sums[0][q] = 0.0f;
         for (int c = 0; c < n_all; c += tile_n) {
           DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-          load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-              &norm_weight_ptr, 1, 0, 0, 0, 0, norm_weight_stride_n, 1, 1,
-              n_all, 1, n_all, norm_weight, 0, c, 1);
-          load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-              &qk_weight_ptr, 1, 0, 0, 0, 0, qk_weight_stride_n, 1, 1, n_all, 1,
-              n_all, qk_weight, 0, c, 1);
+          load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+              norm_weight_ptr, 0, 0, 0, norm_weight_stride_n, 1, 1, n_all, 1,
+              n_all, norm_weight, 0, c, 1);
+          load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+              qk_weight_ptr, 0, 0, 0, qk_weight_stride_n, 1, 1, n_all, 1, n_all,
+              qk_weight, 0, c, 1);
 #pragma unroll
           for (int s = 0; s < TILE_K; ++s) {
             const int src = src0 + s < sources ? src0 + s : num_blocks;
@@ -373,7 +374,7 @@ DINLINE void attn_res(
               }
           }
         }
-        reduce<1, THREADS_PER_BLOCK, WAVE_SIZE, ReduceAxis::all>(sums, sums);
+        reduce<1, BLOCK_X, WAVE_SIZE, ReduceAxis::all>(sums, sums);
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -438,7 +439,7 @@ DINLINE void attn_res(
         float acc[ROWS][K][P];
         mix(c, acc);
         DTYPE wide_w[1][K][P], wide_out[ROWS][K][P];
-        rms_normalize<THREADS_PER_BLOCK, WAVE_SIZE>(
+        rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
             acc, scale, wide_w, wide_out, output_eps, inv_hidden, n_all, c,
             NormPart::wide, false, LAYOUT);
       }
@@ -449,10 +450,10 @@ DINLINE void attn_res(
       DTYPE result[ROWS][K][P];
       if (output_norm_weight_ptr != nullptr) {
         DTYPE output_norm_weight[1][K][P];
-        load<1, 1, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-            &output_norm_weight_ptr, 1, 0, 0, 0, 0, output_norm_weight_stride_n,
-            1, 1, n_all, 1, n_all, output_norm_weight, 0, c, 1);
-        rms_normalize<THREADS_PER_BLOCK, WAVE_SIZE>(
+        load<1, 1, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+            output_norm_weight_ptr, 0, 0, 0, output_norm_weight_stride_n, 1, 1,
+            n_all, 1, n_all, output_norm_weight, 0, c, 1);
+        rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
             acc, scale, output_norm_weight, result, output_eps, inv_hidden,
             n_all, c, NormPart::apply, false, LAYOUT);
       } else {
@@ -464,18 +465,18 @@ DINLINE void attn_res(
             for (int j = 0; j < P; ++j)
               result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
       }
-      store<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-          result, &output_ptr, 1, 0, 0, 0, output_stride_m, output_stride_n, 1,
+      store<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+          result, output_ptr, 0, 0, output_stride_m, output_stride_n, 1,
           input_size_m, n_all, input_size_m, n_all, offs_m, c, 1);
     }
     __syncthreads();
 
   } else {
     DTYPE sum[ROWS][K][P];
-    load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-        &sum_ptr, 1, 0, 0, 0, sum_stride_m, sum_stride_n, 1, input_size_m,
+    load<1, ROWS, BLOCK_X, WAVE_SIZE, false, LAYOUT, TAIL>(
+        sum_ptr, 0, 0, sum_stride_m, sum_stride_n, 1, input_size_m,
         input_size_n, input_size_m, input_size_n, sum, offs_m, offs_n, 1);
-    attn_res<TILE_K, THREADS_PER_BLOCK, WAVE_SIZE, LAYOUT, TAIL>(
+    attn_res<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, LAYOUT, TAIL>(
         sum, prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
         blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
         norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
