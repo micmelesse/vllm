@@ -91,11 +91,11 @@ def test_forward_correctness(
 
     aux = {}
     logprobs = {}
-    for fused in [True, False]:
+    for arm, fused in enumerate([False, False, True, True]):
         monkeypatch.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
         # The engine's workers inherit these descriptors, so the file gets
         # what an operator would see on the server's output.
-        log = tmp_path / f"server_{fused}.log"
+        log = tmp_path / f"server_{arm}.log"
         sys.stdout.flush()
         sys.stderr.flush()
         saved = os.dup(1), os.dup(2)
@@ -129,7 +129,7 @@ def test_forward_correctness(
                     "kv_connector": "ExampleHiddenStatesConnector",
                     "kv_role": "kv_producer",
                     "kv_connector_extra_config": {
-                        "shared_storage_path": str(tmp_path / f"fused_{fused}")
+                        "shared_storage_path": str(tmp_path / f"arm_{arm}")
                     },
                 },
             ) as runner:
@@ -144,40 +144,23 @@ def test_forward_correctness(
             os.dup2(saved[0], 1)
             os.dup2(saved[1], 2)
         assert (fuse_line in log.read_text()) == fused
-        aux[fused] = [
+        aux[arm] = [
             example_hidden_states_connector.load_hidden_states(
                 o.kv_transfer_params["hidden_states_path"]
             )["hidden_states"]
             for o in outputs
         ]
-        logprobs[fused] = [o.outputs[0].logprobs[0] for o in outputs]
+        logprobs[arm] = [o.outputs[0].logprobs[0] for o in outputs]
 
-    cos = torch.nn.functional.cosine_similarity
-    for p, (got, want) in enumerate(zip(aux[True], aux[False], strict=True)):
-        print(f"PROBE prompt {p} shapes {tuple(got.shape)} {tuple(want.shape)}")
-        for i, layer in enumerate(layers):
-            a, b = got[:, i].float(), want[:, i].float()
-            err = ((a - b).norm() / b.norm()).item()
-            c = cos(a.flatten(), b.flatten(), dim=0).item()
-            print(
-                f"PROBE prompt {p} layer {layer} |fused| {a.norm().item():.4g}"
-                f" |unfused| {b.norm().item():.4g} rel {err:.4g} cos {c:.4f}"
-            )
-            for j in range(len(layers)):
-                u = want[:, j].float()
-                r = ((a - u).norm() / u.norm()).item()
-                print(f"PROBE   fused {layer} vs unfused {layers[j]} rel {r:.4g}")
-    for p, (got, want) in enumerate(zip(aux[True], aux[False], strict=True)):
-        for i, layer in enumerate(layers):
-            a, b = got[:, i].float(), want[:, i].float()
-            row = ((a - b).norm(dim=-1) / b.norm(dim=-1).clamp_min(1e-12)).tolist()
-            zf = (a.norm(dim=-1) == 0).nonzero().flatten().tolist()
-            zu = (b.norm(dim=-1) == 0).nonzero().flatten().tolist()
-            print(f"PROBE rows {p} layer {layer} rel {[round(r, 3) for r in row]}")
-            print(f"PROBE zero rows {p} layer {layer} fused {zf} unfused {zu}")
-    for p, (got, want) in enumerate(zip(logprobs[True], logprobs[False], strict=True)):
-        f = sorted((t, round(v.logprob, 3)) for t, v in got.items())
-        u = sorted((t, round(v.logprob, 3)) for t, v in want.items())
-        print(f"PROBE logprobs {p} fused {f}")
-        print(f"PROBE logprobs {p} unfused {u}")
+    for x, y in ((0, 1), (2, 3), (0, 2), (1, 3)):
+        for p in range(len(prompts)):
+            for i, layer in enumerate(layers):
+                a, b = aux[x][p][:, i].float(), aux[y][p][:, i].float()
+                err = ((a - b).norm() / b.norm()).item()
+                za = (a.norm(dim=-1) == 0).sum().item()
+                zb = (b.norm(dim=-1) == 0).sum().item()
+                print(
+                    f"PROBE arms {x} {y} prompt {p} layer {layer} rel {err:.4g}"
+                    f" zero rows {za} {zb} of {a.shape[0]}"
+                )
     raise AssertionError("probe")
