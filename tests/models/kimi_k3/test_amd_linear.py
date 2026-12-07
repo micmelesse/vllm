@@ -249,7 +249,7 @@ def test_forward_correctness(
             row_errors = (fused_layer - unfused_layer).norm(
                 dim=-1
             ) / unfused_layer.norm(dim=-1)
-            far_rows = (row_errors > 5e-2).nonzero().flatten().tolist()
+            far_rows = (row_errors > 0).nonzero().flatten().tolist()
             if far_rows:
                 failures.append(
                     f"{n} tokens, layer {i + 1}: rows {far_rows} differ, worst "
