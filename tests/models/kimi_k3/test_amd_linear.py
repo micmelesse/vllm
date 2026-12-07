@@ -152,16 +152,24 @@ def test_forward_correctness(
         ]
         logprobs[fused] = [o.outputs[0].logprobs[0] for o in outputs]
 
-    for got, want in zip(aux[True], aux[False], strict=True):
-        assert got.shape == want.shape == (got.shape[0], len(layers), HIDDEN)
+    cos = torch.nn.functional.cosine_similarity
+    for p, (got, want) in enumerate(zip(aux[True], aux[False], strict=True)):
+        print(f"PROBE prompt {p} shapes {tuple(got.shape)} {tuple(want.shape)}")
         for i, layer in enumerate(layers):
             a, b = got[:, i].float(), want[:, i].float()
-            assert torch.isfinite(a).all(), layer
             err = ((a - b).norm() / b.norm()).item()
-            assert err <= 1e-2, (layer, err)
-    for got, want in zip(logprobs[True], logprobs[False], strict=True):
-        assert max(got, key=lambda t: got[t].logprob) == max(
-            want, key=lambda t: want[t].logprob
-        )
-        for token in got.keys() & want.keys():
-            assert abs(got[token].logprob - want[token].logprob) <= 5e-2, token
+            c = cos(a.flatten(), b.flatten(), dim=0).item()
+            print(
+                f"PROBE prompt {p} layer {layer} |fused| {a.norm().item():.4g}"
+                f" |unfused| {b.norm().item():.4g} rel {err:.4g} cos {c:.4f}"
+            )
+            for j in range(len(layers)):
+                u = want[:, j].float()
+                r = ((a - u).norm() / u.norm()).item()
+                print(f"PROBE   fused {layer} vs unfused {layers[j]} rel {r:.4g}")
+    for p, (got, want) in enumerate(zip(logprobs[True], logprobs[False], strict=True)):
+        f = sorted((t, round(v.logprob, 3)) for t, v in got.items())
+        u = sorted((t, round(v.logprob, 3)) for t, v in want.items())
+        print(f"PROBE logprobs {p} fused {f}")
+        print(f"PROBE logprobs {p} unfused {u}")
+    raise AssertionError("probe")
