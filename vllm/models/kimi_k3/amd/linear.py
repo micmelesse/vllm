@@ -939,6 +939,14 @@ class KimiDecoderLayer(nn.Module):
                 prefix_delta = None
             else:
                 prefix_delta = hidden_states
+            probe = torch.distributed.get_rank() == 0 and prefix_sum.shape[0] > 1
+
+            def zeros(x):
+                return int((x.norm(dim=-1) == 0).sum())
+
+            if probe:
+                z_attn = zeros(prefix_sum)
+                ptr_prefix = prefix_sum.data_ptr()
 
             hidden_states = _apply_attn_res(
                 prefix_sum,
@@ -955,7 +963,24 @@ class KimiDecoderLayer(nn.Module):
                 ),
             )
 
+        if self.fused_communicator is None and probe:
+            z_mid = zeros(prefix_sum)
         hidden_states = self.mlp(hidden_states)
+        if self.fused_communicator is None and probe:
+            torch.accelerator.synchronize()
+            print(
+                f"PROBECAP inlayer {self.layer_idx} write {self.is_block_write_layer}"
+                f" rows {prefix_sum.shape[0]} prefix zeros after attn {z_attn}"
+                f" after attn_res {z_mid} after mlp {zeros(prefix_sum)}"
+                f" mlp out zeros {zeros(hidden_states)}"
+                f" prefix ptr {ptr_prefix:#x} same"
+                f" {prefix_sum.data_ptr() == ptr_prefix}"
+                f" mlp out ptr {hidden_states.data_ptr():#x}"
+                f" prefix base {prefix_sum.untyped_storage().data_ptr():#x}"
+                f" size {prefix_sum.untyped_storage().nbytes()}",
+                file=sys.stderr,
+                flush=True,
+            )
         # The model's final AttnRes is unfused, so reduce the last output here.
         if self.fused_communicator is not None and self.is_last_layer:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
