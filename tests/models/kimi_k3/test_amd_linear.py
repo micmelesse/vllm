@@ -167,6 +167,14 @@ def test_forward_correctness(
                 u = want[:, j].float()
                 r = ((a - u).norm() / u.norm()).item()
                 print(f"PROBE   fused {layer} vs unfused {layers[j]} rel {r:.4g}")
+    for p, (got, want) in enumerate(zip(aux[True], aux[False], strict=True)):
+        for i, layer in enumerate(layers):
+            a, b = got[:, i].float(), want[:, i].float()
+            row = ((a - b).norm(dim=-1) / b.norm(dim=-1).clamp_min(1e-12)).tolist()
+            zf = (a.norm(dim=-1) == 0).nonzero().flatten().tolist()
+            zu = (b.norm(dim=-1) == 0).nonzero().flatten().tolist()
+            print(f"PROBE rows {p} layer {layer} rel {[round(r, 3) for r in row]}")
+            print(f"PROBE zero rows {p} layer {layer} fused {zf} unfused {zu}")
     for p, (got, want) in enumerate(zip(logprobs[True], logprobs[False], strict=True)):
         f = sorted((t, round(v.logprob, 3)) for t, v in got.items())
         u = sorted((t, round(v.logprob, 3)) for t, v in want.items())
