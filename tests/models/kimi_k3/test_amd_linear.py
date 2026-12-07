@@ -56,7 +56,7 @@ def saved_states(
             "num_key_value_heads": 8,
             "num_experts": 8,
             "num_experts_per_token": 2,
-            "moe_intermediate_size": 256,
+            "moe_intermediate_size": 512,  # unpadded at TP 2: 256 a rank
             "first_k_dense_replace": 1,
             "num_shared_experts": 1,
             "q_lora_rank": 128,
