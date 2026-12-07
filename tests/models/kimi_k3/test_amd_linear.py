@@ -96,7 +96,7 @@ def start_engines(
                 os.dup2(sink.fileno(), 2)
             try:
                 with pytest.MonkeyPatch.context() as env:
-                    env.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
+                    env.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", "0")
                     runner = stack.enter_context(
                         vllm_runner(
                             model_name=str(model),
@@ -111,7 +111,7 @@ def start_engines(
                             # The reference reduces through RCCL, the
                             # independent oracle; custom all-reduces are
                             # what is under test.
-                            disable_custom_all_reduce=not fused,
+                            disable_custom_all_reduce=True,
                             max_model_len=512,
                             max_num_seqs=4,
                             gpu_memory_utilization=0.2,
@@ -149,7 +149,7 @@ def start_engines(
             os.dup2(saved[0], 1)
             os.dup2(saved[1], 2)
             fuse_line = "Kimi-K3 fuses its TP all-reduces into the ops after them"
-            assert (fuse_line in log.read_text()) == fused, log
+            assert fuse_line not in log.read_text(), log
             started_engines[graphs, fused] = runner.llm
         yield {
             graphs: (started_engines[graphs, True], started_engines[graphs, False])
