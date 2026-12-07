@@ -1045,6 +1045,7 @@ def _fused_communicator(
     if reasons:
         logger.info("Kimi-K3 keeps its all-reduces unfused: %s", "; ".join(reasons))
         return None
+    logger.info("Kimi-K3 fuses its TP all-reduces into the ops after them")
     return communicator
 
 
