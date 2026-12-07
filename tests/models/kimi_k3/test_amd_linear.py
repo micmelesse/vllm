@@ -58,18 +58,15 @@ TINY_KIMI_K3 = {
 
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
-def test_kimi_linear_for_causal_lm_forward_correctness(
-    monkeypatch: pytest.MonkeyPatch,
+def test_forward_correctness(
     vllm_runner: type[VllmRunner],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ):
-    """Fused, forward returns the aux hidden states it returns unfused.
-
-    The engine calls forward and a speculative method sets and reads the aux
-    layers, as in serving; the arms differ only in the communicator.
-    """
-    from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM
-
+    """Fused, forward returns the hidden states and aux hidden states it returns
+    unfused. The engine calls forward and a speculative method sets and reads
+    the aux layers, as in serving; the arms differ only in the communicator."""
     if torch.accelerator.device_count() < 2:
         pytest.skip("Not enough GPUs to run the test.")
     model = tmp_path / "tiny-kimi-k3"
@@ -89,11 +86,13 @@ def test_kimi_linear_for_causal_lm_forward_correctness(
         TokensPrompt(prompt_token_ids=[3 + (i * 7 + n) % 251 for i in range(n)])
         for n in (1, 17, 130)
     ]
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    fuse_line = "Kimi-K3 fuses its TP all-reduces into the ops after them"
 
-    captured = {}
+    aux = {}
+    logprobs = {}
     for fused in [True, False]:
         monkeypatch.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
+        capfd.readouterr()
         with vllm_runner(
             model_name=str(model),
             skip_tokenizer_init=True,
@@ -124,27 +123,31 @@ def test_kimi_linear_for_causal_lm_forward_correctness(
                 },
             },
         ) as runner:
-            assert runner.apply_model(
-                lambda m: any(
-                    k.model.fused
-                    for k in m.modules()
-                    if isinstance(k, KimiLinearForCausalLM)
-                )
-            ) == [fused, fused]
             outputs = runner.llm.generate(
-                prompts, SamplingParams(max_tokens=1, temperature=0.0), use_tqdm=False
+                prompts,
+                SamplingParams(max_tokens=1, temperature=0.0, logprobs=5),
+                use_tqdm=False,
             )
-        captured[fused] = [
+        captured = capfd.readouterr()
+        assert (fuse_line in captured.out + captured.err) == fused
+        aux[fused] = [
             example_hidden_states_connector.load_hidden_states(
                 o.kv_transfer_params["hidden_states_path"]
             )["hidden_states"]
             for o in outputs
         ]
+        logprobs[fused] = [o.outputs[0].logprobs[0] for o in outputs]
 
-    for got, want in zip(captured[True], captured[False], strict=True):
+    for got, want in zip(aux[True], aux[False], strict=True):
         assert got.shape == want.shape == (got.shape[0], len(layers), HIDDEN)
         for i, layer in enumerate(layers):
             a, b = got[:, i].float(), want[:, i].float()
             assert torch.isfinite(a).all(), layer
             err = ((a - b).norm() / b.norm()).item()
             assert err <= 1e-2, (layer, err)
+    for got, want in zip(logprobs[True], logprobs[False], strict=True):
+        assert max(got, key=lambda t: got[t].logprob) == max(
+            want, key=lambda t: want[t].logprob
+        )
+        for token in got.keys() & want.keys():
+            assert abs(got[token].logprob - want[token].logprob) <= 5e-2, token
