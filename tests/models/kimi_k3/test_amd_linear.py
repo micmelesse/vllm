@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import os
 import sys
+from collections.abc import Iterator
 
 import pytest
 import torch
 
 from tests.conftest import VllmRunner
-from vllm import SamplingParams, TokensPrompt
+from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     example_hidden_states_connector,
 )
@@ -20,23 +22,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def saved_states(
-    request: pytest.FixtureRequest,
+@pytest.fixture(scope="module", name="engines")
+def start_engines(
     vllm_runner: type[VllmRunner],
     tmp_path_factory: pytest.TempPathFactory,
-) -> dict:
-    """The hidden states each arm saves at every point this session runs, keyed
-    by the point and the arm. An engine boots once per arm and graphs setting
-    and runs every point that has it, so a point's test only compares. Shared
-    across the points because a boot costs a minute (agreed 2026-12-06)."""
+) -> Iterator[dict[bool, tuple[LLM, LLM]]]:
+    """A tiny Kimi-K3 served four times at once: fused and unfused, each with
+    CUDA graphs on and off, keyed by graphs, every engine saving every layer's
+    output through the hidden-states connector. Started once for the file and
+    shared by its points, because a start costs a minute (agreed 2026-12-06)."""
     if torch.accelerator.device_count() < 2:
         pytest.skip("Not enough GPUs to run the test.")
-    points = {
-        tuple(item.callspec.params[k] for k in ("lengths", "decode", "graphs"))
-        for item in request.session.items
-        if item.module is request.module and hasattr(item, "callspec")
-    }
     root = tmp_path_factory.mktemp("kimi-k3")
     model = root / "tiny-kimi-k3"
     # Every layer kind, by index: KDA 0-2 and MLA 3, dense 0 and MoE 1-3,
@@ -86,13 +82,12 @@ def saved_states(
         },
         architectures=["KimiK3ForConditionalGeneration"],
     ).save_pretrained(model)
-    states = {}
-    for graphs in sorted({g for _, _, g in points}):
-        for fused in [True, False]:
-            arm = root / f"graphs_{graphs}_fused_{fused}"
+    with contextlib.ExitStack() as stack:
+        runners: dict[tuple[bool, bool], LLM] = {}
+        for graphs, fused in [(g, f) for g in (True, False) for f in (True, False)]:
             # The engine's workers inherit the environment and these
             # descriptors, so the log gets what an operator would see.
-            log = arm.with_suffix(".log")
+            log = root / f"graphs_{graphs}_fused_{fused}.log"
             sys.stdout.flush()
             sys.stderr.flush()
             saved = os.dup(1), os.dup(2)
@@ -102,70 +97,42 @@ def saved_states(
             try:
                 with pytest.MonkeyPatch.context() as env:
                     env.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
-                    with vllm_runner(
-                        model_name=str(model),
-                        skip_tokenizer_init=True,
-                        load_format="dummy",
-                        language_model_only=True,
-                        tensor_parallel_size=2,
-                        distributed_executor_backend="mp",
-                        dtype="bfloat16",
-                        seed=0,
-                        enforce_eager=not graphs,
-                        max_model_len=512,
-                        max_num_seqs=4,
-                        gpu_memory_utilization=0.5,
-                        enable_chunked_prefill=True,
-                        enable_prefix_caching=False,
-                        speculative_config={
-                            "method": "extract_hidden_states",
-                            "num_speculative_tokens": 1,
-                            "draft_model_config": {
-                                "hf_config": {
-                                    "eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4]
-                                }
-                            },
-                        },
-                        kv_transfer_config={
-                            "kv_connector": "ExampleHiddenStatesConnector",
-                            "kv_role": "kv_producer",
-                            "kv_connector_extra_config": {
-                                "shared_storage_path": str(arm)
-                            },
-                        },
-                    ) as runner:
-                        for lengths, decode, point_graphs in sorted(points):
-                            if point_graphs != graphs:
-                                continue
-                            # Decode is pinned to one token, so both arms
-                            # decode the same input.
-                            sampling = SamplingParams(
-                                max_tokens=decode + 1,
-                                temperature=0.0,
-                                allowed_token_ids=[7],
-                                extra_args={
-                                    "kv_transfer_params": {
-                                        "include_output_tokens": True
+                    runner = stack.enter_context(
+                        vllm_runner(
+                            model_name=str(model),
+                            skip_tokenizer_init=True,
+                            load_format="dummy",
+                            language_model_only=True,
+                            tensor_parallel_size=2,
+                            distributed_executor_backend="mp",
+                            dtype="bfloat16",
+                            seed=0,
+                            enforce_eager=not graphs,
+                            max_model_len=512,
+                            max_num_seqs=4,
+                            gpu_memory_utilization=0.2,
+                            enable_chunked_prefill=True,
+                            enable_prefix_caching=False,
+                            speculative_config={
+                                "method": "extract_hidden_states",
+                                "num_speculative_tokens": 1,
+                                "draft_model_config": {
+                                    "hf_config": {
+                                        "eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4]
                                     }
                                 },
-                            )
-                            prompts = [
-                                TokensPrompt(
-                                    prompt_token_ids=[
-                                        3 + (i * 7 + n) % 251 for i in range(n)
-                                    ]
-                                )
-                                for n in lengths
-                            ]
-                            outputs = runner.llm.generate(
-                                prompts, sampling, use_tqdm=False
-                            )
-                            states[lengths, decode, graphs, fused] = [
-                                example_hidden_states_connector.load_hidden_states(
-                                    o.kv_transfer_params["hidden_states_path"]
-                                )["hidden_states"]
-                                for o in outputs
-                            ]
+                            },
+                            kv_transfer_config={
+                                "kv_connector": "ExampleHiddenStatesConnector",
+                                "kv_role": "kv_producer",
+                                "kv_connector_extra_config": {
+                                    "shared_storage_path": str(
+                                        root / f"graphs_{graphs}_fused_{fused}"
+                                    )
+                                },
+                            },
+                        )
+                    )
             except BaseException:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -179,7 +146,8 @@ def saved_states(
             os.dup2(saved[1], 2)
             fuse_line = "Kimi-K3 fuses its TP all-reduces into the ops after them"
             assert (fuse_line in log.read_text()) == fused, log
-    return states
+            runners[graphs, fused] = runner.llm
+        yield {g: (runners[g, True], runners[g, False]) for g in (True, False)}
 
 
 # Input space of the Kimi-K3 forward, fused against unfused. An example is one
@@ -200,6 +168,10 @@ def saved_states(
         pytest.param((17,), 0, True, id="under a KDA chunk, prefill only, graphs"),
         pytest.param((64,), 3, False, id="one KDA chunk, decode, eager"),
         pytest.param((65,), 3, True, id="one past a KDA chunk, decode, graphs"),
+        pytest.param((128,), 0, False, id="two KDA chunks, prefill only, eager"),
+        pytest.param(
+            (129,), 0, False, id="one past two KDA chunks, prefill only, eager"
+        ),
         # Regression: unfused, the KDA layers returned zero rows on a 130-token
         # step.
         pytest.param((130,), 0, False, id="several KDA chunks, prefill only, eager"),
@@ -208,24 +180,46 @@ def saved_states(
 )
 @pytest.mark.distributed(num_gpus=2)
 def test_forward_correctness(
-    saved_states: dict, lengths: tuple[int, ...], decode: int, graphs: bool
-):
+    engines: dict[bool, tuple[LLM, LLM]],
+    lengths: tuple[int, ...],
+    decode: int,
+    graphs: bool,
+) -> None:
     """Fused, every token's hidden state after every layer is the one unfused
     gives, in prefill and decode. The engine runs forward and a speculative
     method saves the aux layers, as in serving; the arms differ only in the
     communicator. Rows are compared one by one, so a lost row cannot hide in a
     norm over the tensor."""
+    fused, unfused = engines[graphs]
+    prompts = [
+        TokensPrompt(prompt_token_ids=[3 + (i * 7 + n) % 251 for i in range(n)])
+        for n in lengths
+    ]
+    # Decode is pinned to one token, so both arms decode the same input.
+    sampling = SamplingParams(
+        max_tokens=decode + 1,
+        temperature=0.0,
+        allowed_token_ids=[7],
+        extra_args={"kv_transfer_params": {"include_output_tokens": True}},
+    )
+
+    got = fused.generate(prompts, sampling, use_tqdm=False)
+    want = unfused.generate(prompts, sampling, use_tqdm=False)
+
     failures = []
-    for n, got, want in zip(
-        lengths,
-        saved_states[lengths, decode, graphs, True],
-        saved_states[lengths, decode, graphs, False],
-        strict=True,
-    ):
+    for n, g, w in zip(lengths, got, want, strict=True):
+        params = [o.kv_transfer_params for o in (g, w)]
+        assert params[0] is not None and params[1] is not None
+        a_all, b_all = (
+            example_hidden_states_connector.load_hidden_states(p["hidden_states_path"])[
+                "hidden_states"
+            ]
+            for p in (params[0], params[1])
+        )
         # Rows: the prompt and the decoded tokens. Layers: aux layers 1-4.
-        assert got.shape == want.shape == (n + decode, 4, 7168)
+        assert a_all.shape == b_all.shape == (n + decode, 4, 7168)
         for i in range(4):
-            a, b = got[:, i].float(), want[:, i].float()
+            a, b = a_all[:, i].float(), b_all[:, i].float()
             for arm, x in (("fused", a), ("unfused", b)):
                 lost = (x.norm(dim=-1) == 0).nonzero().flatten().tolist()
                 if lost or not torch.isfinite(x).all():
