@@ -35,9 +35,11 @@ TINY_KIMI_K3 = {
     "attn_res_block_size": 2,
     "num_attention_heads": 8,
     "num_key_value_heads": 8,
-    "num_experts": None,
-    "num_experts_per_token": None,
-    "num_shared_experts": 0,
+    "num_experts": 8,
+    "num_experts_per_token": 2,
+    "moe_intermediate_size": 256,
+    "first_k_dense_replace": 1,
+    "num_shared_experts": 1,
     "q_lora_rank": 128,
     "kv_lora_rank": 512,
     "qk_nope_head_dim": 128,
@@ -58,16 +60,43 @@ TINY_KIMI_K3 = {
 }
 
 
+# Input space of the Kimi-K3 forward, fused against unfused:
+#   communicator  fused, and unfused as the reference: both, in every case.
+#   graphs        on (users' default) and off: parametrized, an engine pair each.
+#   step          prefill, then decode: each case prefills, then decodes DECODE_STEPS
+#                 tokens, all pinned to one token id so both arms decode the same input.
+#   rows a step   CASES: around KDA's prefill chunk of 64, and a mixed batch.
+#   layers        TINY_KIMI_K3, by index: KDA 0-2 and MLA 3, dense 0 and MoE 1-3,
+#                 AttnRes block-writing 0 and 2. Every layer's output is an aux layer.
+# Pinned: TP 2 (users run 4 and 8; the communicator's own tests cover 8). bf16 dummy
+# weights: INT4 experts and FP8 KV need the real model, which the GSM8K gate serves.
+# Left out: DCP, PP, prefix caching.
+CASES = [
+    ("one token", [1]),  # the smallest step
+    ("under a KDA chunk", [17]),
+    ("one KDA chunk", [64]),
+    ("one past a KDA chunk", [65]),
+    ("several KDA chunks, ragged", [130]),
+    ("a batch of mixed lengths", [1, 17, 130]),  # one step, several requests
+]
+DECODE_STEPS = 3
+AUX_LAYERS = [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("graphs", [True, False], ids=["graphs", "eager"])
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
 def test_forward_correctness(
     vllm_runner: type[VllmRunner],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    graphs: bool,
 ):
-    """Fused, forward returns the hidden states and aux hidden states it returns
-    unfused. The engine calls forward and a speculative method sets and reads
-    the aux layers, as in serving; the arms differ only in the communicator."""
+    """Fused, every token's hidden state after every layer is the one unfused
+    gives, in prefill and decode. The engine runs forward and a speculative
+    method saves the aux layers, as in serving; the arms differ only in the
+    communicator. Rows are compared one by one, so a lost row cannot hide in a
+    norm over the tensor."""
     if torch.accelerator.device_count() < 2:
         pytest.skip("Not enough GPUs to run the test.")
     model = tmp_path / "tiny-kimi-k3"
@@ -82,15 +111,15 @@ def test_forward_correctness(
         },
         architectures=["KimiK3ForConditionalGeneration"],
     ).save_pretrained(model)
-    layers = [1, 2, 3, 4]
-    prompts = [
-        TokensPrompt(prompt_token_ids=[3 + (i * 7 + n) % 251 for i in range(n)])
-        for n in (1, 17, 130)
-    ]
+    sampling = SamplingParams(
+        max_tokens=DECODE_STEPS + 1,
+        temperature=0.0,
+        allowed_token_ids=[7],
+        extra_args={"kv_transfer_params": {"include_output_tokens": True}},
+    )
     fuse_line = "Kimi-K3 fuses its TP all-reduces into the ops after them"
 
-    aux = {}
-    logprobs = {}
+    states: dict[bool, dict[str, list[torch.Tensor]]] = {}
     for fused in [True, False]:
         monkeypatch.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
         # The engine's workers inherit these descriptors, so the file gets
@@ -112,7 +141,7 @@ def test_forward_correctness(
                 distributed_executor_backend="mp",
                 dtype="bfloat16",
                 seed=0,
-                enforce_eager=True,
+                enforce_eager=not graphs,
                 max_model_len=512,
                 max_num_seqs=4,
                 gpu_memory_utilization=0.5,
@@ -122,7 +151,7 @@ def test_forward_correctness(
                     "method": "extract_hidden_states",
                     "num_speculative_tokens": 1,
                     "draft_model_config": {
-                        "hf_config": {"eagle_aux_hidden_state_layer_ids": layers}
+                        "hf_config": {"eagle_aux_hidden_state_layer_ids": AUX_LAYERS}
                     },
                 },
                 kv_transfer_config={
@@ -133,35 +162,49 @@ def test_forward_correctness(
                     },
                 },
             ) as runner:
-                outputs = runner.llm.generate(
-                    prompts,
-                    SamplingParams(max_tokens=1, temperature=0.0, logprobs=5),
-                    use_tqdm=False,
-                )
+                states[fused] = {}
+                for case, lengths in CASES:
+                    prompts = [
+                        TokensPrompt(
+                            prompt_token_ids=[3 + (i * 7 + n) % 251 for i in range(n)]
+                        )
+                        for n in lengths
+                    ]
+                    outputs = runner.llm.generate(prompts, sampling, use_tqdm=False)
+                    states[fused][case] = [
+                        example_hidden_states_connector.load_hidden_states(
+                            o.kv_transfer_params["hidden_states_path"]
+                        )["hidden_states"]
+                        for o in outputs
+                    ]
         finally:
             sys.stdout.flush()
             sys.stderr.flush()
             os.dup2(saved[0], 1)
             os.dup2(saved[1], 2)
         assert (fuse_line in log.read_text()) == fused
-        aux[fused] = [
-            example_hidden_states_connector.load_hidden_states(
-                o.kv_transfer_params["hidden_states_path"]
-            )["hidden_states"]
-            for o in outputs
-        ]
-        logprobs[fused] = [o.outputs[0].logprobs[0] for o in outputs]
 
-    for got, want in zip(aux[True], aux[False], strict=True):
-        assert got.shape == want.shape == (got.shape[0], len(layers), HIDDEN)
-        for i, layer in enumerate(layers):
-            a, b = got[:, i].float(), want[:, i].float()
-            assert torch.isfinite(a).all(), layer
-            err = ((a - b).norm() / b.norm()).item()
-            assert err <= 1e-2, (layer, err)
-    for got, want in zip(logprobs[True], logprobs[False], strict=True):
-        assert max(got, key=lambda t: got[t].logprob) == max(
-            want, key=lambda t: want[t].logprob
-        )
-        for token in got.keys() & want.keys():
-            assert abs(got[token].logprob - want[token].logprob) <= 5e-2, token
+    failures = []
+    for case, lengths in CASES:
+        for n, got, want in zip(
+            lengths, states[True][case], states[False][case], strict=True
+        ):
+            rows = n + DECODE_STEPS
+            assert got.shape == want.shape == (rows, len(AUX_LAYERS), HIDDEN)
+            for i, layer in enumerate(AUX_LAYERS):
+                a, b = got[:, i].float(), want[:, i].float()
+                for arm, x in (("fused", a), ("unfused", b)):
+                    lost = (x.norm(dim=-1) == 0).nonzero().flatten().tolist()
+                    if lost or not torch.isfinite(x).all():
+                        failures.append(
+                            f"{case}, {n} tokens, layer {layer}: {arm} rows "
+                            f"{lost} are zero or not finite"
+                        )
+                err = (a - b).norm(dim=-1) / b.norm(dim=-1)
+                far = (err > 5e-2).nonzero().flatten().tolist()
+                if far:
+                    failures.append(
+                        f"{case}, {n} tokens, layer {layer}: rows {far} differ, "
+                        f"worst {err.max().item():.3g}"
+                    )
+    assert not failures, "\n".join(failures)
