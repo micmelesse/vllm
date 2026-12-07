@@ -83,7 +83,7 @@ def start_engines(
         architectures=["KimiK3ForConditionalGeneration"],
     ).save_pretrained(model)
     with contextlib.ExitStack() as stack:
-        runners: dict[tuple[bool, bool], LLM] = {}
+        started_engines: dict[tuple[bool, bool], LLM] = {}
         for graphs, fused in [(g, f) for g in (True, False) for f in (True, False)]:
             # The engine's workers inherit the environment and these
             # descriptors, so the log gets what an operator would see.
@@ -146,8 +146,11 @@ def start_engines(
             os.dup2(saved[1], 2)
             fuse_line = "Kimi-K3 fuses its TP all-reduces into the ops after them"
             assert (fuse_line in log.read_text()) == fused, log
-            runners[graphs, fused] = runner.llm
-        yield {g: (runners[g, True], runners[g, False]) for g in (True, False)}
+            started_engines[graphs, fused] = runner.llm
+        yield {
+            graphs: (started_engines[graphs, True], started_engines[graphs, False])
+            for graphs in (True, False)
+        }
 
 
 # Input space of the Kimi-K3 forward, fused against unfused. An example is one
@@ -190,7 +193,7 @@ def test_forward_correctness(
     method saves the aux layers, as in serving; the arms differ only in the
     communicator. Rows are compared one by one, so a lost row cannot hide in a
     norm over the tensor."""
-    fused, unfused = engines[graphs]
+    fused_engine, unfused_engine = engines[graphs]
     prompts = [
         TokensPrompt(prompt_token_ids=[3 + (i * 7 + n) % 251 for i in range(n)])
         for n in lengths
@@ -203,35 +206,44 @@ def test_forward_correctness(
         extra_args={"kv_transfer_params": {"include_output_tokens": True}},
     )
 
-    got = fused.generate(prompts, sampling, use_tqdm=False)
-    want = unfused.generate(prompts, sampling, use_tqdm=False)
+    fused_outputs = fused_engine.generate(prompts, sampling, use_tqdm=False)
+    unfused_outputs = unfused_engine.generate(prompts, sampling, use_tqdm=False)
 
     failures = []
-    for n, g, w in zip(lengths, got, want, strict=True):
-        params = [o.kv_transfer_params for o in (g, w)]
-        assert params[0] is not None and params[1] is not None
-        a_all, b_all = (
-            example_hidden_states_connector.load_hidden_states(p["hidden_states_path"])[
-                "hidden_states"
-            ]
-            for p in (params[0], params[1])
-        )
+    for n, fused_output, unfused_output in zip(
+        lengths, fused_outputs, unfused_outputs, strict=True
+    ):
+        fused_params = fused_output.kv_transfer_params
+        unfused_params = unfused_output.kv_transfer_params
+        assert fused_params is not None and unfused_params is not None
+        fused_states = example_hidden_states_connector.load_hidden_states(
+            fused_params["hidden_states_path"]
+        )["hidden_states"]
+        unfused_states = example_hidden_states_connector.load_hidden_states(
+            unfused_params["hidden_states_path"]
+        )["hidden_states"]
         # Rows: the prompt and the decoded tokens. Layers: aux layers 1-4.
-        assert a_all.shape == b_all.shape == (n + decode, 4, 7168)
+        assert fused_states.shape == unfused_states.shape == (n + decode, 4, 7168)
         for i in range(4):
-            a, b = a_all[:, i].float(), b_all[:, i].float()
-            for arm, x in (("fused", a), ("unfused", b)):
-                lost = (x.norm(dim=-1) == 0).nonzero().flatten().tolist()
-                if lost or not torch.isfinite(x).all():
+            fused_layer = fused_states[:, i].float()
+            unfused_layer = unfused_states[:, i].float()
+            for arm, layer_states in (
+                ("fused", fused_layer),
+                ("unfused", unfused_layer),
+            ):
+                lost_rows = (layer_states.norm(dim=-1) == 0).nonzero().flatten()
+                if len(lost_rows) or not torch.isfinite(layer_states).all():
                     failures.append(
-                        f"{n} tokens, layer {i + 1}: {arm} rows {lost} are zero "
-                        "or not finite"
+                        f"{n} tokens, layer {i + 1}: {arm} rows "
+                        f"{lost_rows.tolist()} are zero or not finite"
                     )
-            err = (a - b).norm(dim=-1) / b.norm(dim=-1)
-            far = (err > 5e-2).nonzero().flatten().tolist()
-            if far:
+            row_errors = (fused_layer - unfused_layer).norm(
+                dim=-1
+            ) / unfused_layer.norm(dim=-1)
+            far_rows = (row_errors > 5e-2).nonzero().flatten().tolist()
+            if far_rows:
                 failures.append(
-                    f"{n} tokens, layer {i + 1}: rows {far} differ, worst "
-                    f"{err.max().item():.3g}"
+                    f"{n} tokens, layer {i + 1}: rows {far_rows} differ, worst "
+                    f"{row_errors.max().item():.3g}"
                 )
     assert not failures, "\n".join(failures)
