@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -62,7 +64,6 @@ def test_forward_correctness(
     vllm_runner: type[VllmRunner],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
 ):
     """Fused, forward returns the hidden states and aux hidden states it returns
     unfused. The engine calls forward and a speculative method sets and reads
@@ -92,44 +93,57 @@ def test_forward_correctness(
     logprobs = {}
     for fused in [True, False]:
         monkeypatch.setenv("VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR", str(int(fused)))
-        capfd.readouterr()
-        with vllm_runner(
-            model_name=str(model),
-            skip_tokenizer_init=True,
-            load_format="dummy",
-            language_model_only=True,
-            tensor_parallel_size=2,
-            distributed_executor_backend="mp",
-            dtype="bfloat16",
-            seed=0,
-            enforce_eager=True,
-            max_model_len=512,
-            max_num_seqs=4,
-            gpu_memory_utilization=0.5,
-            enable_chunked_prefill=True,
-            enable_prefix_caching=False,
-            speculative_config={
-                "method": "extract_hidden_states",
-                "num_speculative_tokens": 1,
-                "draft_model_config": {
-                    "hf_config": {"eagle_aux_hidden_state_layer_ids": layers}
+        # The engine's workers inherit these descriptors, so the file gets
+        # what an operator would see on the server's output.
+        log = tmp_path / f"server_{fused}.log"
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = os.dup(1), os.dup(2)
+        with open(log, "w") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+        try:
+            with vllm_runner(
+                model_name=str(model),
+                skip_tokenizer_init=True,
+                load_format="dummy",
+                language_model_only=True,
+                tensor_parallel_size=2,
+                distributed_executor_backend="mp",
+                dtype="bfloat16",
+                seed=0,
+                enforce_eager=True,
+                max_model_len=512,
+                max_num_seqs=4,
+                gpu_memory_utilization=0.5,
+                enable_chunked_prefill=True,
+                enable_prefix_caching=False,
+                speculative_config={
+                    "method": "extract_hidden_states",
+                    "num_speculative_tokens": 1,
+                    "draft_model_config": {
+                        "hf_config": {"eagle_aux_hidden_state_layer_ids": layers}
+                    },
                 },
-            },
-            kv_transfer_config={
-                "kv_connector": "ExampleHiddenStatesConnector",
-                "kv_role": "kv_producer",
-                "kv_connector_extra_config": {
-                    "shared_storage_path": str(tmp_path / f"fused_{fused}")
+                kv_transfer_config={
+                    "kv_connector": "ExampleHiddenStatesConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                        "shared_storage_path": str(tmp_path / f"fused_{fused}")
+                    },
                 },
-            },
-        ) as runner:
-            outputs = runner.llm.generate(
-                prompts,
-                SamplingParams(max_tokens=1, temperature=0.0, logprobs=5),
-                use_tqdm=False,
-            )
-        captured = capfd.readouterr()
-        assert (fuse_line in captured.out + captured.err) == fused
+            ) as runner:
+                outputs = runner.llm.generate(
+                    prompts,
+                    SamplingParams(max_tokens=1, temperature=0.0, logprobs=5),
+                    use_tqdm=False,
+                )
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+        assert (fuse_line in log.read_text()) == fused
         aux[fused] = [
             example_hidden_states_connector.load_hidden_states(
                 o.kv_transfer_params["hidden_states_path"]
