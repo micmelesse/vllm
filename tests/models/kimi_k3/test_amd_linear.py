@@ -108,6 +108,10 @@ def start_engines(
                             dtype="bfloat16",
                             seed=0,
                             enforce_eager=not graphs,
+                            # The reference reduces through RCCL, the
+                            # independent oracle; custom all-reduces are
+                            # what is under test.
+                            disable_custom_all_reduce=not fused,
                             max_model_len=512,
                             max_num_seqs=4,
                             gpu_memory_utilization=0.2,
@@ -171,8 +175,9 @@ def start_engines(
         pytest.param((17,), 0, True, id="under a KDA chunk, prefill only, graphs"),
         pytest.param((64,), 3, False, id="one KDA chunk, decode, eager"),
         pytest.param((65,), 3, True, id="one past a KDA chunk, decode, graphs"),
-        # 73 and 74 rows put a step's all-reduce (7168 bf16 a row) either side
-        # of 1 MiB, where all-reduce algorithms switch.
+        # Regression: 73 and 74 rows put a step's all-reduce (7168 bf16 a row)
+        # either side of 1 MiB. Above it, the reference lost rows to zeros at
+        # TP 2 while it reduced through a custom all-reduce, AITER's or vLLM's.
         pytest.param((73,), 0, False, id="all-reduce under 1 MiB, prefill only, eager"),
         pytest.param((74,), 0, False, id="all-reduce over 1 MiB, prefill only, eager"),
         pytest.param((96,), 0, False, id="between KDA chunks, prefill only, eager"),
@@ -180,8 +185,6 @@ def start_engines(
         pytest.param(
             (129,), 0, False, id="one past two KDA chunks, prefill only, eager"
         ),
-        # Regression: unfused, the KDA layers returned zero rows on a 130-token
-        # step.
         pytest.param((130,), 0, False, id="several KDA chunks, prefill only, eager"),
         pytest.param((1, 17, 130), 3, True, id="a mixed batch, decode, graphs"),
     ],
@@ -193,8 +196,9 @@ def test_forward_correctness(
     decode: int,
     graphs: bool,
 ) -> None:
-    """Fused, every token's hidden state after every layer is the one unfused
-    gives, in prefill and decode. The engine runs forward and a speculative
+    """Fused, every token's hidden state after every layer is the one the
+    unfused reference gives, its all-reduces through RCCL, in prefill and
+    decode. The engine runs forward and a speculative
     method saves the aux layers, as in serving; the arms differ only in the
     communicator. Rows are compared one by one, so a lost row cannot hide in a
     norm over the tensor."""
