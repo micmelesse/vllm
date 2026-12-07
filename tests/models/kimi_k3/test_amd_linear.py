@@ -249,7 +249,12 @@ def test_forward_correctness(
             row_errors = (fused_layer - unfused_layer).norm(
                 dim=-1
             ) / unfused_layer.norm(dim=-1)
-            far_rows = (row_errors > 5e-2).nonzero().flatten().tolist()
+            # The bound sits above the model's own floor: the reference
+            # against itself differs by up to 0.058 a row above a few tens of
+            # rows (its kernels are not deterministic between engines). The
+            # faults this test is for (a wrong residual, weight or layer) are
+            # near 1; the communicator's arithmetic is its own test's.
+            far_rows = (row_errors > 1e-1).nonzero().flatten().tolist()
             if far_rows:
                 failures.append(
                     f"{n} tokens, layer {i + 1}: rows {far_rows} differ, worst "
