@@ -152,6 +152,10 @@ def test_forward_correctness(
         ]
         logprobs[arm] = [o.outputs[0].logprobs[0] for o in outputs]
 
+    for arm in range(4):
+        for line in (tmp_path / f"server_{arm}.log").read_text().splitlines():
+            if "PROBECAP" in line:
+                print(f"PROBE arm {arm} {line[line.index('PROBECAP') :]}")
     for x, y in ((0, 1), (2, 3), (0, 2), (1, 3)):
         for p in range(len(prompts)):
             for i, layer in enumerate(layers):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -1278,10 +1279,30 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             if (layer_idx + 1) in self.aux_hidden_state_layers and (
                 not self.fused or layer_idx + 1 == self.end_layer
             ):
+                cap = hidden_states + prefix_delta
+                if torch.distributed.get_rank() == 0 and cap.shape[0] > 1:
+                    z = [
+                        int((x.norm(dim=-1) == 0).sum())
+                        for x in (hidden_states, prefix_delta, cap)
+                    ]
+                    torch.accelerator.synchronize()
+                    zs = [
+                        int((x.norm(dim=-1) == 0).sum())
+                        for x in (hidden_states, prefix_delta, cap)
+                    ]
+                    cap2 = hidden_states + prefix_delta
+                    print(
+                        f"PROBECAP layer {layer_idx + 1} rows {cap.shape[0]}"
+                        f" zero h/d/cap {z} after sync {zs} recomputed"
+                        f" {int((cap2.norm(dim=-1) == 0).sum())}"
+                        f" diff {float((cap2 - cap).norm() / cap2.norm()):.4g}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
-                    hidden_states + prefix_delta,
+                    cap,
                     residual,
                 )
 
