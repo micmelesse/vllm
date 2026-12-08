@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
+    VLLM_LOG_TP_CALLS_PATH: str | None = None
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1575,6 +1576,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LOG_BATCHSIZE_INTERVAL": lambda: float(
         os.getenv("VLLM_LOG_BATCHSIZE_INTERVAL", "-1")
     ),
+    # If set, each process counts its FULL CUDA graph replays and its TP
+    # communicator's calls by their shapes into a JSON file in this directory.
+    "VLLM_LOG_TP_CALLS_PATH": lambda: os.getenv("VLLM_LOG_TP_CALLS_PATH", None),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.

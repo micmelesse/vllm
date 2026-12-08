@@ -30,6 +30,7 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_max_tokens,
     decode_cudagraph_capture_shapes,
 )
+from vllm.distributed import tp_call_log
 from vllm.distributed.parallel_state import (
     get_pp_group,
     graph_capture,
@@ -624,6 +625,8 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
+        if tp_call_log.enabled:
+            tp_call_log.log_replay(desc.num_tokens)
         self.graphs[desc].replay()
 
     def init_breakable_cg_runner(

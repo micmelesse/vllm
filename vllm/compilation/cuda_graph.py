@@ -15,6 +15,7 @@ import torch
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import tp_call_log
 from vllm.forward_context import (
     BatchDescriptor,
     get_forward_context,
@@ -354,5 +355,7 @@ class CUDAGraphWrapper:
         # Sync offloader before replay - ensures any external dependencies
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
+        if tp_call_log.enabled and self.runtime_mode == CUDAGraphMode.FULL:
+            tp_call_log.log_replay(batch_descriptor.num_tokens)
         entry.cudagraph.replay()
         return entry.output

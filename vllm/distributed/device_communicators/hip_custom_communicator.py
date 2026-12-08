@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Literal, cast, final, get_args
 import torch
 from torch.distributed import ProcessGroup
 
+from vllm.distributed import tp_call_log
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -943,6 +944,8 @@ class HipCustomCommunicator:
         assert self.state is not None, "an open communicator has its state"
         if input.dim() != 2:
             raise RuntimeError(f"not_two_d: not {tuple(input.shape)}")
+        if tp_call_log.enabled:
+            tp_call_log.log_call("all_reduce", input)
 
         output = torch.empty_like(input)
         capturing = torch.cuda.is_current_stream_capturing()
@@ -1050,6 +1053,10 @@ class HipCustomCommunicator:
         assert self.state is not None, "an open communicator has its state"
         if input.dim() != 2:
             raise RuntimeError(f"not_two_d: not {tuple(input.shape)}")
+        if tp_call_log.enabled:
+            tp_call_log.log_call(
+                "all_reduce_add_rms_norm", input, residual=residual is not None
+            )
 
         add = residual is not None
         output = torch.empty_like(input)
@@ -1210,6 +1217,10 @@ class HipCustomCommunicator:
         assert self.state is not None, "an open communicator has its state"
         if input.dim() != 2:
             raise RuntimeError(f"not_two_d: not {tuple(input.shape)}")
+        if tp_call_log.enabled:
+            tp_call_log.log_call(
+                "all_reduce_add_attn_res_rms_norm", input, num_blocks=num_blocks
+            )
 
         prefix_output, output = torch.empty_like(input), torch.empty_like(input)
         if (
