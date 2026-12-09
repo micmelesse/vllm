@@ -12,7 +12,7 @@
 #include "common/send.cuh"
 #include "common/store.cuh"
 #include "common/sync.cuh"
-#include "common/functions.cuh"
+#include "common/utils.cuh"
 #include "common/types.cuh"
 
 namespace hip_custom_communicator {

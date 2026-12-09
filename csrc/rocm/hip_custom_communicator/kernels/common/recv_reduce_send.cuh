@@ -8,7 +8,7 @@
 // recv_reduce_send, a tile a call between two syncs, is the fused two-shots'.
 
 #include "reduce.cuh"
-#include "functions.cuh"
+#include "utils.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {
@@ -23,13 +23,13 @@ namespace internal {
 // most, at the block's k-th row of the phase; `place` the tile's first
 // element in the tensor it is of, flat over its sizes (a zero-copy leaf's).
 
-// simple_push: every writer's part read from this rank's inbox at the
-// writer's slot, a lane group a writer; the sum to every rank, each lane
-// group's into its writer's inbox at this rank's slot.
+// simple_push, the parts copied: every writer's part read from this rank's
+// inbox at the writer's slot, a lane group a writer; the sum to every rank,
+// each lane group's into its writer's inbox at this rank's slot.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES>
-DINLINE void recv_reduce_send_simple_push(ProtocolBuffers& protocol_buffers,
-                                          int cols, int64_t place, int k) {
+DINLINE void recv_reduce_send_simple_push_copy(
+    ProtocolBuffers& protocol_buffers, int cols, int64_t place, int k) {
   static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -289,13 +289,13 @@ DINLINE void recv_reduce_send_simple_push_zero_copy(
   }
 }
 
-// simple_pull: every writer's part read from the writer's own inbox at this
-// rank's slot, a lane group a writer; the sum stored once, into this rank's
-// own inbox at its own slot, where every rank reads it.
+// simple_pull, the parts copied: every writer's part read from the writer's own
+// inbox at this rank's slot, a lane group a writer; the sum stored once, into
+// this rank's own inbox at its own slot, where every rank reads it.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES>
-DINLINE void recv_reduce_send_simple_pull(ProtocolBuffers& protocol_buffers,
-                                          int cols, int64_t place, int k) {
+DINLINE void recv_reduce_send_simple_pull_copy(
+    ProtocolBuffers& protocol_buffers, int cols, int64_t place, int k) {
   static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -551,6 +551,38 @@ DINLINE void recv_reduce_send_simple_pull_zero_copy(
     __builtin_memcpy(&raw, sum[p], sizeof(V));
     *(__attribute__((address_space(1))) W*)(to + offset) = raw;
   }
+}
+
+// simple_push's tile: it only picks the leaf, by whether the parts were
+// copied into the inbox or are read where they are.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
+DINLINE void recv_reduce_send_simple_push(ProtocolBuffers& protocol_buffers,
+                                          int cols, int64_t place, int k) {
+  if constexpr (ZERO_COPY)
+    recv_reduce_send_simple_push_zero_copy<DTYPE, WORLD, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
+  else
+    recv_reduce_send_simple_push_copy<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                      WAVE_SIZE, PACK_BYTES>(protocol_buffers,
+                                                             cols, place, k);
+}
+
+// simple_pull's tile: it only picks the leaf, by whether the parts were
+// copied into the inbox or are read where they are.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
+DINLINE void recv_reduce_send_simple_pull(ProtocolBuffers& protocol_buffers,
+                                          int cols, int64_t place, int k) {
+  if constexpr (ZERO_COPY)
+    recv_reduce_send_simple_pull_zero_copy<DTYPE, WORLD, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
+  else
+    recv_reduce_send_simple_pull_copy<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                      WAVE_SIZE, PACK_BYTES>(protocol_buffers,
+                                                             cols, place, k);
 }
 
 namespace next {
@@ -1082,9 +1114,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
 // this rank's tile (`cols` columns from `place`, the tile's first element in
 // the tensor it is of, flat over its sizes; TILE_N the most a tile holds)
 // summed, and the sum sent to every rank, at the block's k-th row of the
-// phase. It only picks the leaf: PROTOCOL's, and its zero-copy one where
-// nothing was sent before the first sync and the parts are read from each
-// rank's registered input.
+// phase. It only picks PROTOCOL's function, which picks its leaf by
+// ZERO_COPY: zero-copy where nothing was sent before the first sync and the
+// parts are read from each rank's registered input.
 template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
 DINLINE void recv_reduce_send(ProtocolBuffers& protocol_buffers, int cols,
@@ -1092,22 +1124,16 @@ DINLINE void recv_reduce_send(ProtocolBuffers& protocol_buffers, int cols,
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot tile is simple_push's or simple_pull's");
-  if constexpr (PROTOCOL == Protocol::simple_push && ZERO_COPY)
-    internal::recv_reduce_send_simple_push_zero_copy<
-        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        protocol_buffers, cols, place, k);
-  else if constexpr (PROTOCOL == Protocol::simple_push)
+  if constexpr (PROTOCOL == Protocol::simple_push)
     internal::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        protocol_buffers, cols, place, k);
-  else if constexpr (ZERO_COPY)
-    internal::recv_reduce_send_simple_pull_zero_copy<
-        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        protocol_buffers, cols, place, k);
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                           ZERO_COPY>(protocol_buffers, cols,
+                                                      place, k);
   else
     internal::recv_reduce_send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        protocol_buffers, cols, place, k);
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                           ZERO_COPY>(protocol_buffers, cols,
+                                                      place, k);
 }
 
 namespace next {

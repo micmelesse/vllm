@@ -1,10 +1,11 @@
 #pragma once
 
-// The functions the primitives (common/*.cuh) and their callers share, and
-// the only ones: the contract's (what host and device both compute, public),
-// then, in namespace internal, a checked build's failed check, a pointer
-// array's entry, and a wait given up. A primitive's leaf calls these and no
-// other function outside itself.
+// The primitives' shared functions, all of them: what more than one of
+// common/*.cuh or its callers uses and no one of them owns. The INT4
+// contract's (what host and device both compute, public), then, in namespace
+// internal, a checked build's failed check, a pointer array's entry, and a
+// wait given up. A primitive's leaf calls these and no other function outside
+// itself.
 
 #include "types.cuh"
 

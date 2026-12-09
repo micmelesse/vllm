@@ -3,7 +3,7 @@
 // RMSNorm over a block's rows.
 
 #include "common/reduce.cuh"
-#include "common/functions.cuh"
+#include "common/utils.cuh"
 #include "common/types.cuh"
 
 namespace hip_custom_communicator {

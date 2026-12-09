@@ -2,7 +2,7 @@
 
 // quantize: values to INT4 packs, a group's words and its fp16 scale.
 
-#include "functions.cuh"
+#include "utils.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

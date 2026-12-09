@@ -4,7 +4,7 @@
 // protocol (sync_simple; ll and lamport carry the signal in their data and
 // need none).
 
-#include "functions.cuh"
+#include "utils.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

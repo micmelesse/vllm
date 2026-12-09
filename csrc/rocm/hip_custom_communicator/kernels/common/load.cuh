@@ -3,7 +3,7 @@
 // load: this rank's own memory into registers, in a layout.
 
 #include "dequantize.cuh"
-#include "functions.cuh"
+#include "utils.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

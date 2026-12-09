@@ -2,7 +2,7 @@
 
 // dequantize: an INT4 pack, or several ranks' packs summed, back to values.
 
-#include "functions.cuh"
+#include "utils.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

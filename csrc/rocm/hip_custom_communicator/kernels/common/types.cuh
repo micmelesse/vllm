@@ -3,7 +3,7 @@
 // The types and constants the primitives (common/*.cuh) and their callers
 // share: register and memory types, the INT4 and line formats, the status
 // record, the layouts and protocols. No function is here: the shared
-// functions are functions.cuh's.
+// functions are utils.cuh's.
 
 #include <hip/hip_runtime.h>
 
