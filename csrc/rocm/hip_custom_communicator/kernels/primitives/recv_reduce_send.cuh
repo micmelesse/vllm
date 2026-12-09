@@ -28,17 +28,18 @@ namespace next {
 // rank's slot, in the next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool QUANTIZE_INT4, Partition PARTITION>
+          bool QUANTIZE_INT4>
 DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                                           ProtocolBuffers& protocol_buffers,
-                                          int chunk) {
-  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     PACK_BYTES, TAIL>(size_m, size_n);
+                                          int offset, int count) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
+  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
+  constexpr int kRangeUnit =
+      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
+  const int range_units =
+      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
   [[maybe_unused]] const int slice =
-      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
-          size_m, size_n);
+      (range_units + WORLD - 1) / WORLD * kRangeUnit;
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -63,12 +64,14 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
-  const int64_t total =
-      PARTITION == Partition::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
+  const int64_t total = count;
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
-  const int grid = static_cast<int>(gridDim.x);
   const int per_phase = protocol_buffers.inbox_size_m;
+  // The part's pieces: kTileN elements a trip, each an inbox row.
+  const int tiles = (slice + kTileN - 1) / kTileN;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    internal::check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -204,17 +207,13 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     // to every rank: lane group q takes the phase's tiles q, q + WORLD, ..., so
     // no shared memory is needed and a sum is quantized once.
     const int q = tid / kLanes;
-    const int in_phase = min(per_phase, (tiles - first + grid - 1) / grid);
+    const int in_phase = tiles;
     for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
-      const int k = k0 + q, tile = first + k * grid;
+      const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      int row = 0, lo = tile * kTileN;
-      if constexpr (PARTITION == Partition::rows) {
-        const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-        row = at.x, lo = at.y * kTileN;
-      }
+      const int row = 0, lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
@@ -240,15 +239,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                        tid % kLanes, max(end_me - lo, 0), payload[0]);
     }
   } else {
-    for (int tile = first, k = 0; k < per_phase && tile < tiles;
-         tile += grid, ++k) {
+    for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      int row = 0, lo = tile * kTileN;
-      if constexpr (PARTITION == Partition::rows) {
-        const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-        row = at.x, lo = at.y * kTileN;
-      }
+      const int row = 0, lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
@@ -347,17 +341,18 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
 // next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool ZERO_COPY, bool QUANTIZE_INT4, Partition PARTITION>
+          bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                                           ProtocolBuffers& protocol_buffers,
-                                          int chunk) {
-  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     PACK_BYTES, TAIL>(size_m, size_n);
+                                          int offset, int count) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
+  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
+  constexpr int kRangeUnit =
+      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
+  const int range_units =
+      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
   [[maybe_unused]] const int slice =
-      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
-          size_m, size_n);
+      (range_units + WORLD - 1) / WORLD * kRangeUnit;
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -382,12 +377,14 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
-  const int64_t total =
-      PARTITION == Partition::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
+  const int64_t total = count;
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
-  const int grid = static_cast<int>(gridDim.x);
   const int per_phase = protocol_buffers.inbox_size_m;
+  // The part's pieces: kTileN elements a trip, each an inbox row.
+  const int tiles = (slice + kTileN - 1) / kTileN;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    internal::check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -541,17 +538,13 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     // to every rank: lane group q takes the phase's tiles q, q + WORLD, ..., so
     // no shared memory is needed and a sum is quantized once.
     const int q = tid / kLanes;
-    const int in_phase = min(per_phase, (tiles - first + grid - 1) / grid);
+    const int in_phase = tiles;
     for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
-      const int k = k0 + q, tile = first + k * grid;
+      const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      int row = 0, lo = tile * kTileN;
-      if constexpr (PARTITION == Partition::rows) {
-        const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-        row = at.x, lo = at.y * kTileN;
-      }
+      const int row = 0, lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
@@ -575,15 +568,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                      tid % kLanes, max(end_me - lo, 0), payload[0]);
     }
   } else {
-    for (int tile = first, k = 0; k < per_phase && tile < tiles;
-         tile += grid, ++k) {
+    for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      int row = 0, lo = tile * kTileN;
-      if constexpr (PARTITION == Partition::rows) {
-        const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-        row = at.x, lo = at.y * kTileN;
-      }
+      const int row = 0, lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
@@ -613,7 +601,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
           // A pack past the tile or the input reads the last pack of both,
           // which is the input's: those values go nowhere. Counted from `place`
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
-          const int64_t place = int64_t{self} * slice + lo;
+          const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
           const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
                                    protocol_buffers.inputs_size_n -
                                place;
@@ -724,10 +712,10 @@ namespace next {
 // leaf, then the phase posted once. The wait advances the step.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          Partition PARTITION = Partition::tiles>
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 DINLINE void recv_reduce_send(int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int chunk) {
+                              ProtocolBuffers& protocol_buffers, int offset,
+                              int count) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
@@ -736,18 +724,16 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
                 "ZERO_COPY is simple_pull's");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "a ZERO_COPY tile is read as written: exact");
-  static_assert(!ZERO_COPY || PARTITION == Partition::tiles,
-                "a ZERO_COPY tile is read where it lies, along the slice");
   if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::recv_reduce_send_simple_push<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, QUANTIZE_INT4, PARTITION>(size_m, size_n,
-                                                    protocol_buffers, chunk);
+        CONTIGUOUS, TAIL, QUANTIZE_INT4>(size_m, size_n, protocol_buffers,
+                                         offset, count);
   else
     internal::next::recv_reduce_send_simple_pull<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4, PARTITION>(
-        size_m, size_n, protocol_buffers, chunk);
+        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+        size_m, size_n, protocol_buffers, offset, count);
 }
 
 }  // namespace next

@@ -57,27 +57,42 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the two-shot is simple_push or simple_pull");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
-  // A chunk at a time: each rank its share of the block's chunk (send), the
-  // shares that came summed and the sum to every rank (recv_reduce_send), the
-  // sums stored (recv_copy). The ranks meet only inside the three. ZERO_COPY:
-  // the shares are read from each rank's registered input where they lie.
-  const int chunks = two_shot_chunks<Partition::tiles, QUANTIZE_INT4, DTYPE,
-                                     WORLD, TILE_N, BLOCK_X, PACK_BYTES, TAIL>(
-      input_size_m, input_size_n, protocol_buffers);
-  for (int chunk = 0; chunk < chunks; ++chunk) {
+  // THE CHUNKING. A step carries one part a peer: as many elements as the
+  // block's inbox slot holds (its rows of kTileN), or fewer so that every
+  // block has a range. A range is WORLD parts; block b takes ranges b,
+  // b + grid, ... of the tensor, row-major.
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? BLOCK_X / WORLD * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  const int grid = static_cast<int>(gridDim.x);
+  const int total = input_size_m * input_size_n;
+  const int spread =
+      ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit * kUnit;
+  const int part = min(protocol_buffers.inbox_size_m * kTileN, spread);
+  const int range = WORLD * part;
+  // Each range: every rank its part (send), the parts that came summed and
+  // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
+  // The ranks meet only inside the three. ZERO_COPY: the parts are read from
+  // each rank's registered input where they lie.
+  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+       offset += grid * range) {
+    const int count = min(range, total - offset);
     next::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, chunk);
+        protocol_buffers, offset, count);
     next::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
                            BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
                            TAIL, ZERO_COPY>(input_size_m, input_size_n,
-                                            protocol_buffers, chunk);
+                                            protocol_buffers, offset, count);
     next::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, chunk);
+        input_size_n, protocol_buffers, offset, count);
   }
+}
 }
 
 template <AllReduceAlgorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,

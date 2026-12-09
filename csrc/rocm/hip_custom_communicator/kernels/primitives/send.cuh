@@ -28,17 +28,19 @@ namespace next {
 // had. A lane group a receiver, w.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool QUANTIZE_INT4, Partition PARTITION>
+          bool QUANTIZE_INT4>
 DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     PACK_BYTES, TAIL>(size_m, size_n);
+                              ProtocolBuffers& protocol_buffers, int offset,
+                              int count) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
+  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
+  constexpr int kRangeUnit =
+      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
+  const int range_units =
+      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
   [[maybe_unused]] const int slice =
-      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
-          size_m, size_n);
+      (range_units + WORLD - 1) / WORLD * kRangeUnit;
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -66,12 +68,14 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // Rank w's share of the slices is slice long, the last one cut at the end.
-  const int64_t total =
-      PARTITION == Partition::rows ? int64_t{size_n} : int64_t{size_m} * size_n;
+  const int64_t total = count;
   const int share_w = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
-  const int grid = static_cast<int>(gridDim.x);
   const int per_phase = protocol_buffers.inbox_size_m;
+  // The part's pieces: kTileN elements a trip, each an inbox row.
+  const int tiles = (slice + kTileN - 1) / kTileN;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    internal::check_failed();
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -123,22 +127,18 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                                protocol_buffers.inbox_size_n)
           : 0;
   // The phase's tiles.
-  for (int tile = first, k = 0; k < per_phase && tile < tiles;
-       tile += grid, ++k) {
+  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    int row = 0, lo = tile * kTileN;
-    if constexpr (PARTITION == Partition::rows) {
-      const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-      row = at.x, lo = at.y * kTileN;
-    }
+    const int row = 0, lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
     if constexpr (QUANTIZE_INT4) {
       DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
       if (end_w > lo)
         load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-            input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
-            size_n, size_m, end_w, part, row, lo, 1);
+            input_ptr, 1, int64_t{offset} + int64_t{w} * slice, input_stride_m,
+            input_stride_n, WORLD, size_m, size_n, size_m, end_w, part, row, lo,
+            1);
       // Every lane quantizes (its scale's max crosses lanes), then stores its
       // group if the tile has it.
       uint32_t encoded[1][kInt4GroupPacks][2];
@@ -149,8 +149,9 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       DTYPE part[1][kPacks][kPackElems] = {};
       if (end_w > lo)
         load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-            input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, size_m,
-            size_n, size_m, end_w, part, row, lo, 1);
+            input_ptr, 1, int64_t{offset} + int64_t{w} * slice, input_stride_m,
+            input_stride_n, WORLD, size_m, size_n, size_m, end_w, part, row, lo,
+            1);
       const int cols = max(end_w - lo, 0);
       DTYPE* const to =
           reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -201,17 +202,19 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 // input was written before the launch, so no store of the block's need land.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool ZERO_COPY, bool QUANTIZE_INT4, Partition PARTITION>
+          bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     PACK_BYTES, TAIL>(size_m, size_n);
+                              ProtocolBuffers& protocol_buffers, int offset,
+                              int count) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
+  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
+  constexpr int kRangeUnit =
+      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
+  const int range_units =
+      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
   [[maybe_unused]] const int slice =
-      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
-          size_m, size_n);
+      (range_units + WORLD - 1) / WORLD * kRangeUnit;
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -244,13 +247,14 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       internal::check_failed();
     const int w = (self + tid / kLanes) % WORLD;
     // Rank w's share of the slices is slice long, the last one cut at the end.
-    const int64_t total = PARTITION == Partition::rows
-                              ? int64_t{size_n}
-                              : int64_t{size_m} * size_n;
+    const int64_t total = count;
     const int share_w = static_cast<int>(
         max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
-    const int grid = static_cast<int>(gridDim.x);
     const int per_phase = protocol_buffers.inbox_size_m;
+    // The part's pieces: kTileN elements a trip, each an inbox row.
+    const int tiles = (slice + kTileN - 1) / kTileN;
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+      internal::check_failed();
 
     // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
     // the wave's slot once a launch, then the waits'.
@@ -292,22 +296,18 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                                  protocol_buffers.inbox_size_n)
             : 0;
     // The phase's tiles.
-    for (int tile = first, k = 0; k < per_phase && tile < tiles;
-         tile += grid, ++k) {
+    for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      int row = 0, lo = tile * kTileN;
-      if constexpr (PARTITION == Partition::rows) {
-        const int2 at = rows_partition_at(tile, (slice + kTileN - 1) / kTileN);
-        row = at.x, lo = at.y * kTileN;
-      }
+      const int row = 0, lo = tile * kTileN;
       const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
         if (end_w > lo)
           load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-              input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-              size_m, size_n, size_m, end_w, part, row, lo, 1);
+              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
+              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
+              end_w, part, row, lo, 1);
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
@@ -318,8 +318,9 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         DTYPE part[1][kPacks][kPackElems] = {};
         if (end_w > lo)
           load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-              input_ptr, w, slice, input_stride_m, input_stride_n, WORLD,
-              size_m, size_n, size_m, end_w, part, row, lo, 1);
+              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
+              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
+              end_w, part, row, lo, 1);
         const int cols = max(end_w - lo, 0);
         DTYPE* const to =
             reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -338,7 +339,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     }
   } else {
     (void)input_ptr, (void)input_stride_m, (void)input_stride_n, (void)size_m,
-        (void)size_n, (void)first, (void)tiles, (void)slice;
+        (void)size_n, (void)offset;
   }
 
   // The phase posted: the block's stores landed (none to land with ZERO_COPY),
@@ -377,11 +378,10 @@ namespace next {
 // advanced by the readers' wait (recv_reduce_send's), not here.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          Partition PARTITION = Partition::tiles>
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int size_m, int size_n,
-                  ProtocolBuffers& protocol_buffers, int chunk) {
+                  ProtocolBuffers& protocol_buffers, int offset, int count) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
@@ -390,20 +390,18 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
                 "ZERO_COPY is simple_pull's");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "a ZERO_COPY tile is read as written: exact");
-  static_assert(!ZERO_COPY || PARTITION == Partition::tiles,
-                "a ZERO_COPY tile is read where it lies, along the slice");
   if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                     QUANTIZE_INT4, PARTITION>(
+                                     QUANTIZE_INT4>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, chunk);
+        protocol_buffers, offset, count);
   else
     internal::next::send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                     ZERO_COPY, QUANTIZE_INT4, PARTITION>(
+                                     ZERO_COPY, QUANTIZE_INT4>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, chunk);
+        protocol_buffers, offset, count);
 }
 
 }  // namespace next
