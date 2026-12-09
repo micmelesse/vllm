@@ -139,21 +139,6 @@ struct InputTables {
   std::vector<int64_t> released;
   // The slots of each registered graph, by the id its capture gave.
   std::map<int64_t, std::vector<int64_t>> graphs;
-  // The slot the next captured launch takes, or -1 when every slot is live.
-  int64_t next() const {
-    return !released.empty()   ? released.back()
-           : next_slot < slots ? next_slot
-                               : -1;
-  }
-  // The launch takes that slot for its input.
-  void take(const void* input) {
-    pending_slots.push_back(next());
-    if (!released.empty())
-      released.pop_back();
-    else
-      ++next_slot;
-    pending.push_back(input);
-  }
   // The inputs the capture recorded since the last exchange, in launch order,
   // the i-th in slot pending_slots[i]. Every captured zero-copy
   // launch records its input, a repeated address too: the exchange is a

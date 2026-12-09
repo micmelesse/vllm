@@ -255,7 +255,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   const bool zero_copy = capture == hipStreamCaptureStatusActive &&
                          simple_two_shot && quantization == Quantization::exact;
   InputTables& tables = s.input_tables;
-  const int64_t slot = zero_copy ? tables.next() : -1;
+  const int64_t slot = zero_copy ? free_slot(tables) : -1;
   if (zero_copy && slot < 0) return error_code(Error::tables_full);
   const void* const* inputs_ptr_array =
       zero_copy ? tables.device + slot * s.world : nullptr;
@@ -326,7 +326,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (InputTables).
   if (zero_copy) {
-    tables.take(input_ptr);
+    take_slot(tables, input_ptr);
   }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

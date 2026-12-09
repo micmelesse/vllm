@@ -43,6 +43,24 @@ inline std::optional<std::vector<std::string>> all_gathered(
   }
 }
 
+// The slot of the input tables the next captured launch takes, or -1 when
+// every slot is live (InputTables).
+inline int64_t free_slot(const InputTables& tables) {
+  return !tables.released.empty()          ? tables.released.back()
+         : tables.next_slot < tables.slots ? tables.next_slot
+                                           : -1;
+}
+
+// A captured launch takes the free slot for its input.
+inline void take_slot(InputTables& tables, const void* input) {
+  tables.pending_slots.push_back(free_slot(tables));
+  if (!tables.released.empty())
+    tables.released.pop_back();
+  else
+    ++tables.next_slot;
+  tables.pending.push_back(input);
+}
+
 // A launch's protocol buffers (ProtocolBuffers, kernels/common/types.cuh): the
 // protocol's inbox laid out for `blocks` blocks and rows of `row_elems`
 // elements of `elem_bytes` each, its counters and its steps; none when the
