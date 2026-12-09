@@ -4,14 +4,103 @@
 // leaf (recv_reduce_send_simple_push, recv_reduce_send_simple_pull) does all
 // its protocol does, top to bottom: its wait, where its parts are, their
 // loads, their sum, where the sum goes, its stores and its post.
-// THE NEXT PRIMITIVES (next::, send.cuh's): it has no per-tile version.
+// THE NEXT PRIMITIVES (next::, send.cuh's) are a phase a call; the per-tile
+// recv_reduce_send, a tile a call between two syncs, is the fused two-shots'.
 
+#include "recv.cuh"
 #include "reduce.cuh"
+#include "send.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {
 
 namespace internal {
+
+// A simple_push per-tile recv_reduce_send: every writer's part of this rank's
+// tile read from this rank's inbox at the writer's slot, a lane group a
+// writer (from this rank on), summed across the lane groups (reduce), and the
+// sum sent to every rank, each lane group's to its writer. ZERO_COPY: the
+// parts are where they were written, each writer's registered input, so a
+// thread reads its packs of the tile from every writer, sums them in
+// registers in the lane groups' order, and sends the sum to every rank as a
+// tile: the same place in each inbox, with no shared memory.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
+DINLINE void recv_reduce_send_simple_push(ProtocolBuffers& protocol_buffers,
+                                          int rank, int cols, int64_t place,
+                                          int k) {
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  if constexpr (ZERO_COPY) {
+    constexpr int kPacks =
+        (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
+    if (cols < kPackElems) return;
+    DTYPE parts[WORLD][1][kPacks][kPackElems];
+    recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
+         Layout::tile, false, true>(protocol_buffers, rank, 1, cols, place, k,
+                                    parts);
+    DTYPE sum[1][kPacks][kPackElems];
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j) {
+        float acc = static_cast<float>(parts[0][0][p][j]);
+#pragma unroll
+        for (int r = 1; r < WORLD; ++r)
+          acc += static_cast<float>(parts[r][0][p][j]);
+        sum[0][p][j] = static_cast<DTYPE>(acc);
+      }
+    send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
+         Layout::tile>(sum, protocol_buffers, 0, WORLD, 1, cols, place, k);
+  } else {
+    constexpr int kLanes = BLOCK_X / WORLD;
+    static_assert(kLanes * WORLD == BLOCK_X,
+                  "a block is a group of threads a rank");
+    constexpr int kPacks =
+        (TILE_N + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+    const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
+    // A recv reads at least a pack, past the end when the tile is empty
+    // here: those values go nowhere.
+    DTYPE got[1][kPacks][kPackElems];
+    recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
+         Layout::run>(protocol_buffers, w, 1, max(cols, kPackElems), place, k,
+                      got);
+    DTYPE sum[1][kPacks][kPackElems];
+    reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+    send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
+         Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1, cols,
+                                          place, k);
+  }
+}
+
+// A simple_pull per-tile recv_reduce_send: every writer's part of this rank's
+// tile read from the writer's own inbox at this rank's slot, or with
+// ZERO_COPY from the writer's registered input, a lane group a writer (from
+// this rank on), summed across the lane groups (reduce), and the sum stored
+// once where every rank reads it (BROADCAST).
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
+DINLINE void recv_reduce_send_simple_pull(ProtocolBuffers& protocol_buffers,
+                                          int rank, int cols, int64_t place,
+                                          int k) {
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kLanes = BLOCK_X / WORLD;
+  static_assert(kLanes * WORLD == BLOCK_X,
+                "a block is a group of threads a rank");
+  constexpr int kPacks =
+      (TILE_N + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+  const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
+  // A recv reads at least a pack, past the end when the tile is empty here:
+  // those values go nowhere.
+  DTYPE got[1][kPacks][kPackElems];
+  recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_pull,
+       ZERO_COPY ? Layout::flat : Layout::run, false, ZERO_COPY>(
+      protocol_buffers, w, 1, max(cols, kPackElems), place, k, got);
+  DTYPE sum[1][kPacks][kPackElems];
+  reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+  send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_pull,
+       Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1, cols,
+                                        place, k);
+}
 
 namespace next {
 
@@ -536,6 +625,32 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
 }  // namespace next
 
 }  // namespace internal
+
+// A two-shot's recv_reduce_send, a tile of it, between the sync its parts
+// were sent before and the sync its sum is read after: every rank's part of
+// this rank's tile (`cols` columns from `place`, the tile's first element in
+// the tensor it is of, flat over its sizes; TILE_N the most a tile holds)
+// summed, and the sum sent to every rank, at the block's k-th row of the
+// phase, by PROTOCOL's leaf. ZERO_COPY: nothing was sent before the first
+// sync, and the parts are read from each rank's registered input.
+template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
+          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
+DINLINE void recv_reduce_send(ProtocolBuffers& protocol_buffers, int rank,
+                              int cols, int64_t place, int k) {
+  static_assert(
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
+      "a two-shot tile is simple_push's or simple_pull's");
+  if constexpr (PROTOCOL == Protocol::simple_push)
+    internal::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                           ZERO_COPY>(protocol_buffers, rank,
+                                                      cols, place, k);
+  else
+    internal::recv_reduce_send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                           ZERO_COPY>(protocol_buffers, rank,
+                                                      cols, place, k);
+}
 
 namespace next {
 

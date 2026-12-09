@@ -7,6 +7,7 @@
 #include "common/load.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
+#include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
 #include "common/store.cuh"
@@ -336,53 +337,10 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                Layout::group_run, TAIL>(
               sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
               int64_t{row} * n + rank * slice + lo, k);
-        } else if constexpr (ZERO_COPY && PROTOCOL == Protocol::simple_push) {
-          // The first shot in registers: a thread its packs of this rank's
-          // share, every writer's part of them read where it is (from this
-          // rank on, the order the copy's lane groups sum in) and summed;
-          // the sum to every rank, where its lane group reads it.
-          constexpr int kSharePacks =
-              (kTileN + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
-          if (end_me > lo) {
-            DTYPE parts[WORLD][1][kSharePacks][kPackElems];
-            internal::recv_simple_pull<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                       false, Layout::tile, false, true, false>(
-                protocol_buffers, rank, 1, end_me - lo,
-                int64_t{row} * n + rank * slice + lo, k, parts);
-            DTYPE sum[1][kSharePacks][kPackElems];
-#pragma unroll
-            for (int p = 0; p < kSharePacks; ++p)
-#pragma unroll
-              for (int j = 0; j < kPackElems; ++j) {
-                float acc = static_cast<float>(parts[0][0][p][j]);
-#pragma unroll
-                for (int r = 1; r < WORLD; ++r)
-                  acc += static_cast<float>(parts[r][0][p][j]);
-                sum[0][p][j] = static_cast<DTYPE>(acc);
-              }
-            send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-                 Layout::tile>(sum, protocol_buffers, 0, WORLD, 1, end_me - lo,
-                               int64_t{row} * n + rank * slice + lo, k);
-          }
         } else {
-          // A recv reads at least a pack, past the end when the share is
-          // empty here: those values go nowhere.
-          const int read_me = max(end_me - lo, kPackElems);
-          DTYPE got[1][kPacks][kPackElems];
-          if constexpr (ZERO_COPY)
-            internal::recv_simple_pull<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                       false, Layout::flat, false, true, false>(
-                protocol_buffers, w, 1, read_me,
-                int64_t{row} * n + rank * slice + lo, k, got);
-          else
-            recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-                 Layout::run>(protocol_buffers, w, 1, read_me,
-                              int64_t{row} * n + rank * slice + lo, k, got);
-          DTYPE sum[1][kPacks][kPackElems];
-          reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-               Layout::run, false, false, true>(
-              sum, protocol_buffers, w, 1, 1, max(end_me - lo, 0),
+          recv_reduce_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+                           WAVE_SIZE, PACK_BYTES, ZERO_COPY>(
+              protocol_buffers, rank, max(end_me - lo, 0),
               int64_t{row} * n + rank * slice + lo, k);
         }
       }

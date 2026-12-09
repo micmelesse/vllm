@@ -833,57 +833,32 @@ DINLINE void recv_simple_push(ProtocolBuffers& protocol_buffers, int input_rank,
   }
 }
 
-// A simple_pull recv: the copies of the writers from input_rank on, each in
-// its writer's own inbox at this rank's slot, at the rows of the block's k-th
-// tile of the phase, in the step's bank (sync, which waited for them). Of the
-// rows, `rows` exist, of `cols` columns. An exact tile reads kCopies writers'
-// copies; a flat walk one, input_rank its lane group's writer, and a message
-// sent to every rank (BROADCAST) at the writer's own slot, stored once. A
-// ZERO_COPY tile is read from each writer's registered input instead
-// (ProtocolBuffers' inputs: send wrote nothing), at `place`, the tile's first
-// element in the tensor it is of, flat over its sizes, `cols` elements from
-// there, in the input's layout (LAYOUT, run or flat); no step names it.
+// A zero-copy recv: the writers' parts read where they are, each writer's
+// registered input (ProtocolBuffers' inputs: no send wrote them anywhere), at
+// `place`, the tile's first element in the tensor it is of, flat over its
+// sizes, `cols` elements from there. No protocol's inbox, step or counter is
+// read: the sync before it (a Simple protocol's) is what orders it. A flat
+// walk (run or flat) reads one copy, input_rank its lane group's writer; a
+// tile the copies of the writers from input_rank on, around the world, a
+// thread its packs, the tile within one row of the input.
 template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
-          bool BROADCAST, typename OUTPUT>
-DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
-                              int rows, int cols, int64_t place, int k,
-                              OUTPUT& output) {
-  static_assert(BLOCK_Y == 1, "a Simple recv is one row of threads");
-  static_assert(
-      LAYOUT == Layout::tile || LAYOUT == Layout::run ||
-          LAYOUT == Layout::flat || LAYOUT == Layout::group_run ||
-          LAYOUT == Layout::group_flat,
-      "an exact tile, or a flat walk: run or flat, or their INT4 groups");
-  static_assert(!BROADCAST || (!ZERO_COPY && LAYOUT != Layout::tile),
-                "a broadcast is read from the writer's own slot, by a flat "
-                "walk of its inbox");
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
-  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
-                "the compiler's wave is not the one handed");
-#endif
-  // Writers' copies ([copy][row][pack][element]), or one copy ([row][pack]
-  // [element]).
+          bool QUANTIZE_INT4, Layout LAYOUT, typename OUTPUT>
+DINLINE void recv_zero_copy(ProtocolBuffers& protocol_buffers, int input_rank,
+                            int rows, int cols, int64_t place, int k,
+                            OUTPUT& output) {
+  static_assert(BLOCK_Y == 1, "a zero-copy recv is one row of threads");
   constexpr bool kSlots = std::rank_v<OUTPUT> == 4;
   constexpr int kCopies = kSlots ? std::extent_v<OUTPUT, 0> : 1;
   constexpr int kRows = std::extent_v < OUTPUT, kSlots ? 1 : 0 > ;
   constexpr int kPacks = std::extent_v < OUTPUT, kSlots ? 2 : 1 > ;
   constexpr int kPackElems = std::extent_v < OUTPUT, kSlots ? 3 : 2 > ;
   using U = std::remove_all_extents_t<OUTPUT>;
-  constexpr bool kRaw = std::is_same_v<U, uint32_t>;
-  static_assert(!kRaw || (QUANTIZE_INT4 && kPackElems == 2),
-                "uint32_t registers are an INT4 payload's words and scales");
-  constexpr int kThreadsM = TILE_M / kRows;
-  constexpr int kThreadsN = BLOCK_X / kThreadsM;
-  static_assert(kThreadsM * kRows == TILE_M, "a tile is whole rows a thread");
-  static_assert(kThreadsM * kThreadsN == BLOCK_X, "the layout is the block");
   using V = vec<U, kPackElems>;
   using W = raw_t<sizeof(V)>;
-  constexpr bool kGroup =
-      LAYOUT == Layout::group_run || LAYOUT == Layout::group_flat;
-  constexpr bool kRun = LAYOUT == Layout::run || LAYOUT == Layout::group_run;
   const int tid = static_cast<int>(threadIdx.x);
-  if constexpr (ZERO_COPY && LAYOUT == Layout::tile) {
+  (void)rows;
+  (void)k;
+  if constexpr (LAYOUT == Layout::tile) {
     // A zero-copy tile: the copies of the writers from input_rank on (around
     // the world), each read from its writer's registered input, a thread its
     // packs of the tile. The tile is within one row of the input.
@@ -927,7 +902,7 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
     }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
-  } else if constexpr (ZERO_COPY) {
+  } else {
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
@@ -981,6 +956,63 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
     }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+// A simple_pull recv: the copies of the writers from input_rank on, each in
+// its writer's own inbox at this rank's slot, at the rows of the block's k-th
+// tile of the phase, in the step's bank (sync, which waited for them). Of the
+// rows, `rows` exist, of `cols` columns. An exact tile reads kCopies writers'
+// copies; a flat walk one, input_rank its lane group's writer, and a message
+// sent to every rank (BROADCAST) at the writer's own slot, stored once. A
+// ZERO_COPY tile is read from each writer's registered input instead
+// (ProtocolBuffers' inputs: send wrote nothing), at `place`, the tile's first
+// element in the tensor it is of, flat over its sizes, `cols` elements from
+// there, in the input's layout (LAYOUT, run or flat); no step names it.
+template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          bool QUANTIZE_INT4, Layout LAYOUT, bool TAIL, bool ZERO_COPY,
+          bool BROADCAST, typename OUTPUT>
+DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
+                              int rows, int cols, int64_t place, int k,
+                              OUTPUT& output) {
+  static_assert(BLOCK_Y == 1, "a Simple recv is one row of threads");
+  static_assert(
+      LAYOUT == Layout::tile || LAYOUT == Layout::run ||
+          LAYOUT == Layout::flat || LAYOUT == Layout::group_run ||
+          LAYOUT == Layout::group_flat,
+      "an exact tile, or a flat walk: run or flat, or their INT4 groups");
+  static_assert(!BROADCAST || (!ZERO_COPY && LAYOUT != Layout::tile),
+                "a broadcast is read from the writer's own slot, by a flat "
+                "walk of its inbox");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  // Writers' copies ([copy][row][pack][element]), or one copy ([row][pack]
+  // [element]).
+  constexpr bool kSlots = std::rank_v<OUTPUT> == 4;
+  constexpr int kCopies = kSlots ? std::extent_v<OUTPUT, 0> : 1;
+  constexpr int kRows = std::extent_v < OUTPUT, kSlots ? 1 : 0 > ;
+  constexpr int kPacks = std::extent_v < OUTPUT, kSlots ? 2 : 1 > ;
+  constexpr int kPackElems = std::extent_v < OUTPUT, kSlots ? 3 : 2 > ;
+  using U = std::remove_all_extents_t<OUTPUT>;
+  constexpr bool kRaw = std::is_same_v<U, uint32_t>;
+  static_assert(!kRaw || (QUANTIZE_INT4 && kPackElems == 2),
+                "uint32_t registers are an INT4 payload's words and scales");
+  constexpr int kThreadsM = TILE_M / kRows;
+  constexpr int kThreadsN = BLOCK_X / kThreadsM;
+  static_assert(kThreadsM * kRows == TILE_M, "a tile is whole rows a thread");
+  static_assert(kThreadsM * kThreadsN == BLOCK_X, "the layout is the block");
+  using V = vec<U, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  constexpr bool kGroup =
+      LAYOUT == Layout::group_run || LAYOUT == Layout::group_flat;
+  constexpr bool kRun = LAYOUT == Layout::run || LAYOUT == Layout::group_run;
+  const int tid = static_cast<int>(threadIdx.x);
+  if constexpr (ZERO_COPY) {
+    recv_zero_copy<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
+                   LAYOUT>(protocol_buffers, input_rank, rows, cols, place, k,
+                           output);
   } else {
     // The inbox: this rank's, or each writer's. An INT4 group walk's rows are
     // every slot's: its scales follow them all.
@@ -1616,7 +1648,13 @@ template <int WORLD, int TILE_M, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           typename OUTPUT>
 DINLINE void recv(ProtocolBuffers& protocol_buffers, int input_rank, int rows,
                   int cols, int64_t place, int k, OUTPUT& output) {
-  if constexpr (PROTOCOL == Protocol::ll)
+  if constexpr (ZERO_COPY && PROTOCOL == Protocol::simple_push)
+    // The zero-copy read is no protocol's own: simple_push's sync orders it
+    // as simple_pull's does.
+    internal::recv_zero_copy<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                             QUANTIZE_INT4, LAYOUT>(
+        protocol_buffers, input_rank, rows, cols, place, k, output);
+  else if constexpr (PROTOCOL == Protocol::ll)
     internal::recv_ll<WORLD, TILE_M, BLOCK_X, BLOCK_Y, WAVE_SIZE, QUANTIZE_INT4,
                       LAYOUT, TAIL, ZERO_COPY, BROADCAST>(
         protocol_buffers, input_rank, rows, cols, place, k, output);
