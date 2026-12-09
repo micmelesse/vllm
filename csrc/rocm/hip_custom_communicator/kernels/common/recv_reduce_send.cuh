@@ -8,6 +8,7 @@
 // recv_reduce_send, a tile a call between two syncs, is the fused two-shots'.
 
 #include "reduce.cuh"
+#include "functions.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

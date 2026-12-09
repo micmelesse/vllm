@@ -11,6 +11,7 @@
 #include "common/send.cuh"
 #include "common/store.cuh"
 #include "common/sync.cuh"
+#include "common/functions.cuh"
 #include "common/types.cuh"
 #include "rms_normalize.cuh"
 

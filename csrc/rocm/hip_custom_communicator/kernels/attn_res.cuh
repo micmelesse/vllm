@@ -7,6 +7,7 @@
 #include "common/load.cuh"
 #include "common/reduce.cuh"
 #include "common/store.cuh"
+#include "common/functions.cuh"
 #include "common/types.cuh"
 #include "rms_normalize.cuh"
 

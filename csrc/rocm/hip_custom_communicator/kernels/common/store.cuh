@@ -3,6 +3,7 @@
 // store: registers into this rank's own memory, in a layout.
 
 #include "quantize.cuh"
+#include "functions.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {
