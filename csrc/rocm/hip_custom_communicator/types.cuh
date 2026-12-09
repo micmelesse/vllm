@@ -24,7 +24,7 @@
 #include "kernels/all_reduce.cuh"
 #include "kernels/all_reduce_add_attn_res_rms_norm.cuh"
 #include "kernels/all_reduce_add_rms_norm.cuh"
-#include "kernels/common/utils.cuh"
+#include "kernels/common/common.cuh"
 #include "kernels/common/types.cuh"
 
 namespace hip_custom_communicator {

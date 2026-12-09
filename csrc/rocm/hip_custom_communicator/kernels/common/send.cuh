@@ -11,7 +11,7 @@
 
 #include "load.cuh"
 #include "quantize.cuh"
-#include "utils.cuh"
+#include "common.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {

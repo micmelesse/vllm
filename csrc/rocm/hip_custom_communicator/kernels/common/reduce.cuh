@@ -2,7 +2,7 @@
 
 // reduce: a tile's registers summed or maxed across the block.
 
-#include "utils.cuh"
+#include "common.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {
