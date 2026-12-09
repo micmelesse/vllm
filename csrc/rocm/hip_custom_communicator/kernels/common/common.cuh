@@ -126,4 +126,192 @@ DINLINE void give_up(uint32_t* status_ptr, int64_t status_stride_field,
 
 }  // namespace internal
 
+// WHICH PIECES OF THE TENSOR A BLOCK OWNS. A launch's tiles are numbered, and a
+// block's k-th tile of a chunk is first + k * grid either way, ending before
+// `tiles`. tiles (the all-reduce's): the tiles are numbered over the tensor (a
+// one-shot's row-major, a two-shot's along a rank's share), block b taking b,
+// b + grid, ...: one row's tiles spread over the blocks. rows (the fused
+// norms'): block b takes whole rows b, b + grid, ..., each row's tiles in
+// order, so a row is whole in the block that took it.
+enum class Partition { tiles, rows };
+
+// A rows partition's tile, {row, its tile in the row}: the block's q-th.
+DINLINE int2 rows_partition_at(int tile, int tiles_n) {
+  const int grid = static_cast<int>(gridDim.x), q = tile / grid;
+  return make_int2(tile - q * grid + q / tiles_n * grid, q % tiles_n);
+}
+
+// A rows partition's end for this block: one past its last tile's number.
+DINLINE int rows_partition_tiles(int rows, int tiles_n) {
+  const int b = static_cast<int>(blockIdx.x),
+            grid = static_cast<int>(gridDim.x);
+  const int mine = b < rows ? (rows - b + grid - 1) / grid : 0;
+  return b + mine * tiles_n * grid;
+}
+
+// A BLOCK'S CHUNK: what it has in flight at once, as many tiles as its inbox
+// region has rows. Chunk c's tiles are first, first + grid, ... below `tiles`;
+// a two-shot's share of a rank is `slice` elements (of the tensor under
+// tiles, of a row under rows). Every primitive of a launch, on every rank,
+// takes its pieces from here, so they agree.
+struct Pieces {
+  int first;
+  int tiles;
+  int slice;
+};
+
+template <Partition PARTITION, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
+          int TILE_N, int BLOCK_X, int PACK_BYTES, bool TAIL>
+DINLINE Pieces two_shot_pieces(int size_m, int size_n,
+                               const ProtocolBuffers& protocol_buffers,
+                               int chunk) {
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kLanes = BLOCK_X / WORLD;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? kLanes * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  Pieces pieces;
+  if constexpr (PARTITION == Partition::tiles) {
+    const int64_t total = int64_t{size_m} * size_n;
+    const int64_t units = TAIL ? (total + kUnit - 1) / kUnit : total / kUnit;
+    pieces.slice = static_cast<int>((units + WORLD - 1) / WORLD * kUnit);
+    pieces.tiles = (pieces.slice + kTileN - 1) / kTileN;
+  } else {
+    const int units = QUANTIZE_INT4 ? static_cast<int>(int4_groups(size_n))
+                                    : size_n / kPackElems;
+    pieces.slice = (units + WORLD - 1) / WORLD * kUnit;
+    pieces.tiles =
+        rows_partition_tiles(size_m, (pieces.slice + kTileN - 1) / kTileN);
+  }
+  pieces.first =
+      static_cast<int>(blockIdx.x) +
+      chunk * protocol_buffers.inbox_size_m * static_cast<int>(gridDim.x);
+  return pieces;
+}
+
+template <Protocol PROTOCOL, Partition PARTITION, bool QUANTIZE_INT4,
+          typename DTYPE, int TILE_M, int TILE_N, int PACK_BYTES>
+DINLINE Pieces one_shot_pieces(int size_m, int size_n,
+                               const ProtocolBuffers& protocol_buffers,
+                               int chunk) {
+  constexpr int kPackElems =
+      kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
+  Pieces pieces;
+  pieces.slice = 0;
+  if constexpr (PARTITION == Partition::tiles) {
+    constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+    constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+    pieces.tiles =
+        (size_m + TILE_M - 1) / TILE_M * ((size_n + kTileN - 1) / kTileN);
+  } else {
+    constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+    pieces.tiles = rows_partition_tiles(size_m, (size_n + kTileN - 1) / kTileN);
+  }
+  // A Simple chunk is its region's rows of tiles; LL's and Lamport's is one.
+  pieces.first = static_cast<int>(blockIdx.x) +
+                 chunk * (kSimple ? protocol_buffers.inbox_size_m : 1) *
+                     static_cast<int>(gridDim.x);
+  return pieces;
+}
+
+// How many chunks this block has: a kernel's loop runs them in order.
+template <Partition PARTITION, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
+          int TILE_N, int BLOCK_X, int PACK_BYTES, bool TAIL>
+DINLINE int two_shot_chunks(int size_m, int size_n,
+                            const ProtocolBuffers& protocol_buffers) {
+  const Pieces pieces =
+      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers, 0);
+  const int step = protocol_buffers.inbox_size_m * static_cast<int>(gridDim.x);
+  return pieces.first < pieces.tiles
+             ? (pieces.tiles - pieces.first + step - 1) / step
+             : 0;
+}
+
+template <Protocol PROTOCOL, Partition PARTITION, bool QUANTIZE_INT4,
+          typename DTYPE, int TILE_M, int TILE_N, int PACK_BYTES>
+DINLINE int one_shot_chunks(int size_m, int size_n,
+                            const ProtocolBuffers& protocol_buffers) {
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
+  const Pieces pieces =
+      one_shot_pieces<PROTOCOL, PARTITION, QUANTIZE_INT4, DTYPE, TILE_M, TILE_N,
+                      PACK_BYTES>(size_m, size_n, protocol_buffers, 0);
+  const int step = (kSimple ? protocol_buffers.inbox_size_m : 1) *
+                   static_cast<int>(gridDim.x);
+  return pieces.first < pieces.tiles
+             ? (pieces.tiles - pieces.first + step - 1) / step
+             : 0;
+}
+
+namespace internal {
+
+// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
+// element 4 bits, then a scale a group. A row's group g: its words at
+// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
+// its scale at scales_offset + (at / kInt4Group + g) scales.
+
+// Group g of the row at `at` stored, of `cols` elements there (TAIL: a last
+// group cut short stores its words alone).
+template <bool TAIL>
+DINLINE void int4_put(char* region, int64_t at, int64_t scales_offset, int g,
+                      int cols, const uint32_t (&encoded)[kInt4GroupPacks][2]) {
+  if (g >= (TAIL ? static_cast<int>(int4_groups(cols)) : cols / kInt4Group))
+    return;
+  uint8_t* const values = reinterpret_cast<uint8_t*>(region) + at / 2;
+  char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(g) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int words_in =
+      cols / (kInt4Group / kInt4GroupPacks) - g * kInt4GroupPacks;
+  if (!TAIL || words_in >= kInt4GroupPacks) {
+    *(global_u32x4*)(values + value_at) =
+        u32x4{encoded[0][0], encoded[1][0], encoded[2][0], encoded[3][0]};
+  } else {
+#pragma unroll
+    for (int k = 0; k < kInt4GroupPacks; ++k)
+      if (k < words_in)
+        *(global_u32*)(values + value_at + k * kInt4WordBytes) = encoded[k][0];
+  }
+  *(global_f16*)(scales + scale_at) =
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[0][1]));
+}
+
+// Group g of the row at `at` of an INT4 payload in an inbox region (int4_put),
+// of `cols` elements there (at least a group): its words, each with the scale.
+// A group past them reads the last; a last group's words past them are zeros.
+template <bool TAIL>
+DINLINE void int4_get(const char* region, int64_t at, int64_t scales_offset,
+                      int g, int cols, uint32_t (&got)[kInt4GroupPacks][2]) {
+  const int a = TAIL ? min(g, static_cast<int>(int4_groups(cols)) - 1)
+                     : min(g, cols / kInt4Group - 1);
+  const uint8_t* const values =
+      reinterpret_cast<const uint8_t*>(region) + at / 2;
+  const char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(a) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(a) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int last =
+      cols / (kInt4Group / kInt4GroupPacks) - 1 - a * kInt4GroupPacks;
+  const u32x4 words = *(const global_u32x4*)(values + value_at);
+  const uint32_t scale =
+      __builtin_bit_cast(uint16_t, *(const global_f16*)(scales + scale_at));
+#pragma unroll
+  for (int k = 0; k < kInt4GroupPacks; ++k) {
+    got[k][0] = TAIL && k > last ? kInt4ZeroWord : words[k];
+    got[k][1] = scale;
+  }
+}
+
+}  // namespace internal
+
 }  // namespace hip_custom_communicator
