@@ -78,6 +78,7 @@ enum class Error : int {
   peer_not_accessible = 40,
   peers_not_opened = 41,
   no_such_protocol = 42,
+  graph_unknown = 43,
 };
 
 template <typename ALGORITHM>
@@ -121,21 +122,46 @@ using AllReduceAddAttnResRmsNormKernel =
 // exchange of every pending input's IPC handle and offset then fills the
 // slots, before any replay.
 struct InputTables {
-  // `slots` slots of world pointers, fixed at open: a slot's address is baked
-  // into the graph that captured it, and torch captures in global mode, where
-  // nothing may be allocated, so the slab cannot grow during a capture.
+  // `slots` slots of world pointers, fixed at open (its input_table_slots): a
+  // slot's address is baked into the graph that captured it, and torch captures
+  // in global mode, where nothing may be allocated, so the slab cannot grow
+  // during a capture.
   void** device = nullptr;
   int64_t slots = 0;
-  // The next slot a capture reserves. A slot is never reused: the graph that
-  // recorded it keeps reading it.
+  // A SLOT'S OWNER IS ITS GRAPH. A capture takes a slot a zero-copy launch;
+  // register_graph files the capture's slots under the graph's id, and
+  // release_graph, called when that graph is gone, gives them back. So the
+  // tables hold what the live graphs read, however many graphs a process has
+  // captured, and tables_full means that many launches are live at once.
+  // The first slot never taken; `released` holds the slots given back, taken
+  // again before a new one.
   int64_t next_slot = 0;
+  std::vector<int64_t> released;
+  // The slots of each registered graph, by the id its capture gave.
+  std::map<int64_t, std::vector<int64_t>> graphs;
+  // The slot the next captured launch takes, or -1 when every slot is live.
+  int64_t next() const {
+    return !released.empty()   ? released.back()
+           : next_slot < slots ? next_slot
+                               : -1;
+  }
+  // The launch takes that slot for its input.
+  void take(const void* input) {
+    pending_slots.push_back(next());
+    if (!released.empty())
+      released.pop_back();
+    else
+      ++next_slot;
+    pending.push_back(input);
+  }
   // The inputs the capture recorded since the last exchange, in launch order,
-  // the i-th in slot next_slot - pending.size() + i. Every captured zero-copy
+  // the i-th in slot pending_slots[i]. Every captured zero-copy
   // launch records its input, a repeated address too: the exchange is a
   // collective, so every rank must record the same count in the same order,
   // which deduplicating by address breaks when the caching allocator hands
   // the ranks' graphs addresses differently (2026-08-19).
   std::vector<const void*> pending;
+  std::vector<int64_t> pending_slots;
   // Each peer allocation the exchanges opened, by its IPC handle, once (a
   // handle opened twice is not a second mapping), closed at close.
   std::map<std::vector<char>, char*> opened;

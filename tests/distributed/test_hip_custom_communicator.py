@@ -50,8 +50,9 @@ REFUSED_AT_SIZE = (
 QUANTIZATIONS = ["exact", "int4"]
 
 
-def _on_ranks(monkeypatch, tp_size, quantization, body):
-    """Run `body(comm, group, device, rank)` on every rank of a TP group."""
+def _on_ranks(monkeypatch, tp_size, quantization, body, input_table_slots=None):
+    """Run `body(comm, group, device, rank)` on every rank of a TP group, the
+    communicator opened with that many input table slots."""
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
 
@@ -78,6 +79,7 @@ def _on_ranks(monkeypatch, tp_size, quantization, body):
                 max_rows=MAX_TOKENS,
                 max_cols=HIDDEN,
                 quantization=quantization,
+                input_table_slots=input_table_slots,
             )
             assert not comm.disabled, comm.lifecycle
             try:
@@ -770,6 +772,84 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
             assert torch.equal(out_y, want_y), where
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
+
+
+@pytest.mark.parametrize("tp_size", TP_SIZES)
+def test_hip_custom_communicator_boundedness(monkeypatch, tp_size):
+    """What the communicator holds is bounded by the graphs that are live,
+    however many it has captured. The resource: the input tables' slots
+    (InputTables), a slot a captured zero-copy launch, which the graph that
+    captured it owns until it is freed. Opened with 8 slots; a graph here takes
+    3 (a simple_pull exact two-shot, three times).
+
+    The cycle, run far past the limit: 20 graphs, each captured, replayed to
+    the sum and freed, 60 launches through 8 slots. A slot that leaked would
+    stop it at the third graph with tables_full.
+    The limit itself: two live graphs hold 6 slots, so a third is refused,
+    tables_full, and the communicator still serves; with the two freed, a
+    graph captures and replays again.
+    The fault (2026-12-09): a slot was never given back, so a process that
+    captured many graphs (a bench of candidates) ran out at 2^18."""
+    slots, launches = 8, 3
+
+    def body(comm, group, device, rank):
+        world = comm.arguments.world
+        dtype = torch.bfloat16
+        rows = 136
+        config = comm.kernel_config(
+            "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, "exact"
+        )
+        assert config is not None
+        seed = 0
+
+        def captured():
+            x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(graph), torch.cuda.graph(graph):
+                outs = [comm.all_reduce(x, config=config) for _ in range(launches)]
+            return graph, x, outs
+
+        def replayed(graph, x, outs, where):
+            nonlocal seed
+            seed += 1
+            xs = [
+                torch.randn(
+                    (rows, HIDDEN),
+                    generator=torch.Generator(device=device).manual_seed(
+                        seed * world + r
+                    ),
+                    device=device,
+                ).to(dtype)
+                for r in range(world)
+            ]
+            x.copy_(xs[rank])
+            graph.replay()
+            torch.accelerator.synchronize()
+            _check_state(comm, group, where)
+            summed = torch.stack([t.float() for t in xs]).sum(0).to(dtype)
+            for out in outs:
+                _compare(out, summed, config, where)
+
+        comm.all_reduce(
+            torch.empty((rows, HIDDEN), dtype=dtype, device=device).normal_(),
+            config=config,
+        )
+        for turn in range(20):
+            graph, x, outs = captured()
+            replayed(graph, x, outs, ("the cycle", turn))
+            del graph, x, outs
+
+        kept = [captured(), captured()]
+        assert len(kept) * launches <= slots < (len(kept) + 1) * launches
+        with pytest.raises(RuntimeError, match="^tables_full"):
+            captured()
+        for graph, x, outs in kept:
+            replayed(graph, x, outs, "live at the limit")
+        del kept, graph, x, outs
+        graph, x, outs = captured()
+        replayed(graph, x, outs, "after the limit")
+
+    _on_ranks(monkeypatch, tp_size, "exact", body, input_table_slots=slots)
 
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)

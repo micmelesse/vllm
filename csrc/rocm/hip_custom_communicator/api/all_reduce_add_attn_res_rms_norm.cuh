@@ -255,10 +255,10 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   const bool zero_copy = capture == hipStreamCaptureStatusActive &&
                          simple_two_shot && quantization == Quantization::exact;
   InputTables& tables = s.input_tables;
-  if (zero_copy && tables.next_slot >= tables.slots)
-    return error_code(Error::tables_full);
+  const int64_t slot = zero_copy ? tables.next() : -1;
+  if (zero_copy && slot < 0) return error_code(Error::tables_full);
   const void* const* inputs_ptr_array =
-      zero_copy ? tables.device + tables.next_slot * s.world : nullptr;
+      zero_copy ? tables.device + slot * s.world : nullptr;
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceAddAttnResRmsNormInstances)
@@ -326,8 +326,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (InputTables).
   if (zero_copy) {
-    tables.pending.push_back(input_ptr);
-    ++tables.next_slot;
+    tables.take(input_ptr);
   }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =

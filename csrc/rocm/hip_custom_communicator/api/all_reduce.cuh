@@ -154,10 +154,10 @@ ErrorCode hip_custom_communicator_all_reduce(
   const bool zero_copy = capture == hipStreamCaptureStatusActive && two_shot &&
                          protocol == Protocol::simple_pull && !quantize_int4;
   InputTables& tables = s.input_tables;
-  if (zero_copy && tables.next_slot >= tables.slots)
-    return error_code(Error::tables_full);
+  const int64_t slot = zero_copy ? tables.next() : -1;
+  if (zero_copy && slot < 0) return error_code(Error::tables_full);
   const void* const* inputs_ptr_array =
-      zero_copy ? tables.device + tables.next_slot * s.world : nullptr;
+      zero_copy ? tables.device + slot * s.world : nullptr;
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
@@ -204,8 +204,7 @@ ErrorCode hip_custom_communicator_all_reduce(
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (InputTables).
   if (zero_copy) {
-    tables.pending.push_back(input_ptr);
-    ++tables.next_slot;
+    tables.take(input_ptr);
   }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);

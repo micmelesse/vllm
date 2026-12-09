@@ -14,6 +14,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
                                       int64_t max_rows, int64_t max_cols,
                                       int64_t simple_blocks,
                                       int64_t chunk_bytes,
+                                      int64_t input_table_slots,
                                       double timeout_seconds) {
   using namespace hip_custom_communicator;
   using namespace hip_custom_communicator::internal;
@@ -33,7 +34,8 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   if (rank < 0 || rank >= world ||
       std::find(kWorlds.begin(), kWorlds.end(), world) == kWorlds.end())
     return {error_code(Error::world_not_built), 0, ""};
-  if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 || chunk_bytes < 1)
+  if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 || chunk_bytes < 1 ||
+      input_table_slots < 1)
     return {error_code(Error::field_not_positive), 0, ""};
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, static_cast<int>(device)) != hipSuccess) {
@@ -91,14 +93,9 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
 
   const int64_t scratch_shares = 16;
 
-  // The input tables' slots (InputTables): a slot a captured zero-copy
-  // launch, for the communicator's life. 16384 was too few for Kimi-K3 at
-  // InferenceX's c48 point (capture sizes to 48 and a speculative drafter's
-  // layers, with a slot a captured launch of every op); 262144 served it. Only
-  // the plain all-reduce's zero-copy launches take one here, fewer than
-  // release's, so it fits with room. world pointers a slot: 4 MiB at TP 2, 16
-  // MiB at TP 8.
-  const int64_t input_table_slots = int64_t{1} << 18;
+  // The input tables' slots (InputTables): input_table_slots, the caller's,
+  // the most zero-copy launches live graphs hold at once. world pointers a
+  // slot.
 
   auto* s = new CommsState();
   s->group = process_group;

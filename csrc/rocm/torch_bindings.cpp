@@ -139,11 +139,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 #ifndef VLLM_SKIP_HIP_CUSTOM_COMMUNICATOR
   rocm_ops.def(
       "hip_custom_communicator_open(str group, int device, int max_rows, int "
-      "max_cols, int simple_blocks, int chunk_bytes, float timeout_seconds) "
-      "-> (int?, int, str)",
+      "max_cols, int simple_blocks, int chunk_bytes, int input_table_slots, "
+      "float timeout_seconds) -> (int?, int, str)",
       &hip_custom_communicator_open);
-  rocm_ops.def("hip_custom_communicator_register_graph(int state) -> int?",
-               &hip_custom_communicator_register_graph);
+  rocm_ops.def(
+      "hip_custom_communicator_register_graph(int state, int graph) -> int?",
+      &hip_custom_communicator_register_graph);
+  rocm_ops.def(
+      "hip_custom_communicator_release_graph(int state, int graph) -> int?",
+      &hip_custom_communicator_release_graph);
   rocm_ops.def("hip_custom_communicator_close(int state, bool alone) -> int?",
                &hip_custom_communicator_close);
   rocm_ops.def("hip_custom_communicator_inspect(int state) -> Tensor[]",

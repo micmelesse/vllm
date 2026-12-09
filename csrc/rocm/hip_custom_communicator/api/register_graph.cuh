@@ -1,6 +1,7 @@
 #pragma once
 
-// Registers the inputs a CUDA graph captured with every peer (InputTables).
+// Registers the inputs a CUDA graph captured with every peer, and releases
+// them when the graph is gone (InputTables).
 
 #include "../../ops.h"
 #include "../types.cuh"
@@ -51,7 +52,6 @@ inline ErrorCode register_pending(CommsState& s) {
       all_gathered(*s.group, mine, s.timeout_seconds);
   if (!everyone) return error_code(Error::exchange_failed);
 
-  // The pending slots are consecutive, so their tables are one copy.
   std::vector<const void*> tables(static_cast<size_t>(count * s.world),
                                   nullptr);
   for (int64_t i = 0; i < count; ++i)
@@ -78,31 +78,58 @@ inline ErrorCode register_pending(CommsState& s) {
       }
       tables[i * s.world + r] = it->second + offset;
     }
-  const int64_t first = s.input_tables.next_slot - count;
-  if (hipMemcpy(s.input_tables.device + first * s.world, tables.data(),
-                tables.size() * sizeof(void*),
-                hipMemcpyHostToDevice) != hipSuccess) {
-    (void)hipGetLastError();
-    return error_code(Error::hip_failed);
-  }
+  // Each pending input's table into its own slot: a released slot taken
+  // again sits anywhere, so the slots are not one run.
+  for (int64_t i = 0; i < count; ++i)
+    if (hipMemcpy(
+            s.input_tables.device + s.input_tables.pending_slots[i] * s.world,
+            tables.data() + i * s.world, s.world * sizeof(void*),
+            hipMemcpyHostToDevice) != hipSuccess) {
+      (void)hipGetLastError();
+      return error_code(Error::hip_failed);
+    }
   return std::nullopt;
 }
 
 }  // namespace hip_custom_communicator::internal
 
 // After a capture, before any replay: every rank's captured inputs exchanged
-// and their slots filled. A collective: every rank calls it after the same
-// capture.
-ErrorCode hip_custom_communicator_register_graph(int64_t state) {
+// and their slots filled, and the slots filed under `graph`, the id the
+// caller gives the captured graph, which owns them until release_graph. A
+// collective: every rank calls it after the same capture.
+ErrorCode hip_custom_communicator_register_graph(int64_t state, int64_t graph) {
   using namespace hip_custom_communicator;
   using namespace hip_custom_communicator::internal;
   if (state == 0) return error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
-  const ErrorCode error = register_pending(s);
-  // On an error, the capture's reserved slots go back unregistered.
+  InputTables& tables = s.input_tables;
+  const ErrorCode error = tables.graphs.count(graph)
+                              ? error_code(Error::field_out_of_range)
+                              : register_pending(s);
+  // On an error, the capture's slots go back unregistered: no graph replays
+  // them.
   if (error)
-    s.input_tables.next_slot -=
-        static_cast<int64_t>(s.input_tables.pending.size());
-  s.input_tables.pending.clear();
+    tables.released.insert(tables.released.end(), tables.pending_slots.begin(),
+                           tables.pending_slots.end());
+  else
+    tables.graphs.emplace(graph, tables.pending_slots);
+  tables.pending.clear();
+  tables.pending_slots.clear();
   return error;
+}
+
+// When a registered graph is gone: its slots go back to the tables, to be
+// taken by a later capture. The caller's promise is that the graph is never
+// replayed again. Local: each rank releases its own graph's slots.
+ErrorCode hip_custom_communicator_release_graph(int64_t state, int64_t graph) {
+  using namespace hip_custom_communicator;
+  if (state == 0) return error_code(Error::not_open);
+  CommsState& s = *reinterpret_cast<CommsState*>(state);
+  InputTables& tables = s.input_tables;
+  const auto it = tables.graphs.find(graph);
+  if (it == tables.graphs.end()) return error_code(Error::graph_unknown);
+  tables.released.insert(tables.released.end(), it->second.begin(),
+                         it->second.end());
+  tables.graphs.erase(it);
+  return std::nullopt;
 }

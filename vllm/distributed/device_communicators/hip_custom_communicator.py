@@ -170,6 +170,7 @@ class Error(IntEnum):
     peer_not_accessible = 40
     peers_not_opened = 41
     no_such_protocol = 42
+    graph_unknown = 43
 
     no_problem_size = 100
     no_tuned_table = 101
@@ -406,6 +407,8 @@ class Lifecycle:
     # What a capture recorded, a line a launch: every rank must record the
     # same, or a replay's rounds do not meet.
     captured: list[str] = field(default_factory=list)
+    # The captures made so far: the next captured graph's id.
+    graphs: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     teardown: threading.Lock = field(default_factory=threading.Lock)
 
@@ -670,12 +673,34 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
     )
 
 
+def _release_graph(comm: "weakref.ref[HipCustomCommunicator]", graph_id: int) -> None:
+    """A captured graph was freed: what it held of the input tables goes back.
+    Nothing to give back once the communicator is closed or gone."""
+    self = comm()
+    if self is None:
+        return
+    with self.lifecycle.lock:
+        if not self.lifecycle.holds() or self.state is None:
+            return
+        error = torch.ops._rocm_C.hip_custom_communicator_release_graph(
+            state=self.state.handle, graph=graph_id
+        )
+    if error is not None:
+        logger.error(
+            "%s: %s releasing graph %d",
+            type(self).__name__,
+            Error(error).name,
+            graph_id,
+        )
+
+
 def open_state(
     cpu_group: ProcessGroup,
     device_group: ProcessGroup,
     device: torch.device,
     max_rows: int,
     max_cols: int,
+    input_table_slots: int,
     timeout_seconds: float,
     tuned_path: Path,
 ) -> CommsState | Error:
@@ -711,6 +736,7 @@ def open_state(
         max_cols=max_cols,
         simple_blocks=simple_blocks,
         chunk_bytes=chunk_bytes,
+        input_table_slots=input_table_slots,
         timeout_seconds=timeout_seconds,
     )
     if error is not None:
@@ -789,6 +815,7 @@ class HipCustomCommunicator:
         max_cols: int | None = None,
         quantization: Quantization | None = None,
         tuned_path: Path = _TABLE,
+        input_table_slots: int | None = None,
     ) -> None:
         self.lifecycle = Lifecycle()
         self.state = None
@@ -820,6 +847,13 @@ class HipCustomCommunicator:
                 ).options._timeout.total_seconds()
             except (AttributeError, RuntimeError):
                 timeout_seconds = TORCH_COLLECTIVE_TIMEOUT_SECONDS
+        if input_table_slots is None:
+            # The most zero-copy launches the live captured graphs hold at
+            # once, a slot a captured launch. 16384 was too few for Kimi-K3 at
+            # InferenceX's c48 point (capture sizes to 48 and a speculative
+            # drafter's layers); 262144 served it. world pointers a slot:
+            # 16 MiB at TP 8.
+            input_table_slots = 1 << 18
         if quantization is None:
             import vllm.envs as envs
 
@@ -841,6 +875,7 @@ class HipCustomCommunicator:
             device,
             max_rows,
             max_cols,
+            input_table_slots,
             timeout_seconds,
             tuned_path,
         )
@@ -1252,8 +1287,12 @@ class HipCustomCommunicator:
 
     @final
     @contextmanager
-    def capture(self) -> Iterator[None]:
-        """Wrap a CUDA graph capture. Registers its inputs with the peers on exit."""
+    def capture(self, graph: torch.cuda.CUDAGraph | None = None) -> Iterator[None]:
+        """Wrap a CUDA graph capture. Registers its inputs with the peers on
+        exit. What the capture holds of the input tables lives as long as
+        `graph`, the graph being captured, and goes back when it is freed;
+        with no graph given it lives as long as the communicator, which suits a
+        graph kept for the process's life."""
         with self.lifecycle.lock:
             if self.lifecycle.status != "open":
                 raise RuntimeError(
@@ -1261,6 +1300,8 @@ class HipCustomCommunicator:
                 )
             self.lifecycle.status = "capturing"
             self.lifecycle.captured = []
+            graph_id = self.lifecycle.graphs
+            self.lifecycle.graphs += 1
         raised: BaseException | None = None
         try:
             yield
@@ -1278,8 +1319,11 @@ class HipCustomCommunicator:
         # capture did; on an error their slots go back.
         assert self.state is not None
         error = torch.ops._rocm_C.hip_custom_communicator_register_graph(
-            state=self.state.handle
+            state=self.state.handle, graph=graph_id
         )
+        if error is None and graph is not None:
+            # The graph owns its slots: they go back when it is freed.
+            weakref.finalize(graph, _release_graph, weakref.ref(self), graph_id)
         refused = (
             isinstance(raised, RuntimeError)
             and str(raised).split(":")[0] in Error.__members__
