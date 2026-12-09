@@ -15,9 +15,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // A simple_push one-shot recv_reduce_copy: the phase's wait, then each of the
 // phase's tiles, every rank's copy of it in this rank's inbox at the writer's
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;
@@ -409,11 +406,7 @@ DINLINE void recv_reduce_attn_res_copy_simple_pull(
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int TILE_K, int BLOCK_X, int BLOCK_Y,
@@ -435,7 +428,7 @@ DINLINE void recv_reduce_attn_res_copy(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused AttnRes is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_reduce_attn_res_copy_simple_push<
+    internal::recv_reduce_attn_res_copy_simple_push<
         QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X, BLOCK_Y,
         WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
@@ -447,7 +440,7 @@ DINLINE void recv_reduce_attn_res_copy(
         block_output_stride_m, block_output_stride_n, num_blocks, eps,
         output_eps, protocol_buffers, offset, count);
   else
-    internal::next::recv_reduce_attn_res_copy_simple_pull<
+    internal::recv_reduce_attn_res_copy_simple_pull<
         QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X, BLOCK_Y,
         WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
@@ -459,7 +452,5 @@ DINLINE void recv_reduce_attn_res_copy(
         block_output_stride_m, block_output_stride_n, num_blocks, eps,
         output_eps, protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

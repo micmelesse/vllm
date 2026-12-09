@@ -16,9 +16,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // A simple_push one-shot recv_reduce_copy: the phase's wait, then each of the
 // phase's tiles, every rank's copy of it in this rank's inbox at the writer's
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;
@@ -534,11 +531,7 @@ DINLINE void recv_reduce_add_rms_norm_copy_simple_pull(
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 template <Protocol PROTOCOL, bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
           typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
@@ -555,7 +548,7 @@ DINLINE void recv_reduce_add_rms_norm_copy(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_rms_norm is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_reduce_add_rms_norm_copy_simple_push<
+    internal::recv_reduce_add_rms_norm_copy_simple_push<
         RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M, TILE_N,
         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
@@ -563,7 +556,7 @@ DINLINE void recv_reduce_add_rms_norm_copy(
         weight_stride_n, residual_output_ptr, residual_output_stride_m,
         residual_output_stride_n, eps, protocol_buffers, offset, count);
   else
-    internal::next::recv_reduce_add_rms_norm_copy_simple_pull<
+    internal::recv_reduce_add_rms_norm_copy_simple_pull<
         RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M, TILE_N,
         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
@@ -571,7 +564,5 @@ DINLINE void recv_reduce_add_rms_norm_copy(
         weight_stride_n, residual_output_ptr, residual_output_stride_m,
         residual_output_stride_n, eps, protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

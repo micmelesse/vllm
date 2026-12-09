@@ -17,9 +17,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // A simple_push two-shot recv (the all-gather's): the phase's wait, then
 // each of the phase's tiles of slice w, read from this rank's inbox at writer
 // w's slot, at the rows of the block's k-th tile of the phase, in the step's
@@ -450,11 +447,7 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 // A two-shot's recv (the all-gather's), a phase of it: the phase's wait, then
 // the block's tiles first, first + grid, ... of every rank's slice (tiles of
@@ -473,19 +466,17 @@ DINLINE void recv_copy(DTYPE* output_ptr, int64_t output_stride_m,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
       "come with the one-shot's)");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_copy_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                          BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                          CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+    internal::recv_copy_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                    WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                    QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else
-    internal::next::recv_copy_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                          BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                          CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+    internal::recv_copy_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                    WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                    QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

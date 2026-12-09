@@ -17,9 +17,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
 // tiles, loaded from the input at slice w's place, into receiver w's inbox at
 // this rank's slot, at the rows of the block's k-th tile of the phase, in the
@@ -367,11 +364,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 // A two-shot's send (the reduce-scatter's), a phase of it: the block's tiles
 // first, first + grid, ... of the input's slices (tiles of them, a slice
@@ -393,19 +386,17 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "a ZERO_COPY tile is read as written: exact");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                     QUANTIZE_INT4>(
-        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
+    internal::send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                               WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                               QUANTIZE_INT4>(input_ptr, input_stride_m,
+                                              input_stride_n, size_m, size_n,
+                                              protocol_buffers, offset, count);
   else
-    internal::next::send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                     WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                     ZERO_COPY, QUANTIZE_INT4>(
+    internal::send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                               WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                               ZERO_COPY, QUANTIZE_INT4>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

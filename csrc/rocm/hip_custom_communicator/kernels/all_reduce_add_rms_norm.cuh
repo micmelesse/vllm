@@ -191,13 +191,12 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
     // added and the norm taken there, the output written
     // (recv_reduce_add_rms_norm_copy). The ranks meet only inside the two.
     for (int row = row0; row < row1; ++row) {
-      next::send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-                     WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m,
-                                            input_stride_n, m, n,
-                                            protocol_buffers, row * n, n);
-      next::recv_reduce_add_rms_norm_copy<
-          PROTOCOL, RESIDUAL, false, DTYPE, WEIGHT_DTYPE, WORLD, 1, TILE_N,
-          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+      send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+               WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
+                                      m, n, protocol_buffers, row * n, n);
+      recv_reduce_add_rms_norm_copy<PROTOCOL, RESIDUAL, false, DTYPE,
+                                    WEIGHT_DTYPE, WORLD, 1, TILE_N, BLOCK_X,
+                                    BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
           output_ptr, output_stride_m, output_stride_n, m, n, residual_ptr,
           residual_stride_m, residual_stride_n, weight_ptr, weight_stride_n,
           residual_output_ptr, residual_output_stride_m,
@@ -211,12 +210,11 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
     const int range = protocol_buffers.inbox_size_m * kTileN;
     for (int offset = row0 * n; offset < row1 * n; offset += range) {
       const int count = min(range, row1 * n - offset);
-      next::send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-                     WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m,
-                                            input_stride_n, m, n,
-                                            protocol_buffers, offset, count);
-      next::recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
-                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+      send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+               WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
+                                      m, n, protocol_buffers, offset, count);
+      recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
+                       BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
           output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
           offset, count);
     }
@@ -273,15 +271,15 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // stored sums.
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    next::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-               WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         offset, count);
-    next::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
-                           BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL,
-                           ZERO_COPY>(m, n, protocol_buffers, offset, count);
-    next::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                    BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
+    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+        m, n, protocol_buffers, offset, count);
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
   }

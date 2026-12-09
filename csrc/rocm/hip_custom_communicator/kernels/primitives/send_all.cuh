@@ -17,9 +17,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
 // from the input (INT4: quantized once), to every rank, at this rank's slot of
 // its inbox, at the block's own row, in the bank of the tile's step: the next
@@ -621,11 +618,7 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 // A one-shot's send_all, a phase of it: the block's tiles first, first +
 // grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n input, a
@@ -641,30 +634,25 @@ DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
                       ProtocolBuffers& protocol_buffers, int offset,
                       int count) {
   if constexpr (PROTOCOL == Protocol::ll)
-    internal::next::send_all_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                                BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    internal::send_all_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+                          BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
-    internal::next::send_all_lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                     TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                     PACK_BYTES>(
+    internal::send_all_lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                               BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::send_all_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                         TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                         PACK_BYTES>(
+    internal::send_all_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else
-    internal::next::send_all_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                         TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                         PACK_BYTES>(
+    internal::send_all_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

@@ -17,9 +17,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // A simple_push two-shot recv_reduce_send: the phase's wait, then each of the
 // phase's tiles of this rank's slice, every writer's part of it read from
 // this rank's inbox at the writer's slot (a lane group a writer, w), in the
@@ -703,11 +700,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 // A two-shot's recv_reduce_send, a phase of it: the phase's wait, then the
 // block's tiles first, first + grid, ... of this rank's slice (tiles of
@@ -729,17 +722,15 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "a ZERO_COPY tile is read as written: exact");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_reduce_send_simple_push<
-        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, QUANTIZE_INT4>(size_m, size_n, protocol_buffers,
-                                         offset, count);
+    internal::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                           CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+        size_m, size_n, protocol_buffers, offset, count);
   else
-    internal::next::recv_reduce_send_simple_pull<
+    internal::recv_reduce_send_simple_pull<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator

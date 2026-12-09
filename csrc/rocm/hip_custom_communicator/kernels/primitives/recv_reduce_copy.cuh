@@ -17,9 +17,6 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
-// `next` until the per-tile forms these replace are deleted.
-namespace next {
-
 // An LL one-shot recv_reduce_copy: the phase's tile (a block's one, `first`),
 // every rank's copy of it in this rank's inbox, at the block's own row, in
 // the bank of the tile's step: the next after the one the block's last tile
@@ -985,11 +982,7 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   }
 }
 
-}  // namespace next
-
 }  // namespace internal
-
-namespace next {
 
 // A one-shot's recv_reduce_copy, a phase of it: the block's tiles first,
 // first + grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n
@@ -1006,29 +999,28 @@ DINLINE void recv_reduce_copy(DTYPE* output_ptr, int64_t output_stride_m,
                               ProtocolBuffers& protocol_buffers, int offset,
                               int count) {
   if constexpr (PROTOCOL == Protocol::ll)
-    internal::next::recv_reduce_copy_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                        PACK_BYTES>(
+    internal::recv_reduce_copy_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                  BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
-    internal::next::recv_reduce_copy_lamport<QUANTIZE_INT4, DTYPE, WORLD,
-                                             TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-                                             WAVE_SIZE, PACK_BYTES>(
+    internal::recv_reduce_copy_lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                       TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                       PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::next::recv_reduce_copy_simple_push<
-        QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-        WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m, output_stride_n,
-                               size_m, size_n, protocol_buffers, offset, count);
+    internal::recv_reduce_copy_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                           TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                           PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        protocol_buffers, offset, count);
   else
-    internal::next::recv_reduce_copy_simple_pull<
-        QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-        WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m, output_stride_n,
-                               size_m, size_n, protocol_buffers, offset, count);
+    internal::recv_reduce_copy_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                           TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                           PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        protocol_buffers, offset, count);
 }
-
-}  // namespace next
 
 }  // namespace hip_custom_communicator
