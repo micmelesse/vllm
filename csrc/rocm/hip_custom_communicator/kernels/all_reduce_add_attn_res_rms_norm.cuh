@@ -5,8 +5,10 @@
 #include "attn_res.cuh"
 #include "common/dequantize.cuh"
 #include "common/load.cuh"
+#include "common/load_send.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
+#include "common/recv_add_store.cuh"
 #include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
@@ -229,8 +231,6 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr int kPacks =
-      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   const int m = input_size_m, n = input_size_n;
   const int units =
       QUANTIZE_INT4 ? static_cast<int>(int4_groups(n)) : n / kPackElems;
@@ -268,14 +268,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                                         max(end_w - lo, 0),
                                         int64_t{row} * n + w * slice + lo, k);
         } else {
-          DTYPE part[1][kPacks][kPackElems] = {};
-          if (end_w > lo)
-            load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
-                input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, m,
-                n, m, end_w, part, row, lo, 1);
-          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-               Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
-                            int64_t{row} * n + w * slice + lo, k);
+          load_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                    PACK_BYTES>(protocol_buffers, k, row, lo, slice, n,
+                                input_ptr, input_stride_m, input_stride_n);
         }
       }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
@@ -366,15 +361,12 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
               TAIL>(out, output_ptr, w, slice, output_stride_m, output_stride_n,
                     WORLD, m, n, m, end_w, row, lo, 1);
       } else {
-        const int read_w = max(end_w - lo, kPackElems);
-        DTYPE out[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run, false, false, true>(protocol_buffers, w, 1, read_w,
-                                              int64_t{row} * n + w * slice + lo,
-                                              k, out);
-        store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
-            out, output_ptr, w, slice, output_stride_m, output_stride_n, WORLD,
-            m, n, m, end_w, row, lo, 1);
+        // The gather and the store in one pass over the tile
+        // (recv_add_store, nothing to add); the row's squares are not used.
+        (void)recv_add_store<PROTOCOL, false, DTYPE, WORLD, kTileN, BLOCK_X,
+                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+            protocol_buffers, k, row, lo, slice, n, output_ptr, 0, 0,
+            output_ptr, output_stride_m, output_stride_n);
       }
       // A row's last tile: the row is in output, each share stored by its
       // lane group; the norm reads it a tile at a time.

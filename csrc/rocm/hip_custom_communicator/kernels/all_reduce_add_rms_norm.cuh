@@ -4,6 +4,7 @@
 
 #include "common/dequantize.cuh"
 #include "common/load.cuh"
+#include "common/load_send.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
 #include "common/recv_add_store.cuh"
@@ -301,8 +302,6 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr int kPacks =
-      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   const int m = input_size_m, n = input_size_n;
   const int units =
       QUANTIZE_INT4 ? static_cast<int>(int4_groups(n)) : n / kPackElems;
@@ -342,14 +341,9 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
                                         max(end_w - lo, 0),
                                         int64_t{row} * n + w * slice + lo, k);
         } else {
-          DTYPE part[1][kPacks][kPackElems] = {};
-          if (end_w > lo)
-            load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
-                input_ptr, w, slice, input_stride_m, input_stride_n, WORLD, m,
-                n, m, end_w, part, row, lo, 1);
-          send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-               Layout::run>(part, protocol_buffers, w, 1, 1, max(end_w - lo, 0),
-                            int64_t{row} * n + w * slice + lo, k);
+          load_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                    PACK_BYTES>(protocol_buffers, k, row, lo, slice, n,
+                                input_ptr, input_stride_m, input_stride_n);
         }
       }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
