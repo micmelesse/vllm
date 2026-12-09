@@ -883,7 +883,51 @@ DINLINE void recv_simple_pull(ProtocolBuffers& protocol_buffers, int input_rank,
       LAYOUT == Layout::group_run || LAYOUT == Layout::group_flat;
   constexpr bool kRun = LAYOUT == Layout::run || LAYOUT == Layout::group_run;
   const int tid = static_cast<int>(threadIdx.x);
-  if constexpr (ZERO_COPY) {
+  if constexpr (ZERO_COPY && LAYOUT == Layout::tile) {
+    // A zero-copy tile: the copies of the writers from input_rank on (around
+    // the world), each read from its writer's registered input, a thread its
+    // packs of the tile. The tile is within one row of the input.
+    static_assert(!QUANTIZE_INT4 && TILE_M == 1 && kSlots && kRows == 1 &&
+                      kCopies <= WORLD,
+                  "a zero-copy tile is an exact one of one row, writers' "
+                  "copies");
+    const int64_t inputs_stride_m = protocol_buffers.inputs_stride_m,
+                  inputs_stride_n = protocol_buffers.inputs_stride_n;
+    const int inputs_size_n = protocol_buffers.inputs_size_n;
+    const int row = static_cast<int>(place / inputs_size_n);
+    const int col = static_cast<int>(place - int64_t{row} * inputs_size_n);
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (protocol_buffers.inputs_ptr_array == nullptr ||
+         protocol_buffers.inputs_ptr_array_size != WORLD ||
+         inputs_stride_n != 1 || inputs_size_n % kPackElems != 0 ||
+         cols < kPackElems || place < 0 || input_rank < 0 ||
+         input_rank >= WORLD || row >= protocol_buffers.inputs_size_m ||
+         col + cols > inputs_size_n))
+      internal::check_failed();
+    // A pack past the tile reads the tile's last: it goes nowhere.
+    const int last = cols / kPackElems - 1;
+#pragma unroll
+    for (int c = 0; c < kCopies; ++c) {
+      // One writer for the block: its input's address is scalar.
+      const U* const source =
+          ptr_array_at<const U>(protocol_buffers.inputs_ptr_array,
+                                protocol_buffers.inputs_ptr_array_size,
+                                (input_rank + c) % WORLD) +
+          int64_t{row} * inputs_stride_m + int64_t{col} * inputs_stride_n;
+#pragma unroll
+      for (int k = 0; k < kPacks; ++k) {
+        const int n = tid + k * BLOCK_X;
+        uint32_t offset =
+            static_cast<uint32_t>(n < last ? n : last) * uint32_t{sizeof(V)};
+        asm volatile("" : "+v"(offset));
+        const W w = *(const __attribute__((address_space(1)))
+                      W*)(reinterpret_cast<const char*>(source) + offset);
+        __builtin_memcpy(output[c][0][k], &w, sizeof(V));
+      }
+    }
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+  } else if constexpr (ZERO_COPY) {
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
