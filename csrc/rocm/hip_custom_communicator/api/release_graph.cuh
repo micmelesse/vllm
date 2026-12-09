@@ -12,6 +12,7 @@
 // replayed again. Local: each rank releases its own graph's slots.
 ErrorCode hip_custom_communicator_release_graph(int64_t state, int64_t graph) {
   using namespace hip_custom_communicator;
+  using namespace hip_custom_communicator::internal;
   if (state == 0) return error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   InputTables& tables = s.input_tables;
