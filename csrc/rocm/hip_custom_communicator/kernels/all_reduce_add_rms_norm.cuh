@@ -282,9 +282,12 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  // TILE_N is a row's tile; a rank's share of it is a WORLD-th, and a lane
+  // group holds that share's tile, not the row's.
+  constexpr int kShareN = (TILE_N + WORLD - 1) / WORLD;
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
-                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+                    : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   const int m = input_size_m, n = input_size_n;
