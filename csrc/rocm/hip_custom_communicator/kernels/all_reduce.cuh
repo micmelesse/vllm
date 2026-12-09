@@ -26,10 +26,10 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  int64_t output_stride_m,
                                  int64_t output_stride_n,
                                  ProtocolBuffers& protocol_buffers) {
-  // THE CHUNKING. A piece is kTileN elements of one row; a step carries as
-  // many pieces as the block's inbox slot has rows (LL and Lamport: one), or
-  // fewer so that every block has a range. A range is consecutive pieces of
-  // one row; block b takes ranges b, b + grid, ..., row-major.
+  // THE CHUNKING. A step carries as many elements as the block's inbox slot
+  // holds (its rows of kTileN; LL and Lamport: one row), or fewer so that
+  // every block has a range. Block b takes ranges b, b + grid, ... of the
+  // tensor, row-major.
   constexpr int kPackElems =
       kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
@@ -37,20 +37,16 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
   const int grid = static_cast<int>(gridDim.x);
-  const int pieces_a_row = (input_size_n + kTileN - 1) / kTileN;
-  const int pieces_a_step = kSimple ? protocol_buffers.inbox_size_m : 1;
-  const int spread = (input_size_m * pieces_a_row + grid - 1) / grid;
-  const int pieces = max(1, min(min(pieces_a_step, pieces_a_row), spread));
-  const int ranges_a_row = (pieces_a_row + pieces - 1) / pieces;
+  const int total = input_size_m * input_size_n;
+  const int spread = ((total + kTileN - 1) / kTileN + grid - 1) / grid;
+  const int range =
+      max(1, min(kSimple ? protocol_buffers.inbox_size_m : 1, spread)) * kTileN;
   // Each range: the range to every rank (send_all), then every rank's copy of
   // it summed and stored (recv_reduce_copy). The ranks meet only inside the
   // two.
-  for (int range = static_cast<int>(blockIdx.x);
-       range < input_size_m * ranges_a_row; range += grid) {
-    const int row = range / ranges_a_row;
-    const int col = (range - row * ranges_a_row) * pieces * kTileN;
-    const int offset = row * input_size_n + col;
-    const int count = min(pieces * kTileN, input_size_n - col);
+  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+       offset += grid * range) {
+    const int count = min(range, total - offset);
     next::send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                    BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,

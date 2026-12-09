@@ -35,8 +35,6 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
                                  int64_t output_stride_n, int size_m,
                                  int size_n, ProtocolBuffers& protocol_buffers,
                                  int offset, int count) {
-  // THE RANGE: within one row of the tensor, from a piece's boundary.
-  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -54,7 +52,6 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   using Got = DTYPE[kRanks][kRows][kPacks][kPackElems];
   using V = vec<DTYPE, kPackElems>;
   constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
@@ -69,10 +66,8 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
   (void)count;
 
   // The phase's tile.
-  const int tile_m = range_m, tile_n = range_n;
-  const int rows = min(TILE_M, size_m - tile_m);
-  const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
-  const int cols = min(kTileN, size_n - tile_n);
+  const int rows = TILE_M;
+  const int cols = min(kTileN, count - 0);
 
   // This wave's step (STEPS), and the tile's: the next after the one the
   // block's last tile left (CONNECTION, types.cuh), of each row that exists.
@@ -303,9 +298,25 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
           acc += static_cast<float>(copies[r][i][p][j]);
         sum[i][p][j] = static_cast<DTYPE>(acc);
       }
-  store<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-      sum, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, size_m,
-      size_n, size_m, clip_n, tile_m, tile_n, 1);
+  // This thread's packs of the piece, written where the range lies in the
+  // tensor, row-major; a pack past the range's end is not written.
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+    const int n =
+        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    if (n >= count / kPackElems) continue;
+    const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
+    DTYPE* at = output_ptr + e * output_stride_n;
+    if (output_stride_m != int64_t{size_n} * output_stride_n) {
+      const int64_t row = e / size_n;
+      at = output_ptr + row * output_stride_m +
+           (e - row * size_n) * output_stride_n;
+    }
+    Raw raw;
+    __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
 }
 
 // A Lamport one-shot recv_reduce_copy: the phase's tile (a block's one,
@@ -325,8 +336,6 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
                                       int size_n,
                                       ProtocolBuffers& protocol_buffers,
                                       int offset, int count) {
-  // THE RANGE: within one row of the tensor, from a piece's boundary.
-  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -345,7 +354,6 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   using Got = DTYPE[kRanks][kRows][kPacks][kPackElems];
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
@@ -353,10 +361,8 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
   (void)count;
 
   // The phase's tile.
-  const int tile_m = range_m, tile_n = range_n;
-  const int rows = min(TILE_M, size_m - tile_m);
-  const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
-  const int cols = min(kTileN, size_n - tile_n);
+  const int rows = TILE_M;
+  const int cols = min(kTileN, count - 0);
 
   // This wave's step (STEPS), and the tile's: the next after the one the
   // block's last tile left (CONNECTION, types.cuh), of each row that exists.
@@ -575,9 +581,25 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
           acc += static_cast<float>(copies[r][i][p][j]);
         sum[i][p][j] = static_cast<DTYPE>(acc);
       }
-  store<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-      sum, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, size_m,
-      size_n, size_m, clip_n, tile_m, tile_n, 1);
+  // This thread's packs of the piece, written where the range lies in the
+  // tensor, row-major; a pack past the range's end is not written.
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+    const int n =
+        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    if (n >= count / kPackElems) continue;
+    const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
+    DTYPE* at = output_ptr + e * output_stride_n;
+    if (output_stride_m != int64_t{size_n} * output_stride_n) {
+      const int64_t row = e / size_n;
+      at = output_ptr + row * output_stride_m +
+           (e - row * size_n) * output_stride_n;
+    }
+    Raw raw;
+    __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
 }
 
 // A simple_push one-shot recv_reduce_copy: the phase's wait, then each of the
@@ -593,8 +615,6 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
                                           int size_n,
                                           ProtocolBuffers& protocol_buffers,
                                           int offset, int count) {
-  // THE RANGE: within one row of the tensor, from a piece's boundary.
-  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -609,7 +629,6 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -727,9 +746,7 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int tile_m = range_m, tile_n = range_n + tile * kTileN;
-    const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
-    const int cols = min(kTileN, size_n - tile_n);
+    const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -757,9 +774,25 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
           acc += static_cast<float>(copies[r][0][p][j]);
         sum[0][p][j] = static_cast<DTYPE>(acc);
       }
-    store<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-        sum, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, size_m,
-        size_n, size_m, clip_n, tile_m, tile_n, 1);
+    // This thread's packs of the piece, written where the range lies in the
+    // tensor, row-major; a pack past the range's end is not written.
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+      const int n = tile * kTileN / kPackElems +
+                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      if (n >= count / kPackElems) continue;
+      const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
+      DTYPE* at = output_ptr + e * output_stride_n;
+      if (output_stride_m != int64_t{size_n} * output_stride_n) {
+        const int64_t row = e / size_n;
+        at = output_ptr + row * output_stride_m +
+             (e - row * size_n) * output_stride_n;
+      }
+      Raw raw;
+      __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
+      *(__attribute__((address_space(1))) Raw*)(at) = raw;
+    }
   }
 }
 
@@ -776,8 +809,6 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
                                           int size_n,
                                           ProtocolBuffers& protocol_buffers,
                                           int offset, int count) {
-  // THE RANGE: within one row of the tensor, from a piece's boundary.
-  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -792,7 +823,6 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  constexpr bool kWhole = kPacks * kPackElems * kThreadsN == kTileN;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -901,9 +931,7 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int tile_m = range_m, tile_n = range_n + tile * kTileN;
-    const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
-    const int cols = min(kTileN, size_n - tile_n);
+    const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -935,9 +963,25 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
           acc += static_cast<float>(copies[r][0][p][j]);
         sum[0][p][j] = static_cast<DTYPE>(acc);
       }
-    store<WORLD, TILE_M, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-        sum, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, size_m,
-        size_n, size_m, clip_n, tile_m, tile_n, 1);
+    // This thread's packs of the piece, written where the range lies in the
+    // tensor, row-major; a pack past the range's end is not written.
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+      const int n = tile * kTileN / kPackElems +
+                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      if (n >= count / kPackElems) continue;
+      const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
+      DTYPE* at = output_ptr + e * output_stride_n;
+      if (output_stride_m != int64_t{size_n} * output_stride_n) {
+        const int64_t row = e / size_n;
+        at = output_ptr + row * output_stride_m +
+             (e - row * size_n) * output_stride_n;
+      }
+      Raw raw;
+      __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
+      *(__attribute__((address_space(1))) Raw*)(at) = raw;
+    }
   }
 }
 
