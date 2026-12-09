@@ -194,7 +194,7 @@ struct CommsState {
   DeviceProperties device;
   SymmetricMemory symmetric;
 
-  // The protocols' steps (STEPS, kernels/common/types.cuh): a region a
+  // The protocols' steps (STEPS, kernels/common/constants.cuh): a region a
   // protocol, at its Protocol value (LL, Lamport, simple_push, simple_pull),
   // step_blocks blocks of kStepWaves waves each.
   uint32_t* steps = nullptr;
