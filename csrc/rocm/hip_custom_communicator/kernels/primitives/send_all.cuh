@@ -31,11 +31,11 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
 DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      one_shot_pieces<Protocol::ll, Partition::tiles, QUANTIZE_INT4, DTYPE,
-                      TILE_M, TILE_N, PACK_BYTES>(size_m, size_n,
-                                                  protocol_buffers, chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles;
+  [[maybe_unused]] const int first =
+      one_shot_first<Protocol::ll>(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      one_shot_tiles<Protocol::ll, Partition::tiles, QUANTIZE_INT4, DTYPE,
+                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -195,11 +195,11 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
 DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      one_shot_pieces<Protocol::lamport, Partition::tiles, QUANTIZE_INT4, DTYPE,
-                      TILE_M, TILE_N, PACK_BYTES>(size_m, size_n,
-                                                  protocol_buffers, chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles;
+  [[maybe_unused]] const int first =
+      one_shot_first<Protocol::lamport>(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      one_shot_tiles<Protocol::lamport, Partition::tiles, QUANTIZE_INT4, DTYPE,
+                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
                 "the sentinel is a 2-byte NaN");
@@ -335,11 +335,11 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
                                   int64_t input_stride_n, int size_m,
                                   int size_n, ProtocolBuffers& protocol_buffers,
                                   int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      one_shot_pieces<Protocol::simple_push, PARTITION, QUANTIZE_INT4, DTYPE,
-                      TILE_M, TILE_N, PACK_BYTES>(size_m, size_n,
-                                                  protocol_buffers, chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles;
+  [[maybe_unused]] const int first =
+      one_shot_first<Protocol::simple_push>(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      one_shot_tiles<Protocol::simple_push, PARTITION, QUANTIZE_INT4, DTYPE,
+                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
@@ -471,11 +471,11 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
                                   int64_t input_stride_n, int size_m,
                                   int size_n, ProtocolBuffers& protocol_buffers,
                                   int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      one_shot_pieces<Protocol::simple_pull, PARTITION, QUANTIZE_INT4, DTYPE,
-                      TILE_M, TILE_N, PACK_BYTES>(size_m, size_n,
-                                                  protocol_buffers, chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles;
+  [[maybe_unused]] const int first =
+      one_shot_first<Protocol::simple_pull>(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      one_shot_tiles<Protocol::simple_pull, PARTITION, QUANTIZE_INT4, DTYPE,
+                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");

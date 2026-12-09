@@ -32,12 +32,13 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers,
-                                        chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles,
-                             slice = pieces.slice;
+  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                     PACK_BYTES, TAIL>(size_m, size_n);
+  [[maybe_unused]] const int slice =
+      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
+          size_m, size_n);
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -204,12 +205,13 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
 DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                               int64_t input_stride_n, int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers,
-                                        chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles,
-                             slice = pieces.slice;
+  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                     PACK_BYTES, TAIL>(size_m, size_n);
+  [[maybe_unused]] const int slice =
+      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
+          size_m, size_n);
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,

@@ -48,85 +48,83 @@ DINLINE int rows_partition_tiles(int rows, int tiles_n) {
 }
 
 // A BLOCK'S CHUNK: what it has in flight at once, as many tiles as its inbox
-// region has rows. Chunk c's tiles are first, first + grid, ... below `tiles`;
-// a two-shot's share of a rank is `slice` elements (of the tensor under
-// tiles, of a row under rows). Every primitive of a launch, on every rank,
-// takes its pieces from here, so they agree.
-struct Pieces {
-  int first;
-  int tiles;
-  int slice;
-};
+// region has rows (LL's and Lamport's one-shot: one). Chunk c's tiles are
+// first, first + grid, ... below `tiles`; a two-shot's share of a rank is
+// `slice` elements (of the tensor under tiles, of a row under rows). Every
+// primitive of a launch, on every rank, takes them from here, so they agree.
 
 template <Partition PARTITION, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_N, int BLOCK_X, int PACK_BYTES, bool TAIL>
-DINLINE Pieces two_shot_pieces(int size_m, int size_n,
-                               const ProtocolBuffers& protocol_buffers,
-                               int chunk) {
+          int PACK_BYTES, bool TAIL>
+DINLINE int two_shot_slice(int size_m, int size_n) {
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kLanes = BLOCK_X / WORLD;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kTileN =
-      QUANTIZE_INT4 ? kLanes * kInt4Group
-                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  Pieces pieces;
   if constexpr (PARTITION == Partition::tiles) {
     const int64_t total = int64_t{size_m} * size_n;
     const int64_t units = TAIL ? (total + kUnit - 1) / kUnit : total / kUnit;
-    pieces.slice = static_cast<int>((units + WORLD - 1) / WORLD * kUnit);
-    pieces.tiles = (pieces.slice + kTileN - 1) / kTileN;
+    return static_cast<int>((units + WORLD - 1) / WORLD * kUnit);
   } else {
     const int units = QUANTIZE_INT4 ? static_cast<int>(int4_groups(size_n))
                                     : size_n / kPackElems;
-    pieces.slice = (units + WORLD - 1) / WORLD * kUnit;
-    pieces.tiles =
-        rows_partition_tiles(size_m, (pieces.slice + kTileN - 1) / kTileN);
+    return (units + WORLD - 1) / WORLD * kUnit;
   }
-  pieces.first =
-      static_cast<int>(blockIdx.x) +
-      chunk * protocol_buffers.inbox_size_m * static_cast<int>(gridDim.x);
-  return pieces;
 }
 
-template <Protocol PROTOCOL, Partition PARTITION, bool QUANTIZE_INT4,
-          typename DTYPE, int TILE_M, int TILE_N, int PACK_BYTES>
-DINLINE Pieces one_shot_pieces(int size_m, int size_n,
-                               const ProtocolBuffers& protocol_buffers,
-                               int chunk) {
-  constexpr int kPackElems =
-      kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
-  constexpr bool kSimple =
-      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
-  Pieces pieces;
-  pieces.slice = 0;
-  if constexpr (PARTITION == Partition::tiles) {
-    constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-    constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
-    pieces.tiles =
-        (size_m + TILE_M - 1) / TILE_M * ((size_n + kTileN - 1) / kTileN);
-  } else {
-    constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-    pieces.tiles = rows_partition_tiles(size_m, (size_n + kTileN - 1) / kTileN);
-  }
-  // A Simple chunk is its region's rows of tiles; LL's and Lamport's is one.
-  pieces.first = static_cast<int>(blockIdx.x) +
-                 chunk * (kSimple ? protocol_buffers.inbox_size_m : 1) *
-                     static_cast<int>(gridDim.x);
-  return pieces;
+template <Partition PARTITION, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
+          int TILE_N, int BLOCK_X, int PACK_BYTES, bool TAIL>
+DINLINE int two_shot_tiles(int size_m, int size_n) {
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? BLOCK_X / WORLD * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  const int slice =
+      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
+          size_m, size_n);
+  const int tiles_a_share = (slice + kTileN - 1) / kTileN;
+  if constexpr (PARTITION == Partition::tiles)
+    return tiles_a_share;
+  else
+    return rows_partition_tiles(size_m, tiles_a_share);
 }
 
-// How many chunks this block has: a kernel's loop runs them in order.
+DINLINE int two_shot_first(const ProtocolBuffers& protocol_buffers, int chunk) {
+  return static_cast<int>(blockIdx.x) +
+         chunk * protocol_buffers.inbox_size_m * static_cast<int>(gridDim.x);
+}
+
 template <Partition PARTITION, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int PACK_BYTES, bool TAIL>
 DINLINE int two_shot_chunks(int size_m, int size_n,
                             const ProtocolBuffers& protocol_buffers) {
-  const Pieces pieces =
-      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers, 0);
+  const int tiles =
+      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                     PACK_BYTES, TAIL>(size_m, size_n);
+  const int first = static_cast<int>(blockIdx.x);
   const int step = protocol_buffers.inbox_size_m * static_cast<int>(gridDim.x);
-  return pieces.first < pieces.tiles
-             ? (pieces.tiles - pieces.first + step - 1) / step
-             : 0;
+  return first < tiles ? (tiles - first + step - 1) / step : 0;
+}
+
+template <Protocol PROTOCOL, Partition PARTITION, bool QUANTIZE_INT4,
+          typename DTYPE, int TILE_M, int TILE_N, int PACK_BYTES>
+DINLINE int one_shot_tiles(int size_m, int size_n) {
+  constexpr int kPackElems =
+      kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  if constexpr (PARTITION == Partition::tiles) {
+    constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+    constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+    return (size_m + TILE_M - 1) / TILE_M * ((size_n + kTileN - 1) / kTileN);
+  } else {
+    constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+    return rows_partition_tiles(size_m, (size_n + kTileN - 1) / kTileN);
+  }
+}
+
+template <Protocol PROTOCOL>
+DINLINE int one_shot_first(const ProtocolBuffers& protocol_buffers, int chunk) {
+  constexpr bool kSimple =
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
+  return static_cast<int>(blockIdx.x) +
+         chunk * (kSimple ? protocol_buffers.inbox_size_m : 1) *
+             static_cast<int>(gridDim.x);
 }
 
 template <Protocol PROTOCOL, Partition PARTITION, bool QUANTIZE_INT4,
@@ -135,14 +133,12 @@ DINLINE int one_shot_chunks(int size_m, int size_n,
                             const ProtocolBuffers& protocol_buffers) {
   constexpr bool kSimple =
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull;
-  const Pieces pieces =
-      one_shot_pieces<PROTOCOL, PARTITION, QUANTIZE_INT4, DTYPE, TILE_M, TILE_N,
-                      PACK_BYTES>(size_m, size_n, protocol_buffers, 0);
+  const int tiles = one_shot_tiles<PROTOCOL, PARTITION, QUANTIZE_INT4, DTYPE,
+                                   TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
+  const int first = static_cast<int>(blockIdx.x);
   const int step = (kSimple ? protocol_buffers.inbox_size_m : 1) *
                    static_cast<int>(gridDim.x);
-  return pieces.first < pieces.tiles
-             ? (pieces.tiles - pieces.first + step - 1) / step
-             : 0;
+  return first < tiles ? (tiles - first + step - 1) / step : 0;
 }
 
 namespace internal {

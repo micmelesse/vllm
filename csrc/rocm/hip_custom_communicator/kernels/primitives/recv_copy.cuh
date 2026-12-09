@@ -33,12 +33,13 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                                    int size_n,
                                    ProtocolBuffers& protocol_buffers,
                                    int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers,
-                                        chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles,
-                             slice = pieces.slice;
+  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                     PACK_BYTES, TAIL>(size_m, size_n);
+  [[maybe_unused]] const int slice =
+      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
+          size_m, size_n);
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -245,12 +246,13 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                                    int size_n,
                                    ProtocolBuffers& protocol_buffers,
                                    int chunk) {
-  [[maybe_unused]] const Pieces pieces =
-      two_shot_pieces<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                      PACK_BYTES, TAIL>(size_m, size_n, protocol_buffers,
-                                        chunk);
-  [[maybe_unused]] const int first = pieces.first, tiles = pieces.tiles,
-                             slice = pieces.slice;
+  [[maybe_unused]] const int first = two_shot_first(protocol_buffers, chunk);
+  [[maybe_unused]] const int tiles =
+      two_shot_tiles<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                     PACK_BYTES, TAIL>(size_m, size_n);
+  [[maybe_unused]] const int slice =
+      two_shot_slice<PARTITION, QUANTIZE_INT4, DTYPE, WORLD, PACK_BYTES, TAIL>(
+          size_m, size_n);
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
