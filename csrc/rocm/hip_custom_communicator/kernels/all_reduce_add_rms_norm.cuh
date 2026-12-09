@@ -6,6 +6,7 @@
 #include "common/load.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
+#include "common/recv_add_store.cuh"
 #include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
@@ -60,6 +61,49 @@ DINLINE void all_reduce_add_rms_norm_rows(
   store<1, ROWS, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
       normed, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, m, n, m, n,
       offs_m, 0, 1);
+}
+
+// A row normalized from where it is stored: its squares are in the block's
+// threads (each its part), so the scale is one reduce; then the row read a
+// tile at a time, normalized and stored to the output.
+template <typename DTYPE, typename WEIGHT_DTYPE, int TILE_N, int BLOCK_X,
+          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void rms_norm_stored_row(
+    int offs_m, float squares, const DTYPE* input_ptr, int64_t input_stride_m,
+    int64_t input_stride_n, int input_size_m, int input_size_n,
+    const WEIGHT_DTYPE* weight_ptr, int64_t weight_stride_n, DTYPE* output_ptr,
+    int64_t output_stride_m, int64_t output_stride_n, float eps) {
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kPacks =
+      (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
+  constexpr int kSpan = kPacks * kPackElems * BLOCK_X;
+  const int m = input_size_m, n = input_size_n;
+  const float inv_hidden = 1.0f / static_cast<float>(n);
+  float total[1][1] = {{squares}};
+  reduce<1, BLOCK_X, WAVE_SIZE, ReduceAxis::all>(total, total);
+  float scale[1] = {rsqrtf(total[0][0] * inv_hidden + eps)};
+  for (int c = 0; c < n; c += kSpan) {
+    DTYPE stored[1][kPacks][kPackElems];
+    load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
+        input_ptr, 0, 0, input_stride_m, input_stride_n, 1, m, n, m, n, stored,
+        offs_m, c, 1);
+    WEIGHT_DTYPE w[1][kPacks][kPackElems];
+    load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
+        weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, n, 1, n, w, 0, c, 1);
+    float value[1][kPacks][kPackElems];
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        value[0][p][j] = static_cast<float>(stored[0][p][j]);
+    DTYPE normed[1][kPacks][kPackElems];
+    rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
+        value, scale, w, normed, eps, inv_hidden, n, c, NormPart::apply, true,
+        Layout::tile);
+    store<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
+        normed, output_ptr, 0, 0, output_stride_m, output_stride_n, 1, m, n, m,
+        n, offs_m, c, 1);
+  }
 }
 
 template <bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE, int TILE_M,
@@ -271,9 +315,10 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // sync: the reduce-scatter (share w's tiles to rank w, this rank's from
   // every rank, summed) and the all-gather (the sums to every rank, share w's
   // tiles from rank w). Each lane group talks to one
-  // peer, w. An exact row's residual is added as each gathered tile
-  // arrives and the row is normalized from what was stored; an INT4 row is
-  // stored and then added and normalized, a tile at a time.
+  // peer, w. An exact row's gather is recv_add_store, the residual added
+  // as each tile arrives, and the row is normalized from what was stored
+  // (rms_norm_stored_row); an INT4 row is stored and then added and
+  // normalized, a tile at a time.
   // INT4: a share is whole groups, and a lane holds a group a
   // round; the parts go quantized, are summed in float from their
   // dequantized values, and the sum goes quantized again.
@@ -437,82 +482,27 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
               TAIL>(out, output_ptr, w, slice, output_stride_m, output_stride_n,
                     WORLD, m, n, m, end_w, row, lo, 1);
       } else {
-        const int read_w = max(end_w - lo, kPackElems);
-        DTYPE out[1][kPacks][kPackElems];
-        recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, PROTOCOL,
-             Layout::run, false, false, true>(protocol_buffers, w, 1, read_w,
-                                              int64_t{row} * n + w * slice + lo,
-                                              k, out);
-        // The add is here, on the tile as it arrives: the residual's tile
-        // read once, the sum stored once (the residual's output, or the
-        // output when there is none), and its squares kept for the row's
-        // scale. So the norm reads the row once, not twice.
-        DTYPE res[1][kPacks][kPackElems] = {};
-        if constexpr (RESIDUAL)
-          if (end_w > lo)
-            load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
-                residual_ptr, w, slice, residual_stride_m, residual_stride_n,
-                WORLD, m, n, m, end_w, res, row, lo, 1);
-        DTYPE added[1][kPacks][kPackElems];
-#pragma unroll
-        for (int p = 0; p < kPacks; ++p) {
-          float squares = 0.0f;
-#pragma unroll
-          for (int j = 0; j < kPackElems; ++j) {
-            float v = static_cast<float>(out[0][p][j]);
-            if constexpr (RESIDUAL) v += static_cast<float>(res[0][p][j]);
-            added[0][p][j] = static_cast<DTYPE>(v);
-            // The stored value's square: the norm is of the row as stored.
-            const float a = static_cast<float>(added[0][p][j]);
-            squares = fmaf(a, a, squares);
-          }
-          // A pack past the share's end holds nothing (store's own clip).
-          const int c = lo / kPackElems +
-                        static_cast<int>(threadIdx.x) % kLanes + p * kLanes;
-          row_squares += c < end_w / kPackElems ? squares : 0.0f;
-        }
-        store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, Layout::flat>(
-            added, RESIDUAL ? residual_output_ptr : output_ptr, w, slice,
-            RESIDUAL ? residual_output_stride_m : output_stride_m,
-            RESIDUAL ? residual_output_stride_n : output_stride_n, WORLD, m, n,
-            m, end_w, row, lo, 1);
-        // A row's last tile: the row's sum is stored and its squares are in
-        // the block's threads. The scale, then the row normalized a tile at
-        // a time.
+        // The gather, the add and the store in one pass over the tile
+        // (recv_add_store); the squares of what was stored stay in the
+        // block's threads until the row's last tile.
+        DTYPE* const added_ptr = RESIDUAL ? residual_output_ptr : output_ptr;
+        const int64_t added_stride_m =
+            RESIDUAL ? residual_output_stride_m : output_stride_m;
+        const int64_t added_stride_n =
+            RESIDUAL ? residual_output_stride_n : output_stride_n;
+        row_squares += recv_add_store<PROTOCOL, RESIDUAL, DTYPE, WORLD, kTileN,
+                                      BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+            protocol_buffers, k, row, lo, slice, n, residual_ptr,
+            residual_stride_m, residual_stride_n, added_ptr, added_stride_m,
+            added_stride_n);
         if (q % tiles_a_row == tiles_a_row - 1) {
           __syncthreads();
-          float total[1][1] = {{row_squares}};
+          rms_norm_stored_row<DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X, BLOCK_Y,
+                              WAVE_SIZE, PACK_BYTES>(
+              row, row_squares, added_ptr, added_stride_m, added_stride_n, m, n,
+              weight_ptr, weight_stride_n, output_ptr, output_stride_m,
+              output_stride_n, eps);
           row_squares = 0.0f;
-          reduce<1, BLOCK_X, WAVE_SIZE, ReduceAxis::all>(total, total);
-          float scale[1] = {rsqrtf(total[0][0] / static_cast<float>(n) + eps)};
-          constexpr int kRowPacks =
-              (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
-          constexpr int kSpan = kRowPacks * kPackElems * BLOCK_X;
-          for (int c = 0; c < n; c += kSpan) {
-            DTYPE stored[1][kRowPacks][kPackElems];
-            load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-                RESIDUAL ? residual_output_ptr : output_ptr, 0, 0,
-                RESIDUAL ? residual_output_stride_m : output_stride_m,
-                RESIDUAL ? residual_output_stride_n : output_stride_n, 1, m, n,
-                m, n, stored, row, c, 1);
-            WEIGHT_DTYPE weight[1][kRowPacks][kPackElems];
-            load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-                weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, n, 1, n, weight, 0,
-                c, 1);
-            float value[1][kRowPacks][kPackElems];
-#pragma unroll
-            for (int p = 0; p < kRowPacks; ++p)
-#pragma unroll
-              for (int j = 0; j < kPackElems; ++j)
-                value[0][p][j] = static_cast<float>(stored[0][p][j]);
-            DTYPE normed[1][kRowPacks][kPackElems];
-            rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
-                value, scale, weight, normed, eps, 1.0f / static_cast<float>(n),
-                n, c, NormPart::apply, true, Layout::tile);
-            store<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-                normed, output_ptr, 0, 0, output_stride_m, output_stride_n, 1,
-                m, n, m, n, row, c, 1);
-          }
         }
       }
       // INT4, a row's last tile: the row is in output, each share stored by
