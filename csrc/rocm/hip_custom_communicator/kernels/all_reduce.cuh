@@ -43,7 +43,6 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         input_size_n, protocol_buffers, chunk);
   }
 }
-}
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
@@ -79,7 +78,6 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, protocol_buffers, chunk);
   }
-}
 }
 
 template <AllReduceAlgorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
