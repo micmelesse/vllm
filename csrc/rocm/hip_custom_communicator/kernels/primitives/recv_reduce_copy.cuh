@@ -34,12 +34,9 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
 DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
                                  int64_t output_stride_n, int size_m,
                                  int size_n, ProtocolBuffers& protocol_buffers,
-                                 int chunk) {
-  [[maybe_unused]] const int first =
-      one_shot_first<Protocol::ll>(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      one_shot_tiles<Protocol::ll, Partition::tiles, QUANTIZE_INT4, DTYPE,
-                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
+                                 int offset, int count) {
+  // THE RANGE: within one row of the tensor, from a piece's boundary.
+  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -69,12 +66,10 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
                     kLines >= 1 && kLines <= 2 && sizeof(u32x4) == kLineBytes,
                 "a pack is one or two lines, an INT4 pack a word of 8 values");
   constexpr int kLineScale = kLineBytes / kLinePayloadBytes;
-  (void)tiles;
+  (void)count;
 
   // The phase's tile.
-  const int tiles_n = (size_n + kTileN - 1) / kTileN;
-  const int tile_m = first / tiles_n * TILE_M,
-            tile_n = first % tiles_n * kTileN;
+  const int tile_m = range_m, tile_n = range_n;
   const int rows = min(TILE_M, size_m - tile_m);
   const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
   const int cols = min(kTileN, size_n - tile_n);
@@ -324,14 +319,14 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
 // rank order, rounded once and stored into the output.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void recv_reduce_copy_lamport(
-    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const int first =
-      one_shot_first<Protocol::lamport>(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      one_shot_tiles<Protocol::lamport, Partition::tiles, QUANTIZE_INT4, DTYPE,
-                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
+DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
+                                      int64_t output_stride_m,
+                                      int64_t output_stride_n, int size_m,
+                                      int size_n,
+                                      ProtocolBuffers& protocol_buffers,
+                                      int offset, int count) {
+  // THE RANGE: within one row of the tensor, from a piece's boundary.
+  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -355,12 +350,10 @@ DINLINE void recv_reduce_copy_lamport(
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   constexpr int kHalves = sizeof(V) / 2;
-  (void)tiles;
+  (void)count;
 
   // The phase's tile.
-  const int tiles_n = (size_n + kTileN - 1) / kTileN;
-  const int tile_m = first / tiles_n * TILE_M,
-            tile_n = first % tiles_n * kTileN;
+  const int tile_m = range_m, tile_n = range_n;
   const int rows = min(TILE_M, size_m - tile_m);
   const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
   const int cols = min(kTileN, size_n - tile_n);
@@ -593,16 +586,15 @@ DINLINE void recv_reduce_copy_lamport(
 // summed in float, in rank order, rounded once, and stored into the output.
 // Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          Partition PARTITION>
-DINLINE void recv_reduce_copy_simple_push(
-    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const int first =
-      one_shot_first<Protocol::simple_push>(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      one_shot_tiles<Protocol::simple_push, PARTITION, QUANTIZE_INT4, DTYPE,
-                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
+                                          int64_t output_stride_m,
+                                          int64_t output_stride_n, int size_m,
+                                          int size_n,
+                                          ProtocolBuffers& protocol_buffers,
+                                          int offset, int count) {
+  // THE RANGE: within one row of the tensor, from a piece's boundary.
+  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -625,9 +617,11 @@ DINLINE void recv_reduce_copy_simple_push(
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
     internal::check_failed();
   const int tid = static_cast<int>(threadIdx.x);
-  const int tiles_n = (size_n + kTileN - 1) / kTileN;
-  const int grid = static_cast<int>(gridDim.x);
+  // The range's pieces: kTileN elements each, an inbox row each.
+  const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    internal::check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -730,14 +724,10 @@ DINLINE void recv_reduce_copy_simple_push(
       protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = first, k = 0; k < per_phase && tile < tiles;
-       tile += grid, ++k) {
+  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int2 at = PARTITION == Partition::rows
-                        ? rows_partition_at(tile, tiles_n)
-                        : make_int2(tile / tiles_n, tile % tiles_n);
-    const int tile_m = at.x * TILE_M, tile_n = at.y * kTileN;
+    const int tile_m = range_m, tile_n = range_n + tile * kTileN;
     const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
     const int cols = min(kTileN, size_n - tile_n);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
@@ -779,16 +769,15 @@ DINLINE void recv_reduce_copy_simple_push(
 // bank; summed in float, in rank order, rounded once, and stored into the
 // output. Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          Partition PARTITION>
-DINLINE void recv_reduce_copy_simple_pull(
-    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers, int chunk) {
-  [[maybe_unused]] const int first =
-      one_shot_first<Protocol::simple_pull>(protocol_buffers, chunk);
-  [[maybe_unused]] const int tiles =
-      one_shot_tiles<Protocol::simple_pull, PARTITION, QUANTIZE_INT4, DTYPE,
-                     TILE_M, TILE_N, PACK_BYTES>(size_m, size_n);
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
+                                          int64_t output_stride_m,
+                                          int64_t output_stride_n, int size_m,
+                                          int size_n,
+                                          ProtocolBuffers& protocol_buffers,
+                                          int offset, int count) {
+  // THE RANGE: within one row of the tensor, from a piece's boundary.
+  const int range_m = offset / size_n, range_n = offset - range_m * size_n;
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -811,9 +800,11 @@ DINLINE void recv_reduce_copy_simple_pull(
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
     internal::check_failed();
   const int tid = static_cast<int>(threadIdx.x);
-  const int tiles_n = (size_n + kTileN - 1) / kTileN;
-  const int grid = static_cast<int>(gridDim.x);
+  // The range's pieces: kTileN elements each, an inbox row each.
+  const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    internal::check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -907,14 +898,10 @@ DINLINE void recv_reduce_copy_simple_pull(
       protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = first, k = 0; k < per_phase && tile < tiles;
-       tile += grid, ++k) {
+  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int2 at = PARTITION == Partition::rows
-                        ? rows_partition_at(tile, tiles_n)
-                        : make_int2(tile / tiles_n, tile % tiles_n);
-    const int tile_m = at.x * TILE_M, tile_n = at.y * kTileN;
+    const int tile_m = range_m, tile_n = range_n + tile * kTileN;
     const int clip_n = kWhole ? size_n : min(size_n, tile_n + kTileN);
     const int cols = min(kTileN, size_n - tile_n);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
@@ -969,38 +956,33 @@ namespace next {
 // posted (the next phase's send_all posts).
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, Partition PARTITION = Partition::tiles>
+          int PACK_BYTES>
 DINLINE void recv_reduce_copy(DTYPE* output_ptr, int64_t output_stride_m,
                               int64_t output_stride_n, int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int chunk) {
-  static_assert(PARTITION == Partition::tiles ||
-                    PROTOCOL == Protocol::simple_push ||
-                    PROTOCOL == Protocol::simple_pull,
-                "a rows walk is the Simple protocols'");
+                              ProtocolBuffers& protocol_buffers, int offset,
+                              int count) {
   if constexpr (PROTOCOL == Protocol::ll)
     internal::next::recv_reduce_copy_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
                                         TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
                                         PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, chunk);
+        protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
     internal::next::recv_reduce_copy_lamport<QUANTIZE_INT4, DTYPE, WORLD,
                                              TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
                                              WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, chunk);
+        protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
     internal::next::recv_reduce_copy_simple_push<
         QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-        WAVE_SIZE, PACK_BYTES, PARTITION>(output_ptr, output_stride_m,
-                                          output_stride_n, size_m, size_n,
-                                          protocol_buffers, chunk);
+        WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m, output_stride_n,
+                               size_m, size_n, protocol_buffers, offset, count);
   else
     internal::next::recv_reduce_copy_simple_pull<
         QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-        WAVE_SIZE, PACK_BYTES, PARTITION>(output_ptr, output_stride_m,
-                                          output_stride_n, size_m, size_n,
-                                          protocol_buffers, chunk);
+        WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m, output_stride_n,
+                               size_m, size_n, protocol_buffers, offset, count);
 }
 
 }  // namespace next

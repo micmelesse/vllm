@@ -187,7 +187,8 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int row = 0, lo = tile * kTileN;
+    [[maybe_unused]] const int row = 0;
+    const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
     if constexpr (QUANTIZE_INT4) {
       // A recv reads at least a group, past the end when the share is empty
@@ -404,7 +405,8 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int row = 0, lo = tile * kTileN;
+    [[maybe_unused]] const int row = 0;
+    const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
     if constexpr (QUANTIZE_INT4) {
       // A recv reads at least a group, past the end when the share is empty

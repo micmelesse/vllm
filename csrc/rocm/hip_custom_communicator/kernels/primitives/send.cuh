@@ -130,7 +130,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
       internal::check_failed();
-    const int row = 0, lo = tile * kTileN;
+    [[maybe_unused]] const int row = 0;
+    const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
     if constexpr (QUANTIZE_INT4) {
       DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
@@ -299,7 +300,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int row = 0, lo = tile * kTileN;
+      [[maybe_unused]] const int row = 0;
+      const int lo = tile * kTileN;
       const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};

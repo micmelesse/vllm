@@ -213,7 +213,8 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int row = 0, lo = tile * kTileN;
+      [[maybe_unused]] const int row = 0;
+      const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
@@ -242,7 +243,8 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int row = 0, lo = tile * kTileN;
+      [[maybe_unused]] const int row = 0;
+      const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
@@ -544,7 +546,8 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int row = 0, lo = tile * kTileN;
+      [[maybe_unused]] const int row = 0;
+      const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
@@ -571,7 +574,8 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
         internal::check_failed();
-      const int row = 0, lo = tile * kTileN;
+      [[maybe_unused]] const int row = 0;
+      const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
