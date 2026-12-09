@@ -2,6 +2,7 @@
 
 #include "hip_custom_communicator/api/open.cuh"
 #include "hip_custom_communicator/api/register_graph.cuh"
+#include "hip_custom_communicator/api/release_graph.cuh"
 #include "hip_custom_communicator/api/close.cuh"
 
 #include "hip_custom_communicator/api/all_reduce.cuh"
