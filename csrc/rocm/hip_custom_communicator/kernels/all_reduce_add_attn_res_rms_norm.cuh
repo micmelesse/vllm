@@ -340,7 +340,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         } else {
           recv_reduce_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
                            WAVE_SIZE, PACK_BYTES, ZERO_COPY>(
-              protocol_buffers, rank, max(end_me - lo, 0),
+              protocol_buffers, max(end_me - lo, 0),
               int64_t{row} * n + rank * slice + lo, k);
         }
       }

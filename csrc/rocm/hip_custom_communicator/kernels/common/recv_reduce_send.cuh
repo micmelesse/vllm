@@ -7,99 +7,549 @@
 // THE NEXT PRIMITIVES (next::, send.cuh's) are a phase a call; the per-tile
 // recv_reduce_send, a tile a call between two syncs, is the fused two-shots'.
 
-#include "recv.cuh"
 #include "reduce.cuh"
-#include "send.cuh"
 #include "types.cuh"
 
 namespace hip_custom_communicator {
 
 namespace internal {
 
-// A simple_push per-tile recv_reduce_send: every writer's part of this rank's
-// tile read from this rank's inbox at the writer's slot, a lane group a
-// writer (from this rank on), summed across the lane groups (reduce), and the
-// sum sent to every rank, each lane group's to its writer. ZERO_COPY: the
-// parts are where they were written, each writer's registered input, so a
-// thread reads its packs of the tile from every writer, sums them in
-// registers in the lane groups' order, and sends the sum to every rank as a
-// tile: the same place in each inbox, with no shared memory.
-template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
-DINLINE void recv_reduce_send_simple_push(ProtocolBuffers& protocol_buffers,
-                                          int rank, int cols, int64_t place,
-                                          int k) {
-  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  if constexpr (ZERO_COPY) {
-    constexpr int kPacks =
-        (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
-    if (cols < kPackElems) return;
-    DTYPE parts[WORLD][1][kPacks][kPackElems];
-    recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
-         Layout::tile, false, true>(protocol_buffers, rank, 1, cols, place, k,
-                                    parts);
-    DTYPE sum[1][kPacks][kPackElems];
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-      for (int j = 0; j < kPackElems; ++j) {
-        float acc = static_cast<float>(parts[0][0][p][j]);
-#pragma unroll
-        for (int r = 1; r < WORLD; ++r)
-          acc += static_cast<float>(parts[r][0][p][j]);
-        sum[0][p][j] = static_cast<DTYPE>(acc);
-      }
-    send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
-         Layout::tile>(sum, protocol_buffers, 0, WORLD, 1, cols, place, k);
-  } else {
-    constexpr int kLanes = BLOCK_X / WORLD;
-    static_assert(kLanes * WORLD == BLOCK_X,
-                  "a block is a group of threads a rank");
-    constexpr int kPacks =
-        (TILE_N + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-    const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
-    // A recv reads at least a pack, past the end when the tile is empty
-    // here: those values go nowhere.
-    DTYPE got[1][kPacks][kPackElems];
-    recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
-         Layout::run>(protocol_buffers, w, 1, max(cols, kPackElems), place, k,
-                      got);
-    DTYPE sum[1][kPacks][kPackElems];
-    reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-    send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_push,
-         Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1, cols,
-                                          place, k);
-  }
-}
+// The per-tile leaves, a tile of a two-shot's middle each: between the sync
+// its parts were sent before and the sync its sum is read after. Each does
+// all its protocol does for the tile, top to bottom, and shares no code with
+// another: its step, where its parts are, their loads, their sum, where the
+// sum goes and its stores. `cols` columns of this rank's tile, TILE_N the
+// most, at the block's k-th row of the phase; `place` the tile's first
+// element in the tensor it is of, flat over its sizes (a zero-copy leaf's).
 
-// A simple_pull per-tile recv_reduce_send: every writer's part of this rank's
-// tile read from the writer's own inbox at this rank's slot, or with
-// ZERO_COPY from the writer's registered input, a lane group a writer (from
-// this rank on), summed across the lane groups (reduce), and the sum stored
-// once where every rank reads it (BROADCAST).
+// simple_push: every writer's part read from this rank's inbox at the
+// writer's slot, a lane group a writer; the sum to every rank, each lane
+// group's into its writer's inbox at this rank's slot.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
-DINLINE void recv_reduce_send_simple_pull(ProtocolBuffers& protocol_buffers,
-                                          int rank, int cols, int64_t place,
-                                          int k) {
+          int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_send_simple_push(ProtocolBuffers& protocol_buffers,
+                                          int cols, int64_t place, int k) {
+  static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox_size_slot || k < 0 ||
+       k >= protocol_buffers.inbox_size_m || cols < 0 || cols > TILE_N))
+    internal::check_failed();
+  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
+                stride_m = protocol_buffers.inbox_stride_m,
+                stride_n = protocol_buffers.inbox_stride_n;
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then sync's.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
+       protocol_buffers.steps_size_wave != kStepWaves))
+    internal::check_failed();
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps_ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
+            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The block's own region (REGIONS): the parts in the step's bank, the sum
+  // into the next step's (sync).
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  [[maybe_unused]] const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
   constexpr int kPacks =
       (TILE_N + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-  const int w = (rank + static_cast<int>(threadIdx.x) / kLanes) % WORLD;
-  // A recv reads at least a pack, past the end when the tile is empty here:
+  // A lane group a writer, from this rank on.
+  const int w = (self + tid / kLanes) % WORLD;
+  // A read is at least a pack, past the end when the tile is empty here:
   // those values go nowhere.
-  DTYPE got[1][kPacks][kPackElems];
-  recv<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_pull,
-       ZERO_COPY ? Layout::flat : Layout::run, false, ZERO_COPY>(
-      protocol_buffers, w, 1, max(cols, kPackElems), place, k, got);
-  DTYPE sum[1][kPacks][kPackElems];
-  reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
-  send<WORLD, 1, BLOCK_X, BLOCK_Y, WAVE_SIZE, false, Protocol::simple_pull,
-       Layout::run, false, false, true>(sum, protocol_buffers, w, 1, 1, cols,
-                                        place, k);
+  const int read = max(cols, kPackElems);
+  (void)place;
+  // This rank's inbox: its address is scalar.
+  const DTYPE* const from =
+      reinterpret_cast<const DTYPE*>(
+          ptr_array_at(protocol_buffers.inbox_ptr_array,
+                       protocol_buffers.inbox_ptr_array_size, self) +
+          from_region) +
+      int64_t{k} * stride_m + int64_t{w} * stride_slot * stride_n;
+  DTYPE got[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int n = tid % kLanes + p * kLanes;
+    const int at = n < read / kPackElems ? n : read / kPackElems - 1;
+    uint32_t offset = static_cast<uint32_t>(at) * uint32_t{sizeof(V)};
+    asm volatile("" : "+v"(offset));
+    const W raw = *(const __attribute__((address_space(1)))
+                    W*)(reinterpret_cast<const char*>(from) + offset);
+    __builtin_memcpy(got[p], &raw, sizeof(V));
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  // The lane groups' parts summed through shared memory: each thread its
+  // packs' sum over the writers, in the lane groups' order.
+  __shared__ V part[WORLD][kPacks][kLanes];
+  const int mine = tid % kLanes;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+    __builtin_memcpy(&part[tid / kLanes][p][mine], got[p], sizeof(V));
+  __syncthreads();
+  DTYPE sum[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    float x[kPackElems];
+    V v = part[0][p][mine];
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j)
+      x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+    for (int r = 1; r < WORLD; ++r) {
+      v = part[r][p][mine];
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        x[j] = x[j] + static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j) sum[p][j] = static_cast<DTYPE>(x[j]);
+  }
+  __syncthreads();
+  // The sum into writer w's inbox at this rank's slot: one inbox for the
+  // wave, its address scalar, or one a lane.
+  const int first_rank = __builtin_amdgcn_readfirstlane(w);
+  DTYPE* const to =
+      reinterpret_cast<DTYPE*>(
+          static_cast<char*>(
+              __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+                  ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                 protocol_buffers.inbox_ptr_array_size,
+                                 first_rank)
+                  : lane_ptr_array_at<void, WORLD>(
+                        protocol_buffers.inbox_ptr_array,
+                        protocol_buffers.inbox_ptr_array_size, w)) +
+          to_region) +
+      int64_t{k} * stride_m + int64_t{self} * stride_slot * stride_n;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int c = tid % kLanes + p * kLanes;
+    if (c >= cols / kPackElems) continue;
+    uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+    asm volatile("" : "+v"(offset));
+    W raw;
+    __builtin_memcpy(&raw, sum[p], sizeof(V));
+    *(__attribute__((address_space(1)))
+      W*)(reinterpret_cast<char*>(to) + offset) = raw;
+  }
+}
+
+// simple_push, zero-copy: every writer's part read from its registered
+// input, a thread its packs, summed in registers; the sum to every rank's
+// inbox at this rank's slot, a thread its packs. No shared memory.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_send_simple_push_zero_copy(
+    ProtocolBuffers& protocol_buffers, int cols, int64_t place, int k) {
+  static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox_size_slot || k < 0 ||
+       k >= protocol_buffers.inbox_size_m || cols < 0 || cols > TILE_N))
+    internal::check_failed();
+  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
+                stride_m = protocol_buffers.inbox_stride_m,
+                stride_n = protocol_buffers.inbox_stride_n;
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then sync's.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
+       protocol_buffers.steps_size_wave != kStepWaves))
+    internal::check_failed();
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps_ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
+            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The block's own region (REGIONS): the parts in the step's bank, the sum
+  // into the next step's (sync).
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  [[maybe_unused]] const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  constexpr int kPacks =
+      (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
+  if (cols < kPackElems) return;
+  // Every writer's part where it is, its registered input (ProtocolBuffers'
+  // inputs), the tile within one row of it: a thread its packs of the tile
+  // from each writer, from this rank on, summed in registers.
+  const int64_t inputs_stride_m = protocol_buffers.inputs_stride_m,
+                inputs_stride_n = protocol_buffers.inputs_stride_n;
+  const int inputs_size_n = protocol_buffers.inputs_size_n;
+  const int row = static_cast<int>(place / inputs_size_n);
+  const int col = static_cast<int>(place - int64_t{row} * inputs_size_n);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (protocol_buffers.inputs_ptr_array == nullptr ||
+       protocol_buffers.inputs_ptr_array_size != WORLD ||
+       inputs_stride_n != 1 || inputs_size_n % kPackElems != 0 || place < 0 ||
+       row >= protocol_buffers.inputs_size_m || col + cols > inputs_size_n))
+    internal::check_failed();
+  // A pack past the tile reads the tile's last: it goes nowhere.
+  const int last = cols / kPackElems - 1;
+  float acc[kPacks][kPackElems];
+#pragma unroll
+  for (int c = 0; c < WORLD; ++c) {
+    // One writer for the block: its input's address is scalar.
+    const DTYPE* const source =
+        ptr_array_at<const DTYPE>(protocol_buffers.inputs_ptr_array,
+                                  protocol_buffers.inputs_ptr_array_size,
+                                  (self + c) % WORLD) +
+        int64_t{row} * inputs_stride_m + int64_t{col} * inputs_stride_n;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int n = tid + p * BLOCK_X;
+      uint32_t offset =
+          static_cast<uint32_t>(n < last ? n : last) * uint32_t{sizeof(V)};
+      asm volatile("" : "+v"(offset));
+      const W raw = *(const __attribute__((address_space(1)))
+                      W*)(reinterpret_cast<const char*>(source) + offset);
+      DTYPE got[kPackElems];
+      __builtin_memcpy(got, &raw, sizeof(V));
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        acc[p][j] = c == 0 ? static_cast<float>(got[j])
+                           : acc[p][j] + static_cast<float>(got[j]);
+    }
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  DTYPE sum[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j)
+      sum[p][j] = static_cast<DTYPE>(acc[p][j]);
+#pragma unroll
+  for (int r = 0; r < WORLD; ++r) {
+    // One receiver for the block: its inbox's address is scalar.
+    char* const to =
+        ptr_array_at(protocol_buffers.inbox_ptr_array,
+                     protocol_buffers.inbox_ptr_array_size, r) +
+        to_region +
+        (int64_t{k} * stride_m + int64_t{self} * stride_slot * stride_n) *
+            int64_t{sizeof(DTYPE)};
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int n = tid + p * BLOCK_X;
+      if (n >= cols / kPackElems) continue;
+      uint32_t offset = static_cast<uint32_t>(n) * uint32_t{sizeof(V)};
+      asm volatile("" : "+v"(offset));
+      W raw;
+      __builtin_memcpy(&raw, sum[p], sizeof(V));
+      *(__attribute__((address_space(1))) W*)(to + offset) = raw;
+    }
+  }
+}
+
+// simple_pull: every writer's part read from the writer's own inbox at this
+// rank's slot, a lane group a writer; the sum stored once, into this rank's
+// own inbox at its own slot, where every rank reads it.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_send_simple_pull(ProtocolBuffers& protocol_buffers,
+                                          int cols, int64_t place, int k) {
+  static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox_size_slot || k < 0 ||
+       k >= protocol_buffers.inbox_size_m || cols < 0 || cols > TILE_N))
+    internal::check_failed();
+  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
+                stride_m = protocol_buffers.inbox_stride_m,
+                stride_n = protocol_buffers.inbox_stride_n;
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then sync's.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
+       protocol_buffers.steps_size_wave != kStepWaves))
+    internal::check_failed();
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps_ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
+            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The block's own region (REGIONS): the parts in the step's bank, the sum
+  // into the next step's (sync).
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  [[maybe_unused]] const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  constexpr int kLanes = BLOCK_X / WORLD;
+  static_assert(kLanes * WORLD == BLOCK_X,
+                "a block is a group of threads a rank");
+  constexpr int kPacks =
+      (TILE_N + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+  // A lane group a writer, from this rank on.
+  const int w = (self + tid / kLanes) % WORLD;
+  // A read is at least a pack, past the end when the tile is empty here:
+  // those values go nowhere.
+  const int read = max(cols, kPackElems);
+  (void)place;
+  // Writer w's inbox: one for the wave, its address scalar, or one a lane.
+  const int first_rank = __builtin_amdgcn_readfirstlane(w);
+  const DTYPE* const from =
+      reinterpret_cast<const DTYPE*>(
+          static_cast<const char*>(
+              __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+                  ? ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                 protocol_buffers.inbox_ptr_array_size,
+                                 first_rank)
+                  : lane_ptr_array_at<void, WORLD>(
+                        protocol_buffers.inbox_ptr_array,
+                        protocol_buffers.inbox_ptr_array_size, w)) +
+          from_region) +
+      int64_t{k} * stride_m + int64_t{self} * stride_slot * stride_n;
+  DTYPE got[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int n = tid % kLanes + p * kLanes;
+    const int at = n < read / kPackElems ? n : read / kPackElems - 1;
+    uint32_t offset = static_cast<uint32_t>(at) * uint32_t{sizeof(V)};
+    asm volatile("" : "+v"(offset));
+    const W raw = *(const __attribute__((address_space(1)))
+                    W*)(reinterpret_cast<const char*>(from) + offset);
+    __builtin_memcpy(got[p], &raw, sizeof(V));
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  // The lane groups' parts summed through shared memory: each thread its
+  // packs' sum over the writers, in the lane groups' order.
+  __shared__ V part[WORLD][kPacks][kLanes];
+  const int mine = tid % kLanes;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+    __builtin_memcpy(&part[tid / kLanes][p][mine], got[p], sizeof(V));
+  __syncthreads();
+  DTYPE sum[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    float x[kPackElems];
+    V v = part[0][p][mine];
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j)
+      x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+    for (int r = 1; r < WORLD; ++r) {
+      v = part[r][p][mine];
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        x[j] = x[j] + static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j) sum[p][j] = static_cast<DTYPE>(x[j]);
+  }
+  __syncthreads();
+  // The sum once, from the lane group whose writer is this rank, into this
+  // rank's own inbox at its own slot: its address is scalar.
+  DTYPE* const to =
+      reinterpret_cast<DTYPE*>(
+          ptr_array_at(protocol_buffers.inbox_ptr_array,
+                       protocol_buffers.inbox_ptr_array_size, self) +
+          to_region) +
+      int64_t{k} * stride_m + int64_t{self} * stride_slot * stride_n;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int c = tid % kLanes + p * kLanes;
+    if (w != self || c >= cols / kPackElems) continue;
+    uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+    asm volatile("" : "+v"(offset));
+    W raw;
+    __builtin_memcpy(&raw, sum[p], sizeof(V));
+    *(__attribute__((address_space(1)))
+      W*)(reinterpret_cast<char*>(to) + offset) = raw;
+  }
+}
+
+// simple_pull, zero-copy: every writer's part read from its registered
+// input, a thread its packs, summed in registers; the sum stored once, into
+// this rank's own inbox at its own slot, a thread its packs. No shared
+// memory.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES>
+DINLINE void recv_reduce_send_simple_pull_zero_copy(
+    ProtocolBuffers& protocol_buffers, int cols, int64_t place, int k) {
+  static_assert(BLOCK_Y == 1, "a Simple tile is one row of threads");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox_size_slot || k < 0 ||
+       k >= protocol_buffers.inbox_size_m || cols < 0 || cols > TILE_N))
+    internal::check_failed();
+  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
+                stride_m = protocol_buffers.inbox_stride_m,
+                stride_n = protocol_buffers.inbox_stride_n;
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then sync's.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
+       protocol_buffers.steps_size_wave != kStepWaves))
+    internal::check_failed();
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps_ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
+            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The block's own region (REGIONS): the parts in the step's bank, the sum
+  // into the next step's (sync).
+  const int64_t block_region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+  [[maybe_unused]] const int64_t from_region =
+      block_region +
+      static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  const int64_t to_region =
+      block_region +
+      static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
+          protocol_buffers.inbox_stride_bank;
+  constexpr int kPacks =
+      (TILE_N + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
+  if (cols < kPackElems) return;
+  // Every writer's part where it is, its registered input (ProtocolBuffers'
+  // inputs), the tile within one row of it: a thread its packs of the tile
+  // from each writer, from this rank on, summed in registers.
+  const int64_t inputs_stride_m = protocol_buffers.inputs_stride_m,
+                inputs_stride_n = protocol_buffers.inputs_stride_n;
+  const int inputs_size_n = protocol_buffers.inputs_size_n;
+  const int row = static_cast<int>(place / inputs_size_n);
+  const int col = static_cast<int>(place - int64_t{row} * inputs_size_n);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (protocol_buffers.inputs_ptr_array == nullptr ||
+       protocol_buffers.inputs_ptr_array_size != WORLD ||
+       inputs_stride_n != 1 || inputs_size_n % kPackElems != 0 || place < 0 ||
+       row >= protocol_buffers.inputs_size_m || col + cols > inputs_size_n))
+    internal::check_failed();
+  // A pack past the tile reads the tile's last: it goes nowhere.
+  const int last = cols / kPackElems - 1;
+  float acc[kPacks][kPackElems];
+#pragma unroll
+  for (int c = 0; c < WORLD; ++c) {
+    // One writer for the block: its input's address is scalar.
+    const DTYPE* const source =
+        ptr_array_at<const DTYPE>(protocol_buffers.inputs_ptr_array,
+                                  protocol_buffers.inputs_ptr_array_size,
+                                  (self + c) % WORLD) +
+        int64_t{row} * inputs_stride_m + int64_t{col} * inputs_stride_n;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int n = tid + p * BLOCK_X;
+      uint32_t offset =
+          static_cast<uint32_t>(n < last ? n : last) * uint32_t{sizeof(V)};
+      asm volatile("" : "+v"(offset));
+      const W raw = *(const __attribute__((address_space(1)))
+                      W*)(reinterpret_cast<const char*>(source) + offset);
+      DTYPE got[kPackElems];
+      __builtin_memcpy(got, &raw, sizeof(V));
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        acc[p][j] = c == 0 ? static_cast<float>(got[j])
+                           : acc[p][j] + static_cast<float>(got[j]);
+    }
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  DTYPE sum[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j)
+      sum[p][j] = static_cast<DTYPE>(acc[p][j]);
+  // This rank's own inbox: its address is scalar.
+  char* const to =
+      ptr_array_at(protocol_buffers.inbox_ptr_array,
+                   protocol_buffers.inbox_ptr_array_size, self) +
+      to_region +
+      (int64_t{k} * stride_m + int64_t{self} * stride_slot * stride_n) *
+          int64_t{sizeof(DTYPE)};
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int n = tid + p * BLOCK_X;
+    if (n >= cols / kPackElems) continue;
+    uint32_t offset = static_cast<uint32_t>(n) * uint32_t{sizeof(V)};
+    asm volatile("" : "+v"(offset));
+    W raw;
+    __builtin_memcpy(&raw, sum[p], sizeof(V));
+    *(__attribute__((address_space(1))) W*)(to + offset) = raw;
+  }
 }
 
 namespace next {
@@ -631,25 +1081,32 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
 // this rank's tile (`cols` columns from `place`, the tile's first element in
 // the tensor it is of, flat over its sizes; TILE_N the most a tile holds)
 // summed, and the sum sent to every rank, at the block's k-th row of the
-// phase, by PROTOCOL's leaf. ZERO_COPY: nothing was sent before the first
-// sync, and the parts are read from each rank's registered input.
+// phase. It only picks the leaf: PROTOCOL's, and its zero-copy one where
+// nothing was sent before the first sync and the parts are read from each
+// rank's registered input.
 template <Protocol PROTOCOL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool ZERO_COPY>
-DINLINE void recv_reduce_send(ProtocolBuffers& protocol_buffers, int rank,
-                              int cols, int64_t place, int k) {
+DINLINE void recv_reduce_send(ProtocolBuffers& protocol_buffers, int cols,
+                              int64_t place, int k) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot tile is simple_push's or simple_pull's");
-  if constexpr (PROTOCOL == Protocol::simple_push)
+  if constexpr (PROTOCOL == Protocol::simple_push && ZERO_COPY)
+    internal::recv_reduce_send_simple_push_zero_copy<
+        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
+  else if constexpr (PROTOCOL == Protocol::simple_push)
     internal::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                           ZERO_COPY>(protocol_buffers, rank,
-                                                      cols, place, k);
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
+  else if constexpr (ZERO_COPY)
+    internal::recv_reduce_send_simple_pull_zero_copy<
+        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
   else
     internal::recv_reduce_send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                           ZERO_COPY>(protocol_buffers, rank,
-                                                      cols, place, k);
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        protocol_buffers, cols, place, k);
 }
 
 namespace next {
