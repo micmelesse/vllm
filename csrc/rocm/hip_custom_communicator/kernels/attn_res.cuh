@@ -9,6 +9,20 @@
 
 namespace hip_custom_communicator {
 
+namespace internal {
+// Calls f with the integral_constant that equals value, of those below COUNT:
+// a run-time number picks the code built for it.
+template <int COUNT, typename F, int AT = 0>
+DINLINE void for_one_below(int value, F&& f) {
+  if constexpr (AT < COUNT) {
+    if (value == AT)
+      f(std::integral_constant<int, AT>{});
+    else
+      for_one_below<COUNT, F, AT + 1>(value, static_cast<F&&>(f));
+  }
+}
+}  // namespace internal
+
 template <int TILE_K, int THREADS_PER_BLOCK, int WAVE_SIZE, Layout LAYOUT,
           bool TAIL, typename DTYPE, int ROWS, int K, int P>
 DINLINE void attn_res(
@@ -106,115 +120,99 @@ DINLINE void attn_res(
       softmax_denominator[m] = 0.0f;
     }
 
-    const int full = num_blocks / TILE_K * TILE_K;
-    const auto step = [&](int src0, auto last) {
-      DTYPE v[TILE_K][ROWS][K][P];
-      float sums[1][ROWS * 2 * TILE_K];
+    // A tile is BLOCKS earlier blocks, and after them the new prefix where
+    // PREFIX: the sources of one softmax step. Every load of the tile is issued
+    // before any of it is used, the prefix comes from the registers that hold
+    // it and not from the memory it was just stored to, and a tile holds no
+    // padding: the last one is built for the blocks that are left.
+    const auto tile = [&](int src0, auto blocks, auto prefix) {
+      constexpr int BLOCKS = decltype(blocks)::value;
+      constexpr int N = BLOCKS + (decltype(prefix)::value ? 1 : 0);
+      DTYPE v[N][ROWS][K][P];
 #pragma unroll
-      for (int s = 0; s < TILE_K; ++s) {
-        const int src = src0 + s;
-
-        const bool block = !decltype(last)::value || src < num_blocks;
-        const DTYPE* const source_ptr = block ? blocks_ptr : prefix_output_ptr;
+      for (int s = 0; s < BLOCKS; ++s)
         load<1, ROWS, THREADS_PER_BLOCK, WAVE_SIZE, false, LAYOUT, TAIL>(
-            &source_ptr, 1, 0, block ? src : 0, block ? blocks_stride_r : 0,
-            block ? blocks_stride_m : prefix_output_stride_m,
-            block ? blocks_stride_n : prefix_output_stride_n,
-            block ? num_blocks : 1, input_size_m, input_size_n, input_size_m,
-            input_size_n, v[s], offs_m, offs_n, 1);
-
+            &blocks_ptr, 1, 0, src0 + s, blocks_stride_r, blocks_stride_m,
+            blocks_stride_n, num_blocks, input_size_m, input_size_n,
+            input_size_m, input_size_n, v[s], offs_m, offs_n, 1);
+      if constexpr (decltype(prefix)::value) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+          for (int k = 0; k < K; ++k)
+#pragma unroll
+            for (int j = 0; j < P; ++j)
+              v[BLOCKS][i][k][j] = new_prefix[i][k][j];
+      }
+      float sums[1][ROWS * 2 * N];
+#pragma unroll
+      for (int s = 0; s < N; ++s) {
         float ss[ROWS], dw[ROWS];
 #pragma unroll
         for (int m = 0; m < ROWS; ++m) {
           ss[m] = 0.0f;
-#pragma unroll
-          for (int k = 0; k < K; ++k) {
-            float ss_k = 0.0f;
-#pragma unroll
-            for (int j = 0; j < P; ++j)
-              ss_k = fmaf(static_cast<float>(v[s][m][k][j]),
-                          static_cast<float>(v[s][m][k][j]), ss_k);
-            const int n = pack_at(k);
-            // Packs past the row are loaded clamped and may hold data another
-            // thread has not stored yet. Select, never multiply, so it cannot
-            // reach the sums.
-            ss[m] += n < input_size_n / P ? ss_k : 0.0f;
-          }
-        }
-#pragma unroll
-        for (int m = 0; m < ROWS; ++m) {
           dw[m] = 0.0f;
 #pragma unroll
           for (int k = 0; k < K; ++k) {
-            float dw_k = 0.0f;
+            float ss_k = 0.0f, dw_k = 0.0f;
 #pragma unroll
-            for (int j = 0; j < P; ++j)
-              dw_k = fmaf(static_cast<float>(v[s][m][k][j]), w[0][k][j], dw_k);
-            const int n = pack_at(k);
-            dw[m] += n < input_size_n / P ? dw_k : 0.0f;
+            for (int j = 0; j < P; ++j) {
+              const float x = static_cast<float>(v[s][m][k][j]);
+              ss_k = fmaf(x, x, ss_k);
+              dw_k = fmaf(x, w[0][k][j], dw_k);
+            }
+            // Packs past the row are loaded clamped and may hold data another
+            // thread has not stored yet. Select, never multiply, so it cannot
+            // reach the sums.
+            const bool in_row = pack_at(k) < input_size_n / P;
+            ss[m] += in_row ? ss_k : 0.0f;
+            dw[m] += in_row ? dw_k : 0.0f;
           }
         }
 #pragma unroll
         for (int m = 0; m < ROWS; ++m) {
-          sums[0][(m * TILE_K + s) * 2] = ss[m];
-          sums[0][(m * TILE_K + s) * 2 + 1] = dw[m];
+          sums[0][(m * N + s) * 2] = ss[m];
+          sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
       reduce<1, THREADS_PER_BLOCK, WAVE_SIZE, ReduceAxis::all>(sums, sums);
-      float old_scale[ROWS], scale[TILE_K][ROWS];
 #pragma unroll
       for (int m = 0; m < ROWS; ++m) {
-        float logit[TILE_K];
-#pragma unroll
-        for (int s = 0; s < TILE_K; ++s)
-          logit[s] =
-              !decltype(last)::value || src0 + s <= num_blocks
-                  ? sums[0][(m * TILE_K + s) * 2 + 1] *
-                        rsqrtf(sums[0][(m * TILE_K + s) * 2] * inv_hidden + eps)
-                  : -INFINITY;
-        float row_scale[TILE_K];
+        float logit[N];
         float new_max = softmax_max[m];
 #pragma unroll
-        for (int t = 0; t < TILE_K; ++t) new_max = fmaxf(new_max, logit[t]);
-        const float previous_scale = __expf(softmax_max[m] - new_max);
-        softmax_denominator[m] *= previous_scale;
-#pragma unroll
-        for (int t = 0; t < TILE_K; ++t) {
-          row_scale[t] = __expf(logit[t] - new_max);
-          softmax_denominator[m] += row_scale[t];
+        for (int s = 0; s < N; ++s) {
+          logit[s] = sums[0][(m * N + s) * 2 + 1] *
+                     rsqrtf(sums[0][(m * N + s) * 2] * inv_hidden + eps);
+          new_max = fmaxf(new_max, logit[s]);
         }
+        const float old_scale = __expf(softmax_max[m] - new_max);
+        softmax_denominator[m] *= old_scale;
         softmax_max[m] = new_max;
-        old_scale[m] = previous_scale;
-#pragma unroll
-        for (int s = 0; s < TILE_K; ++s) scale[s][m] = row_scale[s];
-      }
-#pragma unroll
-      for (int i = 0; i < ROWS; ++i)
 #pragma unroll
         for (int k = 0; k < K; ++k)
 #pragma unroll
-          for (int j = 0; j < P; ++j)
-            acc[i][k][j] = fmaf(static_cast<float>(v[0][i][k][j]), scale[0][i],
-                                acc[i][k][j] * old_scale[i]);
-      if constexpr (TILE_K > 1) {
-        float ones[ROWS];
+          for (int j = 0; j < P; ++j) acc[m][k][j] *= old_scale;
 #pragma unroll
-        for (int m = 0; m < ROWS; ++m) ones[m] = 1.0f;
+        for (int s = 0; s < N; ++s) {
+          const float scale = __expf(logit[s] - new_max);
+          softmax_denominator[m] += scale;
 #pragma unroll
-        for (int s = 1; s < TILE_K; ++s)
+          for (int k = 0; k < K; ++k)
 #pragma unroll
-          for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-            for (int k = 0; k < K; ++k)
-#pragma unroll
-              for (int j = 0; j < P; ++j)
-                acc[i][k][j] = fmaf(static_cast<float>(v[s][i][k][j]),
-                                    scale[s][i], acc[i][k][j] * ones[i]);
+            for (int j = 0; j < P; ++j)
+              acc[m][k][j] =
+                  fmaf(static_cast<float>(v[s][m][k][j]), scale, acc[m][k][j]);
+        }
       }
     };
+    const int full = num_blocks / TILE_K * TILE_K;
     for (int src0 = 0; src0 < full; src0 += TILE_K)
-      step(src0, std::false_type{});
-    step(full, std::true_type{});
+      tile(src0, std::integral_constant<int, TILE_K>{}, std::false_type{});
+    // The blocks left over, fewer than TILE_K, go with the prefix.
+    internal::for_one_below<TILE_K>(num_blocks - full, [&](auto left) {
+      tile(full, left, std::true_type{});
+    });
     float inv_den[ROWS];
 #pragma unroll
     for (int m = 0; m < ROWS; ++m) inv_den[m] = 1.0f / softmax_denominator[m];
