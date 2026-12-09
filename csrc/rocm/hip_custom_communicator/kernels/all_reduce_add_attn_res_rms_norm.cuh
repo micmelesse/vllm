@@ -5,10 +5,9 @@
 #include "attn_res.cuh"
 #include "common/dequantize.cuh"
 #include "common/load.cuh"
-#include "common/load_send.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
-#include "common/recv_add_store.cuh"
+#include "common/recv_reduce_copy.cuh"
 #include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
@@ -268,9 +267,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                                         max(end_w - lo, 0),
                                         int64_t{row} * n + w * slice + lo, k);
         } else {
-          load_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                    PACK_BYTES>(protocol_buffers, k, row, lo, slice, n,
-                                input_ptr, input_stride_m, input_stride_n);
+          send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+               PACK_BYTES>(protocol_buffers, k, row, lo, slice, n, input_ptr,
+                           input_stride_m, input_stride_n);
         }
       }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
@@ -362,9 +361,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
                     WORLD, m, n, m, end_w, row, lo, 1);
       } else {
         // The gather and the store in one pass over the tile
-        // (recv_add_store, nothing to add); the row's squares are not used.
-        (void)recv_add_store<PROTOCOL, false, DTYPE, WORLD, kTileN, BLOCK_X,
-                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        // (recv_reduce_copy, nothing to add); the row's squares are not used.
+        (void)recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, kTileN, BLOCK_X,
+                               BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
             protocol_buffers, k, row, lo, slice, n, output_ptr, 0, 0,
             output_ptr, output_stride_m, output_stride_n);
       }

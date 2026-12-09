@@ -1,6 +1,6 @@
 #pragma once
 
-// recv_add_store: a fused two-shot's last phase, a tile of it, by its
+// recv_reduce_copy: a fused two-shot's last phase, a tile of it, by its
 // protocol. After the sync the sums were sent before: every rank's sum of
 // its share of the tile is read where its protocol left it, the residual's
 // tile is added, the result is stored, and its squares are returned for the
@@ -25,7 +25,7 @@ namespace internal {
 // simple_push's tile: rank w's sum is in this rank's inbox, at w's slot.
 template <bool RESIDUAL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE float recv_add_store_simple_push(
+DINLINE float recv_reduce_copy_simple_push(
     ProtocolBuffers& protocol_buffers, int k, int row, int lo, int slice,
     int size_n, const DTYPE* residual_ptr, int64_t residual_stride_m,
     int64_t residual_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
@@ -118,7 +118,7 @@ DINLINE float recv_add_store_simple_push(
 // simple_pull's tile: rank w's sum is in rank w's own inbox, at its own slot.
 template <bool RESIDUAL, typename DTYPE, int WORLD, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE float recv_add_store_simple_pull(
+DINLINE float recv_reduce_copy_simple_pull(
     ProtocolBuffers& protocol_buffers, int k, int row, int lo, int slice,
     int size_n, const DTYPE* residual_ptr, int64_t residual_stride_m,
     int64_t residual_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
@@ -217,26 +217,27 @@ DINLINE float recv_add_store_simple_pull(
 // function.
 template <Protocol PROTOCOL, bool RESIDUAL, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE float recv_add_store(ProtocolBuffers& protocol_buffers, int k, int row,
-                             int lo, int slice, int size_n,
-                             const DTYPE* residual_ptr,
-                             int64_t residual_stride_m,
-                             int64_t residual_stride_n, DTYPE* output_ptr,
-                             int64_t output_stride_m, int64_t output_stride_n) {
+DINLINE float recv_reduce_copy(ProtocolBuffers& protocol_buffers, int k,
+                               int row, int lo, int slice, int size_n,
+                               const DTYPE* residual_ptr,
+                               int64_t residual_stride_m,
+                               int64_t residual_stride_n, DTYPE* output_ptr,
+                               int64_t output_stride_m,
+                               int64_t output_stride_n) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot tile is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    return internal::recv_add_store_simple_push<RESIDUAL, DTYPE, WORLD, TILE_N,
-                                                BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                                PACK_BYTES>(
+    return internal::recv_reduce_copy_simple_push<RESIDUAL, DTYPE, WORLD,
+                                                  TILE_N, BLOCK_X, BLOCK_Y,
+                                                  WAVE_SIZE, PACK_BYTES>(
         protocol_buffers, k, row, lo, slice, size_n, residual_ptr,
         residual_stride_m, residual_stride_n, output_ptr, output_stride_m,
         output_stride_n);
   else
-    return internal::recv_add_store_simple_pull<RESIDUAL, DTYPE, WORLD, TILE_N,
-                                                BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                                PACK_BYTES>(
+    return internal::recv_reduce_copy_simple_pull<RESIDUAL, DTYPE, WORLD,
+                                                  TILE_N, BLOCK_X, BLOCK_Y,
+                                                  WAVE_SIZE, PACK_BYTES>(
         protocol_buffers, k, row, lo, slice, size_n, residual_ptr,
         residual_stride_m, residual_stride_n, output_ptr, output_stride_m,
         output_stride_n);

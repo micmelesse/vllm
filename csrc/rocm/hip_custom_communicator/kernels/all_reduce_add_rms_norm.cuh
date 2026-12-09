@@ -4,10 +4,9 @@
 
 #include "common/dequantize.cuh"
 #include "common/load.cuh"
-#include "common/load_send.cuh"
 #include "common/quantize.cuh"
 #include "common/recv.cuh"
-#include "common/recv_add_store.cuh"
+#include "common/recv_reduce_copy.cuh"
 #include "common/recv_reduce_send.cuh"
 #include "common/reduce.cuh"
 #include "common/send.cuh"
@@ -274,7 +273,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // sync: the reduce-scatter (share w's tiles to rank w, this rank's from
   // every rank, summed) and the all-gather (the sums to every rank, share w's
   // tiles from rank w). Each lane group talks to one
-  // peer, w. An exact row's gather is recv_add_store, the residual added
+  // peer, w. An exact row's gather is recv_reduce_copy, the residual added
   // as each tile arrives, and the row is normalized from what was stored
   // (rms_norm_stored_row); an INT4 row is stored and then added and
   // normalized, a tile at a time.
@@ -341,9 +340,9 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
                                         max(end_w - lo, 0),
                                         int64_t{row} * n + w * slice + lo, k);
         } else {
-          load_send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                    PACK_BYTES>(protocol_buffers, k, row, lo, slice, n,
-                                input_ptr, input_stride_m, input_stride_n);
+          send<PROTOCOL, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+               PACK_BYTES>(protocol_buffers, k, row, lo, slice, n, input_ptr,
+                           input_stride_m, input_stride_n);
         }
       }
     sync<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE, PROTOCOL, ZERO_COPY>(
@@ -435,18 +434,19 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
                     WORLD, m, n, m, end_w, row, lo, 1);
       } else {
         // The gather, the add and the store in one pass over the tile
-        // (recv_add_store); the squares of what was stored stay in the
+        // (recv_reduce_copy); the squares of what was stored stay in the
         // block's threads until the row's last tile.
         DTYPE* const added_ptr = RESIDUAL ? residual_output_ptr : output_ptr;
         const int64_t added_stride_m =
             RESIDUAL ? residual_output_stride_m : output_stride_m;
         const int64_t added_stride_n =
             RESIDUAL ? residual_output_stride_n : output_stride_n;
-        row_squares += recv_add_store<PROTOCOL, RESIDUAL, DTYPE, WORLD, kTileN,
-                                      BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-            protocol_buffers, k, row, lo, slice, n, residual_ptr,
-            residual_stride_m, residual_stride_n, added_ptr, added_stride_m,
-            added_stride_n);
+        row_squares +=
+            recv_reduce_copy<PROTOCOL, RESIDUAL, DTYPE, WORLD, kTileN, BLOCK_X,
+                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+                protocol_buffers, k, row, lo, slice, n, residual_ptr,
+                residual_stride_m, residual_stride_n, added_ptr, added_stride_m,
+                added_stride_n);
         if (q % tiles_a_row == tiles_a_row - 1) {
           __syncthreads();
           rms_norm_stored_row<DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X, BLOCK_Y,
