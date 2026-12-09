@@ -89,7 +89,8 @@ struct Instance {
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
   // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
-  // a simple_pull exact two-shot, picked for a captured launch, not tuned.
+  // an exact two-shot (the plain one's simple_pull, a fused one's first
+  // shot), picked for a captured launch, not tuned.
   bool zero_copy;
   void* kernel;
 };
@@ -102,12 +103,12 @@ template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
     decltype(&all_reduce_add_rms_norm<AllReduceAddRmsNormKernelAlgorithm{},
                                       Protocol{}, false, false, T, W, 2, 1, 1,
-                                      64, 1, 64, 16, 1, false, false>);
+                                      64, 1, 64, 16, 1, false, false, false>);
 template <typename T, typename W>
 using AllReduceAddAttnResRmsNormKernel =
     decltype(&all_reduce_add_attn_res_rms_norm<
              AllReduceAddAttnResRmsNormAlgorithm{}, Protocol{}, false, T, 2, 1,
-             1, 1, 64, 1, 64, 16, 1, false, false>);
+             1, 1, 64, 1, 64, 16, 1, false, false, false>);
 
 #include "hip_custom_communicator_instances.inc"
 #include "hip_custom_communicator_builds.inc"

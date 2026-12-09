@@ -45,10 +45,11 @@ TEMPLATE_ARGS = {
     "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
     "all_reduce_add_rms_norm": "algorithm protocol residual quantize_int4 T W world "
     "tile_m "
-    "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail",
+    "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail zero_copy",
     "all_reduce_add_attn_res_rms_norm": "algorithm protocol quantize_int4 T world "
     "tile_m "
-    "tile_n tile_k block_x block_y wave_size pack_bytes waves_per_eu chunked tail",
+    "tile_n tile_k block_x block_y wave_size pack_bytes waves_per_eu chunked tail "
+    "zero_copy",
 }
 HEADERS = (
     "kernels/all_reduce.cuh",
@@ -240,15 +241,16 @@ def instances(build: Build) -> list[Instance]:
     plain = build.kernel == "all_reduce"
     tails = ((True, True), (False, True)) if int4 else ((False, int4),)
     residuals = (True, False) if "residual" in params else (False,)
-    # A simple_pull exact two-shot reads its peers' registered inputs where
-    # they are when captured (ZERO_COPY), so it has a zero-copy twin; the
+    # An exact two-shot reads its peers' registered inputs where they are
+    # when captured (ZERO_COPY), so it has a zero-copy twin: the plain one's
+    # simple_pull, and a fused one's first shot by either Simple protocol. The
     # host picks it, the table does not (nothing tuned differs).
     zero_copies = (
         (False, True)
-        if plain
-        and two_shot
-        and build.protocol == "simple_pull"
+        if two_shot
         and build.quantization == "exact"
+        and build.protocol
+        in (("simple_pull",) if plain else ("simple_push", "simple_pull"))
         else (False,)
     )
     out: list[Instance] = []

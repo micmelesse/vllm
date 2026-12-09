@@ -244,6 +244,21 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
 
   const bool tail = quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
+  // A captured exact two-shot's first shot is zero-copy, its build's
+  // ZERO_COPY twin: its input takes the next slot of the input tables
+  // (InputTables), which the launch reads and register_graph fills after the
+  // capture, and the peers read it there. An eager call has no registered
+  // input, so it copies it into the inbox.
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
+    return error_code(Error::hip_failed);
+  const bool zero_copy = capture == hipStreamCaptureStatusActive &&
+                         simple_two_shot && quantization == Quantization::exact;
+  InputTables& tables = s.input_tables;
+  if (zero_copy && tables.next_slot >= tables.slots)
+    return error_code(Error::tables_full);
+  const void* const* inputs_ptr_array =
+      zero_copy ? tables.device + tables.next_slot * s.world : nullptr;
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceAddAttnResRmsNormInstances)
@@ -256,7 +271,8 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
         i.dtype == dtype && i.weight_dtype == dtype && i.contiguous == false &&
         i.chunked == chunked && i.tail == tail &&
         i.quantize_int4 ==
-            (quantization == Quantization::int4 && pack == kPackBytes))
+            (quantization == Quantization::int4 && pack == kPackBytes) &&
+        i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return error_code(Error::not_built);
 
@@ -304,8 +320,15 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(s, protocol, grid_x, row_elems, e, pack,
                               quantization == Quantization::int4, chunk_size,
-                              nullptr, 0, 0, 0, 0);
+                              inputs_ptr_array, input_stride_m, input_stride_n,
+                              input_size_m, input_size_n);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
+  // The slot is the launch's from here: every rank records every zero-copy
+  // launch it captures, in order (InputTables).
+  if (zero_copy) {
+    tables.pending.push_back(input_ptr);
+    ++tables.next_slot;
+  }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
         reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T, W>>(kernel);
