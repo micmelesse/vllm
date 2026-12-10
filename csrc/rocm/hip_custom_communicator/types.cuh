@@ -30,8 +30,8 @@
 namespace hip_custom_communicator {
 
 // The modules below the host: their types and constants are the host's to name.
-using namespace kernels;
-using namespace kernels::primitives;
+using namespace kernels::primitives::types;
+using namespace kernels::primitives::constants;
 
 namespace Quantization {
 constexpr int exact = 0;
@@ -104,18 +104,21 @@ struct Instance {
 
 template <typename T, typename W>
 using AllReduceKernel =
-    decltype(&kernels::all_reduce<AllReduceAlgorithm{}, Protocol{}, false, T, 2,
-                                  1, 1, 64, 1, 64, 16, 1, false, false, false>);
+    decltype(&kernels::all_reduce::all_reduce<
+             kernels::all_reduce::Algorithm{}, Protocol{}, false, T, 2, 1, 1,
+             64, 1, 64, 16, 1, false, false, false>);
 template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
-    decltype(&kernels::all_reduce_add_rms_norm<
-             AllReduceAddRmsNormKernelAlgorithm{}, Protocol{}, false, false, T,
-             W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false>);
+    decltype(&kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<
+             kernels::all_reduce_add_rms_norm::Algorithm{}, Protocol{}, false,
+             false, T, W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false>);
 template <typename T, typename W>
 using AllReduceAddAttnResRmsNormKernel =
-    decltype(&kernels::all_reduce_add_attn_res_rms_norm<
-             AllReduceAddAttnResRmsNormAlgorithm{}, Protocol{}, false, T, 2, 1,
-             1, 1, 64, 1, 64, 16, 1, false, false, false>);
+    decltype(&kernels::all_reduce_add_attn_res_rms_norm::
+                 all_reduce_add_attn_res_rms_norm<
+                     kernels::all_reduce_add_attn_res_rms_norm::Algorithm{},
+                     Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
+                     false, false>);
 
 #include "hip_custom_communicator_instances.inc"
 #include "hip_custom_communicator_builds.inc"

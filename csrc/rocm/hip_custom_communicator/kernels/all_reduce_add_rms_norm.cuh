@@ -15,24 +15,33 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels {
+namespace hip_custom_communicator::kernels::all_reduce_add_rms_norm {
 
-using namespace primitives;
+using namespace primitives::types;
+using namespace primitives::constants;
+using primitives::add_rms_norm::add_rms_norm;
+using primitives::recv_copy::recv_copy;
+using primitives::recv_reduce_copy::recv_reduce_copy;
+using primitives::recv_reduce_send::recv_reduce_send;
+using primitives::send::send;
+using primitives::send_all::send_all;
 
-enum class AllReduceAddRmsNormKernelAlgorithm { one_shot, two_shot };
+enum class Algorithm { one_shot, two_shot };
 
 template <Protocol PROTOCOL, bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
           typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CHUNKED, bool TAIL>
-DINLINE void all_reduce_add_rms_norm_one_shot(
-    const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
-    int input_size_m, int input_size_n, const DTYPE* residual_ptr,
-    int64_t residual_stride_m, int64_t residual_stride_n,
-    const WEIGHT_DTYPE* weight_ptr, int64_t weight_stride_n, DTYPE* output_ptr,
-    int64_t output_stride_m, int64_t output_stride_n,
-    DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
-    int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
-    int chunk_size_m, float eps) {
+DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
+                      int64_t input_stride_n, int input_size_m,
+                      int input_size_n, const DTYPE* residual_ptr,
+                      int64_t residual_stride_m, int64_t residual_stride_n,
+                      const WEIGHT_DTYPE* weight_ptr, int64_t weight_stride_n,
+                      DTYPE* output_ptr, int64_t output_stride_m,
+                      int64_t output_stride_n, DTYPE* residual_output_ptr,
+                      int64_t residual_output_stride_m,
+                      int64_t residual_output_stride_n,
+                      ProtocolBuffers& protocol_buffers, int chunk_size_m,
+                      float eps) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "the Simple protocols' fused one-shot is exact, a row a tile");
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
@@ -55,17 +64,16 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
   (void)residual_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    primitives::send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
-                         BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
-        offset, count);
-    primitives::recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N,
-                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
-        offset, count);
+    send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+             WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
+                                    m, n, protocol_buffers, offset, count);
+    recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+                     WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m,
+                                            output_stride_n, m, n,
+                                            protocol_buffers, offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    primitives::add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N,
-                             BLOCK_X, WAVE_SIZE, PACK_BYTES>(
+    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
+                 WAVE_SIZE, PACK_BYTES>(
         offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
         residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
         residual_output_stride_m, eps);
@@ -76,7 +84,7 @@ template <Protocol PROTOCOL, bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
           typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CHUNKED, bool TAIL,
           bool ZERO_COPY>
-DINLINE void all_reduce_add_rms_norm_two_shot(
+DINLINE void two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, const DTYPE* residual_ptr,
     int64_t residual_stride_m, int64_t residual_stride_n,
@@ -116,32 +124,31 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   (void)residual_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    primitives::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         offset, count);
-    primitives::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
-                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false,
-                                 TAIL, ZERO_COPY>(m, n, protocol_buffers,
-                                                  inputs_buffer, offset, count);
-    primitives::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
-                          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
+    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+        m, n, protocol_buffers, inputs_buffer, offset, count);
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    primitives::add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N,
-                             BLOCK_X, WAVE_SIZE, PACK_BYTES>(
+    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
+                 WAVE_SIZE, PACK_BYTES>(
         offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
         residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
         residual_output_stride_m, eps);
   }
 }
 
-template <AllReduceAddRmsNormKernelAlgorithm ALGORITHM, Protocol PROTOCOL,
-          bool RESIDUAL, bool QUANTIZE_INT4, typename DTYPE,
-          typename WEIGHT_DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
-          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
-          bool CHUNKED, bool TAIL, bool ZERO_COPY>
+template <Algorithm ALGORITHM, Protocol PROTOCOL, bool RESIDUAL,
+          bool QUANTIZE_INT4, typename DTYPE, typename WEIGHT_DTYPE, int WORLD,
+          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          int PACK_BYTES, int WAVES_PER_EU, bool CHUNKED, bool TAIL,
+          bool ZERO_COPY>
 __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
     all_reduce_add_rms_norm(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -160,20 +167,19 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_rms_norm is simple_push or simple_pull");
-  if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::one_shot)
-    all_reduce_add_rms_norm_one_shot<
-        PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD, TILE_M,
-        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-        weight_stride_n, output_ptr, output_stride_m, output_stride_n,
-        residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
-        protocol_buffers, chunk_size_m, eps);
-  else if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::two_shot)
-    all_reduce_add_rms_norm_two_shot<PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE,
-                                     WEIGHT_DTYPE, WORLD, TILE_M, TILE_N,
-                                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                     CHUNKED, TAIL, ZERO_COPY>(
+  if constexpr (ALGORITHM == Algorithm::one_shot)
+    one_shot<PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD,
+             TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED,
+             TAIL>(input_ptr, input_stride_m, input_stride_n, input_size_m,
+                   input_size_n, residual_ptr, residual_stride_m,
+                   residual_stride_n, weight_ptr, weight_stride_n, output_ptr,
+                   output_stride_m, output_stride_n, residual_output_ptr,
+                   residual_output_stride_m, residual_output_stride_n,
+                   protocol_buffers, chunk_size_m, eps);
+  else if constexpr (ALGORITHM == Algorithm::two_shot)
+    two_shot<PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE, WEIGHT_DTYPE, WORLD,
+             TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED,
+             TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
         weight_stride_n, output_ptr, output_stride_m, output_stride_n,
@@ -181,4 +187,4 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         protocol_buffers, inputs_buffer, chunk_size_m, eps);
 }
 
-}  // namespace hip_custom_communicator::kernels
+}  // namespace hip_custom_communicator::kernels::all_reduce_add_rms_norm

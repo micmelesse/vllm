@@ -13,7 +13,10 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels::primitives {
+namespace hip_custom_communicator::kernels::primitives::add_rms_norm {
+
+using namespace types;
+using namespace constants;
 
 // THIS FILE'S OWN (nothing here is shared with another file).
 
@@ -22,7 +25,7 @@ namespace hip_custom_communicator::kernels::primitives {
 // its eight's, its row of sixteen's, then the row before's, then the half
 // before's. The wave's last lane then holds the whole sum, and every lane
 // reads it.
-DINLINE float add_rms_norm_wave_sum(float value) {
+DINLINE float wave_sum(float value) {
   float total = value;
   total = __builtin_bit_cast(
               float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
@@ -149,7 +152,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // THE BLOCK'S SUM: within each wave (lane to lane, then the wave's last
     // lane holds it), then across the waves through the block's shared
     // memory.
-    total = add_rms_norm_wave_sum(total);
+    total = wave_sum(total);
     if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = total;
     __syncthreads();
     total = partial[0];
@@ -304,4 +307,4 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
   }
 }
 
-}  // namespace hip_custom_communicator::kernels::primitives
+}  // namespace hip_custom_communicator::kernels::primitives::add_rms_norm

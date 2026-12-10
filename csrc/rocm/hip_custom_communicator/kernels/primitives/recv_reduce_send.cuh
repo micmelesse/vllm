@@ -13,7 +13,10 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels::primitives {
+namespace hip_custom_communicator::kernels::primitives::recv_reduce_send {
+
+using namespace types;
+using namespace constants;
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -23,7 +26,7 @@ namespace hip_custom_communicator::kernels::primitives {
 // this wait may already have posted the next phase (it cannot pass that
 // without this block's post), so either is here.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
+DINLINE void wait(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -36,7 +39,7 @@ DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps.ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
@@ -56,7 +59,7 @@ DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
          tid >= protocol_buffers.counters.size_peer))
-      report_error(__FILE__, __LINE__);
+      common::report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
         ((CountersTable)protocol_buffers.counters
@@ -74,7 +77,7 @@ DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -143,7 +146,7 @@ DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void recv_reduce_send_post(BUFFERS& protocol_buffers) {
+DINLINE void post(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -152,7 +155,7 @@ DINLINE void recv_reduce_send_post(BUFFERS& protocol_buffers) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
          self >= protocol_buffers.counters.size_peer))
-      report_error(__FILE__, __LINE__);
+      common::report_error(__FILE__, __LINE__);
     // Rank tid's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
     uint64_t counters_of_lane = 0;
@@ -197,10 +200,10 @@ DINLINE void recv_reduce_send_post(BUFFERS& protocol_buffers) {
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
-                                          SimplePushBuffers& protocol_buffers,
-                                          const InputsBuffer& inputs_buffer,
-                                          int offset, int count) {
+DINLINE void simple_push(int size_m, int size_n,
+                         SimplePushBuffers& protocol_buffers,
+                         const InputsBuffer& inputs_buffer, int offset,
+                         int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -229,7 +232,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -240,9 +243,9 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
 
-  recv_reduce_send_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
@@ -311,7 +314,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
          (CONTIGUOUS &&
           inputs_buffer.stride_m !=
               int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
-      report_error(__FILE__, __LINE__);
+      common::report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
@@ -356,7 +359,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -416,10 +419,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
               float first[kPackElems], second[kPackElems];
               const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                               got[writer][0][0][1]};
-              dequantize(first_pack[0], first_pack[1], first);
+              common::dequantize(first_pack[0], first_pack[1], first);
               const uint32_t second_pack[2] = {got[writer + 1][0][pack][0],
                                                got[writer + 1][0][0][1]};
-              dequantize(second_pack[0], second_pack[1], second);
+              common::dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
                 sum[0][pack][e] = __builtin_amdgcn_fdot2_f32_bf16(
@@ -435,7 +438,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
             float first[kPackElems];
             const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                             got[writer][0][0][1]};
-            dequantize(first_pack[0], first_pack[1], first);
+            common::dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
             for (int e = 0; e < kPackElems; ++e)
               sum[0][pack][e] +=
@@ -450,12 +453,12 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       uint32_t extreme = 0;
 #pragma unroll
       for (int g = 0; g < kInt4GroupPacks; ++g)
-        extreme = max(extreme, quantization_extreme(sum[0][g]));
-      const uint32_t scale_bits = quantization_scale(extreme);
+        extreme = max(extreme, common::quantization_extreme(sum[0][g]));
+      const uint32_t scale_bits = common::quantization_scale(extreme);
       uint32_t payload[kInt4GroupPacks];
 #pragma unroll
       for (int g = 0; g < kInt4GroupPacks; ++g)
-        payload[g] = quantize(sum[0][g], scale_bits);
+        payload[g] = common::quantize(sum[0][g], scale_bits);
 #pragma unroll
       for (int i = 0; i < WORLD; ++i) {
         // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -498,7 +501,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   } else {
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -543,7 +546,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
-          dequantize(got[p][0], got[p][1], parts[p]);
+          common::dequantize(got[p][0], got[p][1], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
@@ -579,12 +582,12 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
         uint32_t extreme = 0;
 #pragma unroll
         for (int g = 0; g < kInt4GroupPacks; ++g)
-          extreme = max(extreme, quantization_extreme(sum[0][g]));
-        const uint32_t scale_bits = quantization_scale(extreme);
+          extreme = max(extreme, common::quantization_extreme(sum[0][g]));
+        const uint32_t scale_bits = common::quantization_scale(extreme);
         uint32_t payload[kInt4GroupPacks];
 #pragma unroll
         for (int g = 0; g < kInt4GroupPacks; ++g)
-          payload[g] = quantize(sum[0][g], scale_bits);
+          payload[g] = common::quantize(sum[0][g], scale_bits);
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
           // row's values, its scale among the row's scales. TAIL: a last
@@ -734,7 +737,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   // one more to each peer's tail, a lane a peer. The next wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  recv_reduce_send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A simple_pull two-shot recv_reduce_send: the phase's wait, then each of the
@@ -749,10 +752,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
-                                          SimplePullBuffers& protocol_buffers,
-                                          const InputsBuffer& inputs_buffer,
-                                          int offset, int count) {
+DINLINE void simple_pull(int size_m, int size_n,
+                         SimplePullBuffers& protocol_buffers,
+                         const InputsBuffer& inputs_buffer, int offset,
+                         int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -781,7 +784,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -792,9 +795,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
 
-  recv_reduce_send_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts
   // (ZERO_COPY: before the launch, so no acquire is needed).
   if constexpr (!ZERO_COPY) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -833,7 +836,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
          (CONTIGUOUS &&
           inputs_buffer.stride_m !=
               int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
-      report_error(__FILE__, __LINE__);
+      common::report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
@@ -906,7 +909,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -969,10 +972,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
               float first[kPackElems], second[kPackElems];
               const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                               got[writer][0][0][1]};
-              dequantize(first_pack[0], first_pack[1], first);
+              common::dequantize(first_pack[0], first_pack[1], first);
               const uint32_t second_pack[2] = {got[writer + 1][0][pack][0],
                                                got[writer + 1][0][0][1]};
-              dequantize(second_pack[0], second_pack[1], second);
+              common::dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
                 sum[0][pack][e] = __builtin_amdgcn_fdot2_f32_bf16(
@@ -988,7 +991,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
             float first[kPackElems];
             const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                             got[writer][0][0][1]};
-            dequantize(first_pack[0], first_pack[1], first);
+            common::dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
             for (int e = 0; e < kPackElems; ++e)
               sum[0][pack][e] +=
@@ -1003,12 +1006,12 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       uint32_t extreme = 0;
 #pragma unroll
       for (int g = 0; g < kInt4GroupPacks; ++g)
-        extreme = max(extreme, quantization_extreme(sum[0][g]));
-      const uint32_t scale_bits = quantization_scale(extreme);
+        extreme = max(extreme, common::quantization_extreme(sum[0][g]));
+      const uint32_t scale_bits = common::quantization_scale(extreme);
       uint32_t payload[kInt4GroupPacks];
 #pragma unroll
       for (int g = 0; g < kInt4GroupPacks; ++g)
-        payload[g] = quantize(sum[0][g], scale_bits);
+        payload[g] = common::quantize(sum[0][g], scale_bits);
       // Stored once, at this rank's own slot (BROADCAST): every rank reads it
       // there.
       {
@@ -1048,7 +1051,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   } else {
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -1093,7 +1096,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
-          dequantize(got[p][0], got[p][1], parts[p]);
+          common::dequantize(got[p][0], got[p][1], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
@@ -1129,12 +1132,12 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
         uint32_t extreme = 0;
 #pragma unroll
         for (int g = 0; g < kInt4GroupPacks; ++g)
-          extreme = max(extreme, quantization_extreme(sum[0][g]));
-        const uint32_t scale_bits = quantization_scale(extreme);
+          extreme = max(extreme, common::quantization_extreme(sum[0][g]));
+        const uint32_t scale_bits = common::quantization_scale(extreme);
         uint32_t payload[kInt4GroupPacks];
 #pragma unroll
         for (int g = 0; g < kInt4GroupPacks; ++g)
-          payload[g] = quantize(sum[0][g], scale_bits);
+          payload[g] = common::quantize(sum[0][g], scale_bits);
         // Stored once, by the lanes whose w is this rank (BROADCAST).
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -1285,7 +1288,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   // one more to each peer's tail, a lane a peer. The next wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  recv_reduce_send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A Lamport two-shot recv_reduce_send: every rank's copy of this rank's part
@@ -1297,9 +1300,8 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
 // the signal: there is no wait and nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
-                                      LamportBuffers& protocol_buffers,
-                                      int offset, int count) {
+DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
+                     int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -1346,7 +1348,7 @@ DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps.ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
@@ -1375,7 +1377,7 @@ DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
   const int writer = y * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox.size_slot)
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   const int self = protocol_buffers.rank;
   const void* const inbox =
       __builtin_constant_p(protocol_buffers.inbox.ptr_array_size) &&
@@ -1407,7 +1409,7 @@ DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
           row_in + static_cast<int>(flags[i] % kLamportBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
           (row < 0 || row >= inbox_m || flags[i] == 0))
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
       const int n = tid % kThreadsN + p * kThreadsN;
       const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
       at[i][p] = static_cast<uint32_t>(row) * row_bytes +
@@ -1628,7 +1630,7 @@ DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
           row_in + static_cast<int>(sent_flags[i] % kLamportBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
           (row >= inbox_m || sent_flags[i] == 0))
-        report_error(__FILE__, __LINE__);
+        common::report_error(__FILE__, __LINE__);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
@@ -1663,7 +1665,7 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
                               const InputsBuffer& inputs_buffer, int offset,
                               int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    report_error(__FILE__, __LINE__);
+    common::report_error(__FILE__, __LINE__);
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_push ||
                     PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is a Simple protocol's");
@@ -1673,23 +1675,21 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
   static_assert(PROTOCOL != Protocol::lamport || !TAIL,
                 "a Lamport two-shot has no tail");
   if constexpr (PROTOCOL == Protocol::lamport)
-    recv_reduce_send_lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
-                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        size_m, size_n, protocol_buffers.lamport, offset, count);
+    lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+            PACK_BYTES>(size_m, size_n, protocol_buffers.lamport, offset,
+                        count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                 WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                 ZERO_COPY, QUANTIZE_INT4>(
+    simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers.simple_push, inputs_buffer, offset,
         count);
   else if constexpr (PROTOCOL == Protocol::simple_pull)
-    recv_reduce_send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                 WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                 ZERO_COPY, QUANTIZE_INT4>(
+    simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers.simple_pull, inputs_buffer, offset,
         count);
   else
     static_assert(false, "a protocol with no recv_reduce_send");
 }
 
-}  // namespace hip_custom_communicator::kernels::primitives
+}  // namespace hip_custom_communicator::kernels::primitives::recv_reduce_send

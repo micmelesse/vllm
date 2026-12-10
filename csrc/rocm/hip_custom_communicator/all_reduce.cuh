@@ -50,11 +50,11 @@ ErrorCode hip_custom_communicator_all_reduce(
                    static_cast<unsigned>(block_z));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  AllReduceAlgorithm algorithm;
+  kernels::all_reduce::Algorithm algorithm;
   if (algorithm_name == "one_shot")
-    algorithm = AllReduceAlgorithm::one_shot;
+    algorithm = kernels::all_reduce::Algorithm::one_shot;
   else if (algorithm_name == "two_shot")
-    algorithm = AllReduceAlgorithm::two_shot;
+    algorithm = kernels::all_reduce::Algorithm::two_shot;
   else
     return error_code(Error::no_such_kernel);
   Protocol protocol;
@@ -115,7 +115,7 @@ ErrorCode hip_custom_communicator_all_reduce(
 
   const int shared_memory_bytes = 0;
 
-  const bool two_shot = algorithm == AllReduceAlgorithm::two_shot;
+  const bool two_shot = algorithm == kernels::all_reduce::Algorithm::two_shot;
   const bool contiguous = two_shot && input_stride_m == n * input_stride_n &&
                           output_stride_m == n * output_stride_n;
   const bool tail = quantize_int4 &&

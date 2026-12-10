@@ -8,7 +8,7 @@
 
 #include "types.cuh"
 
-namespace hip_custom_communicator::kernels::primitives {
+namespace hip_custom_communicator::kernels::primitives::constants {
 
 // Lamport's sentinel: an inbox position holds it until its data arrives. It is
 // a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so
@@ -70,7 +70,8 @@ constexpr int kLineBytes = 16;
 constexpr int kLinePayloadBytes = kLineBytes / 2;
 
 // The status region's fields.
-constexpr int kStatusFields = static_cast<int>(StatusField::elapsed_high) + 1;
+constexpr int kStatusFields =
+    static_cast<int>(types::StatusField::elapsed_high) + 1;
 
 // A 16-bit type with 8 significand digits is bf16.
 template <typename U>
@@ -79,11 +80,12 @@ constexpr bool kBf16 = sizeof(U) == 2 && std::numeric_limits<U>::digits == 8;
 // The elements a thread packs per access in the one-shot's tile. An LL line is
 // half data, so exact LL packs no wider than a line's payload; Lamport's is all
 // data.
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
+template <types::Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE,
+          int PACK_BYTES>
 constexpr int kTilePackElems =
-    QUANTIZE_INT4 || PROTOCOL != Protocol::ll
-        ? traits<DTYPE, PACK_BYTES>::N
+    QUANTIZE_INT4 || PROTOCOL != types::Protocol::ll
+        ? types::traits<DTYPE, PACK_BYTES>::N
         : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
               static_cast<int>(sizeof(DTYPE));
 
-}  // namespace hip_custom_communicator::kernels::primitives
+}  // namespace hip_custom_communicator::kernels::primitives::constants

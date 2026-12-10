@@ -15,16 +15,23 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels {
+namespace hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm {
 
-using namespace primitives;
+using namespace primitives::types;
+using namespace primitives::constants;
+using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm;
+using primitives::recv_copy::recv_copy;
+using primitives::recv_reduce_copy::recv_reduce_copy;
+using primitives::recv_reduce_send::recv_reduce_send;
+using primitives::send::send;
+using primitives::send_all::send_all;
 
-enum class AllReduceAddAttnResRmsNormAlgorithm { one_shot, two_shot };
+enum class Algorithm { one_shot, two_shot };
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int TILE_K, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CHUNKED, bool TAIL>
-DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
+DINLINE void one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, int64_t prefix_stride_n, const DTYPE* blocks_ptr,
@@ -65,17 +72,16 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
   (void)block_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    primitives::send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
-                         BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
-        offset, count);
-    primitives::recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N,
-                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
-        offset, count);
+    send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+             WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
+                                    m, n, protocol_buffers, offset, count);
+    recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+                     WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m,
+                                            output_stride_n, m, n,
+                                            protocol_buffers, offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    primitives::add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X,
-                                      WAVE_SIZE, PACK_BYTES>(
+    add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X, WAVE_SIZE,
+                          PACK_BYTES>(
         offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -88,7 +94,7 @@ template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int TILE_K, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CHUNKED, bool TAIL,
           bool ZERO_COPY>
-DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
+DINLINE void two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, int64_t prefix_stride_n, const DTYPE* blocks_ptr,
@@ -138,21 +144,20 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   (void)block_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    primitives::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         offset, count);
-    primitives::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
-                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false,
-                                 TAIL, ZERO_COPY>(m, n, protocol_buffers,
-                                                  inputs_buffer, offset, count);
-    primitives::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
-                          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
+    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+        m, n, protocol_buffers, inputs_buffer, offset, count);
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    primitives::add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X,
-                                      WAVE_SIZE, PACK_BYTES>(
+    add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X, WAVE_SIZE,
+                          PACK_BYTES>(
         offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -161,9 +166,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   }
 }
 
-template <AllReduceAddAttnResRmsNormAlgorithm ALGORITHM, Protocol PROTOCOL,
-          bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
+template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
+          typename DTYPE, int WORLD, int TILE_M, int TILE_N, int TILE_K,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
           int WAVES_PER_EU, bool CHUNKED, bool TAIL, bool ZERO_COPY>
 __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm(
@@ -193,10 +198,9 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_attn_res_rms_norm is simple_push or simple_pull");
-  if constexpr (ALGORITHM == AllReduceAddAttnResRmsNormAlgorithm::one_shot)
-    all_reduce_add_attn_res_rms_norm_one_shot<
-        PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X,
-        BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
+  if constexpr (ALGORITHM == Algorithm::one_shot)
+    one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K,
+             BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
         blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
@@ -206,10 +210,9 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         output_stride_m, output_stride_n, block_output_ptr,
         block_output_stride_m, block_output_stride_n, protocol_buffers,
         chunk_size_m, num_blocks, eps, output_eps);
-  else if constexpr (ALGORITHM == AllReduceAddAttnResRmsNormAlgorithm::two_shot)
-    all_reduce_add_attn_res_rms_norm_two_shot<
-        PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X,
-        BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL, ZERO_COPY>(
+  else if constexpr (ALGORITHM == Algorithm::two_shot)
+    two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K,
+             BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
         blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
@@ -221,4 +224,5 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         inputs_buffer, chunk_size_m, num_blocks, eps, output_eps);
 }
 
-}  // namespace hip_custom_communicator::kernels
+}  // namespace
+   // hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm

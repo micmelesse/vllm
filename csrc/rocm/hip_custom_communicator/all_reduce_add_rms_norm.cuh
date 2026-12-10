@@ -62,11 +62,11 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   else
     return error_code(Error::no_such_protocol);
 
-  AllReduceAddRmsNormKernelAlgorithm algorithm{};
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm{};
   if (algorithm_name == "one_shot")
-    algorithm = AllReduceAddRmsNormKernelAlgorithm::one_shot;
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::one_shot;
   else if (algorithm_name == "two_shot")
-    algorithm = AllReduceAddRmsNormKernelAlgorithm::two_shot;
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::two_shot;
   else
     return error_code(Error::no_such_kernel);
   const void* input_ptr = input.data_ptr();
@@ -194,7 +194,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
     return error_code(Error::hip_failed);
   const bool zero_copy =
       capture == hipStreamCaptureStatusActive && !quantize_int4 &&
-      algorithm == AllReduceAddRmsNormKernelAlgorithm::two_shot &&
+      algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot &&
       (protocol == Protocol::simple_push || protocol == Protocol::simple_pull);
   InputTables& tables = s.input_tables;
   const int64_t slot = zero_copy ? free_slot(tables) : -1;
@@ -249,7 +249,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   // INT4, a group a lane). A step is as many pieces as a chunk has rows.
   const int64_t share_n = (tile_n + s.world - 1) / s.world;
   const int64_t row_elems =
-      algorithm == AllReduceAddRmsNormKernelAlgorithm::one_shot
+      algorithm == kernels::all_reduce_add_rms_norm::Algorithm::one_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
       : quantize_int4 ? block_x / s.world * kInt4Group
                       : (share_n + elems - 1) / elems * elems;

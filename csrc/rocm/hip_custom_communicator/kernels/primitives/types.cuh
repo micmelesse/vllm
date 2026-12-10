@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace hip_custom_communicator::kernels::primitives {
+namespace hip_custom_communicator::kernels::primitives::types {
 
 template <typename DTYPE, int VEC_SIZE>
 struct __align__(sizeof(DTYPE) * VEC_SIZE) vec {
@@ -245,4 +245,4 @@ struct InputsBuffer {
   int size_m, size_n;
 };
 
-}  // namespace hip_custom_communicator::kernels::primitives
+}  // namespace hip_custom_communicator::kernels::primitives::types

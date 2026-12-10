@@ -11,7 +11,10 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels::primitives {
+namespace hip_custom_communicator::kernels::primitives::common {
+
+using namespace types;
+using namespace constants;
 
 // A checked build's failed check reported: one line saying where (the file
 // and line of the check, the block and thread), from the wave's first active
@@ -156,4 +159,4 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
   }
 }
 
-}  // namespace hip_custom_communicator::kernels::primitives
+}  // namespace hip_custom_communicator::kernels::primitives::common

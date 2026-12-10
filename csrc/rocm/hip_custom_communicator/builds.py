@@ -29,17 +29,17 @@ CPP_TYPES = {"f16": "c10::Half", "bf16": "c10::BFloat16", "f32": "float"}
 SCALAR_TYPES = {"f16": "Half", "bf16": "BFloat16", "f32": "Float"}
 QUANTIZATIONS = {"exact": "Quantization::exact", "int4": "Quantization::int4"}
 PROTOCOLS = {
-    "simple": "Protocol::simple",
-    "ll": "Protocol::ll",
-    "lamport": "Protocol::lamport",
-    "simple_push": "Protocol::simple_push",
-    "simple_pull": "Protocol::simple_pull",
+    "simple": "kernels::primitives::types::Protocol::simple",
+    "ll": "kernels::primitives::types::Protocol::ll",
+    "lamport": "kernels::primitives::types::Protocol::lamport",
+    "simple_push": "kernels::primitives::types::Protocol::simple_push",
+    "simple_pull": "kernels::primitives::types::Protocol::simple_pull",
 }
-ALGORITHM_ENUMS = {
-    "all_reduce": "AllReduceAlgorithm",
-    "all_reduce_add_rms_norm": "AllReduceAddRmsNormKernelAlgorithm",
-    "all_reduce_add_attn_res_rms_norm": "AllReduceAddAttnResRmsNormAlgorithm",
-}
+KERNELS = (
+    "all_reduce",
+    "all_reduce_add_rms_norm",
+    "all_reduce_add_attn_res_rms_norm",
+)
 TEMPLATE_ARGS = {
     "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
     "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
@@ -107,7 +107,7 @@ class Instance:
     def template(self) -> str:
         b = self.build
         value = {
-            "algorithm": f"{ALGORITHM_ENUMS[b.kernel]}::{b.algorithm}",
+            "algorithm": f"kernels::{b.kernel}::Algorithm::{b.algorithm}",
             "protocol": PROTOCOLS[b.protocol],
             "quantize_int4": str(self.quantize_int4).lower(),
             "T": CPP_TYPES[self.dtype],
@@ -128,7 +128,7 @@ class Instance:
             "zero_copy": str(self.zero_copy).lower(),
         }
         args = ", ".join(value[a] for a in TEMPLATE_ARGS[b.kernel].split())
-        return f"{b.kernel}<{args}>"
+        return f"kernels::{b.kernel}::{b.kernel}<{args}>"
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,7 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
             kernel = config["kernel"]
-            if kernel not in ALGORITHM_ENUMS:
+            if kernel not in KERNELS:
                 raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
             for build in config_builds(config):
                 if (
@@ -317,24 +317,26 @@ def emit(generated: list[Generated], out: Path) -> None:
     ]
     # A kernel the table builds nothing of still has its (empty) table, for
     # the API's lookup.
-    for kernel in ALGORITHM_ENUMS:
+    for kernel in KERNELS:
         if not rows.get(kernel):
             name = (
                 "k" + "".join(w.capitalize() for w in kernel.split("_")) + "Instances"
             )
             tables.append(
-                f"inline const std::array<Instance<{ALGORITHM_ENUMS[kernel]}>, 0> "
+                f"inline const std::array<Instance<kernels::{kernel}::Algorithm>, 0> "
                 f"{name}{{}};"
             )
     for kernel, kernel_rows in rows.items():
         if not kernel_rows:
             continue
         name = "k" + "".join(w.capitalize() for w in kernel.split("_")) + "Instances"
-        tables.append(f"inline const Instance<{ALGORITHM_ENUMS[kernel]}> {name}[] = {{")
+        tables.append(
+            f"inline const Instance<kernels::{kernel}::Algorithm> {name}[] = {{"
+        )
         for i in kernel_rows:
             b = i.build
             tables.append(
-                f"    {{.algorithm = {ALGORITHM_ENUMS[kernel]}::{b.algorithm}, "
+                f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
                 f".protocol = {PROTOCOLS[b.protocol]}, "
                 f".block_x = {b.block_x}, .block_y = {b.block_y}, "
                 f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
@@ -350,7 +352,7 @@ def emit(generated: list[Generated], out: Path) -> None:
                 f".quantize_int4 = {str(i.quantize_int4).lower()}, "
                 f".residual = {str(i.residual).lower()}, "
                 f".zero_copy = {str(i.zero_copy).lower()},\n"
-                f"     .kernel = reinterpret_cast<void*>(&kernels::{i.template()})}},"
+                f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
             )
         tables += ["};", ""]
     write(out, "\n".join(tables))
@@ -370,7 +372,6 @@ def emit(generated: list[Generated], out: Path) -> None:
         + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
         + "}, \"builds.py's dtypes are not the host's\");",
         "",
-        "namespace kernels {",
     ]
     for build, compiled in files:
         body = [
@@ -381,12 +382,12 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
             *(f'#include "hip_custom_communicator/{h}"' for h in HEADERS),
             "",
-            "namespace hip_custom_communicator::kernels {",
+            "namespace hip_custom_communicator {",
             *(
                 f"template __global__ decltype({i.template()}) {i.template()};"
                 for i in compiled
             ),
-            "}  // namespace hip_custom_communicator::kernels",
+            "}  // namespace hip_custom_communicator",
             "",
         ]
         write(out_dir / build.file_name(), "\n".join(body))
@@ -394,7 +395,6 @@ def emit(generated: list[Generated], out: Path) -> None:
             f"extern template __global__ decltype({i.template()}) {i.template()};"
             for i in compiled
         ]
-    declared.append("}  // namespace kernels")
     write(out_dir / "hip_custom_communicator_instances.inc", "\n".join(declared) + "\n")
     write(
         out_dir / "hip_custom_communicator_instances.txt",

@@ -14,11 +14,17 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator::kernels {
+namespace hip_custom_communicator::kernels::all_reduce {
 
-using namespace primitives;
+using namespace primitives::types;
+using namespace primitives::constants;
+using primitives::recv_copy::recv_copy;
+using primitives::recv_reduce_copy::recv_reduce_copy;
+using primitives::recv_reduce_send::recv_reduce_send;
+using primitives::send::send;
+using primitives::send_all::send_all;
 
-enum class AllReduceAlgorithm {
+enum class Algorithm {
   one_shot,
   two_shot,
 };
@@ -26,13 +32,11 @@ enum class AllReduceAlgorithm {
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
-DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
-                                 int64_t input_stride_n, int input_size_m,
-                                 int input_size_n, DTYPE* output_ptr,
-                                 int64_t output_stride_m,
-                                 int64_t output_stride_n,
-                                 ProtocolBuffers& protocol_buffers,
-                                 int chunk_size_m) {
+DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
+                      int64_t input_stride_n, int input_size_m,
+                      int input_size_n, DTYPE* output_ptr,
+                      int64_t output_stride_m, int64_t output_stride_n,
+                      ProtocolBuffers& protocol_buffers, int chunk_size_m) {
   // THE CHUNKING. A step carries as many elements as the block's inbox slot
   // holds (its rows of kTileN; LL and Lamport: one row), or fewer so that
   // every block has a range. Block b takes ranges b, b + grid, ... of the
@@ -51,13 +55,12 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
-    primitives::send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         protocol_buffers, offset, count);
-    primitives::recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                 TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                 PACK_BYTES>(
+    recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, protocol_buffers, offset, count);
   }
@@ -66,14 +69,12 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
-DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
-                                 int64_t input_stride_n, int input_size_m,
-                                 int input_size_n, DTYPE* output_ptr,
-                                 int64_t output_stride_m,
-                                 int64_t output_stride_n,
-                                 ProtocolBuffers& protocol_buffers,
-                                 const InputsBuffer& inputs_buffer,
-                                 int chunk_size_m) {
+DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
+                      int64_t input_stride_n, int input_size_m,
+                      int input_size_n, DTYPE* output_ptr,
+                      int64_t output_stride_m, int64_t output_stride_n,
+                      ProtocolBuffers& protocol_buffers,
+                      const InputsBuffer& inputs_buffer, int chunk_size_m) {
   static_assert(PROTOCOL != Protocol::ll, "LL has no two-shot");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
   // THE CHUNKING. A step carries one part a peer: as many elements as the
@@ -98,25 +99,22 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
-    primitives::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        protocol_buffers, offset, count);
+    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                     ZERO_COPY>(input_ptr, input_stride_m, input_stride_n,
-                                input_size_m, input_size_n, protocol_buffers,
-                                offset, count);
-    primitives::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
-                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                 CONTIGUOUS, TAIL, ZERO_COPY>(
-        input_size_m, input_size_n, protocol_buffers, inputs_buffer, offset,
-        count);
-    primitives::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
-                          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
-                          TAIL>(output_ptr, output_stride_m, output_stride_n,
-                                input_size_m, input_size_n, protocol_buffers,
-                                offset, count);
+                     ZERO_COPY>(input_size_m, input_size_n, protocol_buffers,
+                                inputs_buffer, offset, count);
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+        output_ptr, output_stride_m, output_stride_n, input_size_m,
+        input_size_n, protocol_buffers, offset, count);
   }
 }
 
-template <AllReduceAlgorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
+template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
           typename DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
           bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
@@ -130,22 +128,20 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
   // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
   // two-shot's reduce-scatter's source; a one-shot would need a wait before it
   // returns, so it has none yet.
-  static_assert(!ZERO_COPY || ALGORITHM == AllReduceAlgorithm::two_shot,
+  static_assert(!ZERO_COPY || ALGORITHM == Algorithm::two_shot,
                 "zero-copy is the two-shot's");
-  if constexpr (ALGORITHM == AllReduceAlgorithm::one_shot)
-    all_reduce_one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
-                        TAIL>(input_ptr, input_stride_m, input_stride_n,
-                              input_size_m, input_size_n, output_ptr,
-                              output_stride_m, output_stride_n,
-                              protocol_buffers, chunk_size_m);
-  else if constexpr (ALGORITHM == AllReduceAlgorithm::two_shot)
-    all_reduce_two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
-                        TAIL, ZERO_COPY>(
+  if constexpr (ALGORITHM == Algorithm::one_shot)
+    one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        output_ptr, output_stride_m, output_stride_n, protocol_buffers,
+        chunk_size_m);
+  else if constexpr (ALGORITHM == Algorithm::two_shot)
+    two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, protocol_buffers,
         inputs_buffer, chunk_size_m);
 }
 
-}  // namespace hip_custom_communicator::kernels
+}  // namespace hip_custom_communicator::kernels::all_reduce
