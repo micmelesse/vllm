@@ -83,7 +83,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                 fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
             const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
 
-            const auto word = [](const float (&v)[P], float inverse) {
+            const auto word = [&](const float (&v)[P], float inverse) {
               constexpr float kLowest = 12582912.0f;
               constexpr float kBias = -LOWEST;
               constexpr float kLevels = HIGHEST - LOWEST;
@@ -442,7 +442,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                   fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
               const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
 
-              const auto word = [](const float (&v)[P], float inverse) {
+              const auto word = [&](const float (&v)[P], float inverse) {
                 constexpr float kLowest = 12582912.0f;
                 constexpr float kBias = -LOWEST;
                 constexpr float kLevels = HIGHEST - LOWEST;

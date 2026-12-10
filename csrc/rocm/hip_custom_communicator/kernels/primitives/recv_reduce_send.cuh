@@ -211,7 +211,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                 fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
             const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
 
-            const auto word = [](const float (&v)[P], float inverse) {
+            const auto word = [&](const float (&v)[P], float inverse) {
               constexpr float kLowest = 12582912.0f;
               constexpr float kBias = -LOWEST;
               constexpr float kLevels = HIGHEST - LOWEST;
@@ -859,7 +859,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                 fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
             const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
 
-            const auto word = [](const float (&v)[P], float inverse) {
+            const auto word = [&](const float (&v)[P], float inverse) {
               constexpr float kLowest = 12582912.0f;
               constexpr float kBias = -LOWEST;
               constexpr float kLevels = HIGHEST - LOWEST;
