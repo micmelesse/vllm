@@ -370,10 +370,10 @@ DINLINE void simple_push(int size_m, int size_n,
               float first[kPackElems], second[kPackElems];
               const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                               got[writer][0][0][1]};
-              dequantize(first_pack, first);
+              dequantize(first_pack[0], first_pack[1], first);
               const uint32_t second_pack[2] = {got[writer + 1][0][pack][0],
                                                got[writer + 1][0][0][1]};
-              dequantize(second_pack, second);
+              dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
                 sum[0][pack][e] = __builtin_amdgcn_fdot2_f32_bf16(
@@ -389,7 +389,7 @@ DINLINE void simple_push(int size_m, int size_n,
             float first[kPackElems];
             const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                             got[writer][0][0][1]};
-            dequantize(first_pack, first);
+            dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
             for (int e = 0; e < kPackElems; ++e)
               sum[0][pack][e] +=
@@ -400,19 +400,16 @@ DINLINE void simple_push(int size_m, int size_n,
           }
         }
       }
-      uint32_t payload[1][kInt4GroupPacks][2];
-      {
-        uint32_t key = 0;
+      // The group's range, its scale, then each pack's word.
+      uint32_t extreme = 0;
 #pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          key = max(key, quantize_extreme(sum[0][g]));
-        const uint32_t scale_bits = quantize_scale(key);
+      for (int g = 0; g < kInt4GroupPacks; ++g)
+        extreme = max(extreme, quantization_extreme(sum[0][g]));
+      const uint32_t scale_bits = quantization_scale(extreme);
+      uint32_t payload[kInt4GroupPacks];
 #pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g) {
-          payload[0][g][0] = quantize(sum[0][g], scale_bits);
-          payload[0][g][1] = scale_bits;
-        }
-      }
+      for (int g = 0; g < kInt4GroupPacks; ++g)
+        payload[g] = quantize(sum[0][g], scale_bits);
 #pragma unroll
       for (int i = 0; i < WORLD; ++i) {
         // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -438,19 +435,17 @@ DINLINE void simple_push(int size_m, int size_n,
                                group_at * kInt4GroupPacks;
           if (!TAIL || words_in >= kInt4GroupPacks) {
             *(global_u32x4*)(group_values + value_at) =
-                u32x4{(payload[0])[0][0], (payload[0])[1][0],
-                      (payload[0])[2][0], (payload[0])[3][0]};
+                u32x4{payload[0], payload[1], payload[2], payload[3]};
           } else {
 #pragma unroll
             for (int word = 0; word < kInt4GroupPacks; ++word)
               if (word < words_in)
                 *(global_u32*)(group_values + value_at +
-                               word * kInt4WordBytes) = (payload[0])[word][0];
+                               word * kInt4WordBytes) = payload[word];
           }
           *(global_f16*)(group_region + scales_offset +
                          group_row / kInt4Group * kInt4ScaleBytes + scale_at) =
-              __builtin_bit_cast(__fp16,
-                                 static_cast<uint16_t>((payload[0])[0][1]));
+              __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
         }
       }
     }
@@ -501,7 +496,8 @@ DINLINE void simple_push(int size_m, int size_n,
         }
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize(got[p][0], got[p][1], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
@@ -533,19 +529,16 @@ DINLINE void simple_push(int size_m, int size_n,
           }
           __syncthreads();
         }
-        uint32_t payload[1][kInt4GroupPacks][2];
-        {
-          uint32_t key = 0;
+        // The group's range, its scale, then each pack's word.
+        uint32_t extreme = 0;
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            key = max(key, quantize_extreme(sum[0][g]));
-          const uint32_t scale_bits = quantize_scale(key);
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          extreme = max(extreme, quantization_extreme(sum[0][g]));
+        const uint32_t scale_bits = quantization_scale(extreme);
+        uint32_t payload[kInt4GroupPacks];
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g) {
-            payload[0][g][0] = quantize(sum[0][g], scale_bits);
-            payload[0][g][1] = scale_bits;
-          }
-        }
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          payload[g] = quantize(sum[0][g], scale_bits);
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
           // row's values, its scale among the row's scales. TAIL: a last
@@ -567,20 +560,18 @@ DINLINE void simple_push(int size_m, int size_n,
                                  group_at * kInt4GroupPacks;
             if (!TAIL || words_in >= kInt4GroupPacks) {
               *(global_u32x4*)(group_values + value_at) =
-                  u32x4{(payload[0])[0][0], (payload[0])[1][0],
-                        (payload[0])[2][0], (payload[0])[3][0]};
+                  u32x4{payload[0], payload[1], payload[2], payload[3]};
             } else {
 #pragma unroll
               for (int word = 0; word < kInt4GroupPacks; ++word)
                 if (word < words_in)
                   *(global_u32*)(group_values + value_at +
-                                 word * kInt4WordBytes) = (payload[0])[word][0];
+                                 word * kInt4WordBytes) = payload[word];
             }
             *(global_f16*)(group_region + scales_offset +
                            group_row / kInt4Group * kInt4ScaleBytes +
                            scale_at) =
-                __builtin_bit_cast(__fp16,
-                                   static_cast<uint16_t>((payload[0])[0][1]));
+                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
           }
         }
       } else {
@@ -1087,10 +1078,10 @@ DINLINE void simple_pull(int size_m, int size_n,
               float first[kPackElems], second[kPackElems];
               const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                               got[writer][0][0][1]};
-              dequantize(first_pack, first);
+              dequantize(first_pack[0], first_pack[1], first);
               const uint32_t second_pack[2] = {got[writer + 1][0][pack][0],
                                                got[writer + 1][0][0][1]};
-              dequantize(second_pack, second);
+              dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
                 sum[0][pack][e] = __builtin_amdgcn_fdot2_f32_bf16(
@@ -1106,7 +1097,7 @@ DINLINE void simple_pull(int size_m, int size_n,
             float first[kPackElems];
             const uint32_t first_pack[2] = {got[writer][0][pack][0],
                                             got[writer][0][0][1]};
-            dequantize(first_pack, first);
+            dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
             for (int e = 0; e < kPackElems; ++e)
               sum[0][pack][e] +=
@@ -1117,19 +1108,16 @@ DINLINE void simple_pull(int size_m, int size_n,
           }
         }
       }
-      uint32_t payload[1][kInt4GroupPacks][2];
-      {
-        uint32_t key = 0;
+      // The group's range, its scale, then each pack's word.
+      uint32_t extreme = 0;
 #pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          key = max(key, quantize_extreme(sum[0][g]));
-        const uint32_t scale_bits = quantize_scale(key);
+      for (int g = 0; g < kInt4GroupPacks; ++g)
+        extreme = max(extreme, quantization_extreme(sum[0][g]));
+      const uint32_t scale_bits = quantization_scale(extreme);
+      uint32_t payload[kInt4GroupPacks];
 #pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g) {
-          payload[0][g][0] = quantize(sum[0][g], scale_bits);
-          payload[0][g][1] = scale_bits;
-        }
-      }
+      for (int g = 0; g < kInt4GroupPacks; ++g)
+        payload[g] = quantize(sum[0][g], scale_bits);
       // Stored once, at this rank's own slot (BROADCAST): every rank reads it
       // there.
       {
@@ -1152,19 +1140,17 @@ DINLINE void simple_pull(int size_m, int size_n,
                                group_at * kInt4GroupPacks;
           if (!TAIL || words_in >= kInt4GroupPacks) {
             *(global_u32x4*)(group_values + value_at) =
-                u32x4{(payload[0])[0][0], (payload[0])[1][0],
-                      (payload[0])[2][0], (payload[0])[3][0]};
+                u32x4{payload[0], payload[1], payload[2], payload[3]};
           } else {
 #pragma unroll
             for (int word = 0; word < kInt4GroupPacks; ++word)
               if (word < words_in)
                 *(global_u32*)(group_values + value_at +
-                               word * kInt4WordBytes) = (payload[0])[word][0];
+                               word * kInt4WordBytes) = payload[word];
           }
           *(global_f16*)(group_region + scales_offset +
                          group_row / kInt4Group * kInt4ScaleBytes + scale_at) =
-              __builtin_bit_cast(__fp16,
-                                 static_cast<uint16_t>((payload[0])[0][1]));
+              __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
         }
       }
     }
@@ -1215,7 +1201,8 @@ DINLINE void simple_pull(int size_m, int size_n,
         }
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize(got[p][0], got[p][1], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
@@ -1247,19 +1234,16 @@ DINLINE void simple_pull(int size_m, int size_n,
           }
           __syncthreads();
         }
-        uint32_t payload[1][kInt4GroupPacks][2];
-        {
-          uint32_t key = 0;
+        // The group's range, its scale, then each pack's word.
+        uint32_t extreme = 0;
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            key = max(key, quantize_extreme(sum[0][g]));
-          const uint32_t scale_bits = quantize_scale(key);
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          extreme = max(extreme, quantization_extreme(sum[0][g]));
+        const uint32_t scale_bits = quantization_scale(extreme);
+        uint32_t payload[kInt4GroupPacks];
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g) {
-            payload[0][g][0] = quantize(sum[0][g], scale_bits);
-            payload[0][g][1] = scale_bits;
-          }
-        }
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          payload[g] = quantize(sum[0][g], scale_bits);
         // Stored once, by the lanes whose w is this rank (BROADCAST).
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -1282,20 +1266,18 @@ DINLINE void simple_pull(int size_m, int size_n,
                                  group_at * kInt4GroupPacks;
             if (!TAIL || words_in >= kInt4GroupPacks) {
               *(global_u32x4*)(group_values + value_at) =
-                  u32x4{(payload[0])[0][0], (payload[0])[1][0],
-                        (payload[0])[2][0], (payload[0])[3][0]};
+                  u32x4{payload[0], payload[1], payload[2], payload[3]};
             } else {
 #pragma unroll
               for (int word = 0; word < kInt4GroupPacks; ++word)
                 if (word < words_in)
                   *(global_u32*)(group_values + value_at +
-                                 word * kInt4WordBytes) = (payload[0])[word][0];
+                                 word * kInt4WordBytes) = payload[word];
             }
             *(global_f16*)(group_region + scales_offset +
                            group_row / kInt4Group * kInt4ScaleBytes +
                            scale_at) =
-                __builtin_bit_cast(__fp16,
-                                   static_cast<uint16_t>((payload[0])[0][1]));
+                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
           }
         }
       } else {

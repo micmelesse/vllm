@@ -218,19 +218,16 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
         }
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
-        uint32_t encoded[1][kInt4GroupPacks][2];
-        {
-          uint32_t key = 0;
+        // The group's range, its scale, then each pack's word.
+        uint32_t extreme = 0;
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            key = max(key, quantize_extreme(part[0][g]));
-          const uint32_t scale_bits = quantize_scale(key);
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          extreme = max(extreme, quantization_extreme(part[0][g]));
+        const uint32_t scale_bits = quantization_scale(extreme);
+        uint32_t encoded[kInt4GroupPacks];
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g) {
-            encoded[0][g][0] = quantize(part[0][g], scale_bits);
-            encoded[0][g][1] = scale_bits;
-          }
-        }
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          encoded[g] = quantize(part[0][g], scale_bits);
         // The group stored, if the piece has it: its words among the row's
         // values, its scale among the row's scales. TAIL: a last group cut
         // short stores its words alone.
@@ -251,17 +248,16 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
               cols / (kInt4Group / kInt4GroupPacks) - lane * kInt4GroupPacks;
           if (!TAIL || words_in >= kInt4GroupPacks) {
             *(global_u32x4*)(values + value_at) =
-                u32x4{encoded[0][0][0], encoded[0][1][0], encoded[0][2][0],
-                      encoded[0][3][0]};
+                u32x4{encoded[0], encoded[1], encoded[2], encoded[3]};
           } else {
 #pragma unroll
             for (int word = 0; word < kInt4GroupPacks; ++word)
               if (word < words_in)
                 *(global_u32*)(values + value_at + word * kInt4WordBytes) =
-                    encoded[0][word][0];
+                    encoded[word];
           }
-          *(global_f16*)(scales + scale_at) = __builtin_bit_cast(
-              __fp16, static_cast<uint16_t>(encoded[0][0][1]));
+          *(global_f16*)(scales + scale_at) =
+              __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
         }
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
@@ -527,19 +523,16 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         }
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
-        uint32_t encoded[1][kInt4GroupPacks][2];
-        {
-          uint32_t key = 0;
+        // The group's range, its scale, then each pack's word.
+        uint32_t extreme = 0;
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            key = max(key, quantize_extreme(part[0][g]));
-          const uint32_t scale_bits = quantize_scale(key);
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          extreme = max(extreme, quantization_extreme(part[0][g]));
+        const uint32_t scale_bits = quantization_scale(extreme);
+        uint32_t encoded[kInt4GroupPacks];
 #pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g) {
-            encoded[0][g][0] = quantize(part[0][g], scale_bits);
-            encoded[0][g][1] = scale_bits;
-          }
-        }
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          encoded[g] = quantize(part[0][g], scale_bits);
         // The group stored, if the piece has it: its words among the row's
         // values, its scale among the row's scales. TAIL: a last group cut
         // short stores its words alone.
@@ -560,17 +553,16 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
               cols / (kInt4Group / kInt4GroupPacks) - lane * kInt4GroupPacks;
           if (!TAIL || words_in >= kInt4GroupPacks) {
             *(global_u32x4*)(values + value_at) =
-                u32x4{encoded[0][0][0], encoded[0][1][0], encoded[0][2][0],
-                      encoded[0][3][0]};
+                u32x4{encoded[0], encoded[1], encoded[2], encoded[3]};
           } else {
 #pragma unroll
             for (int word = 0; word < kInt4GroupPacks; ++word)
               if (word < words_in)
                 *(global_u32*)(values + value_at + word * kInt4WordBytes) =
-                    encoded[0][word][0];
+                    encoded[word];
           }
-          *(global_f16*)(scales + scale_at) = __builtin_bit_cast(
-              __fp16, static_cast<uint16_t>(encoded[0][0][1]));
+          *(global_f16*)(scales + scale_at) =
+              __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
         }
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};

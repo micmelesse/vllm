@@ -289,7 +289,7 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
           // decoded the wrong word.
           __builtin_memcpy(line, &got[c][i][p][0], sizeof(line));
           const uint32_t encoded[2] = {line[0], line[2]};
-          dequantize(encoded, into[c][i][p]);
+          dequantize(encoded[0], encoded[1], into[c][i][p]);
         } else {
           uint32_t words[2 * kLines];
 #pragma unroll

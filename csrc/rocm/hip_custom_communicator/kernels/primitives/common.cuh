@@ -35,7 +35,7 @@ namespace hip_custom_communicator::internal {
 // kept, as a key. Of two keys the greater is the greater magnitude's, so a
 // group's is the max of its packs' keys, wherever they lie.
 template <typename T, int P>
-DINLINE uint32_t quantize_extreme(const T (&pack)[P]) {
+DINLINE uint32_t quantization_extreme(const T (&pack)[P]) {
   uint32_t key = 0;
 #pragma unroll
   for (int j = 0; j < P; ++j) {
@@ -48,7 +48,7 @@ DINLINE uint32_t quantize_extreme(const T (&pack)[P]) {
 
 // INT4, a group's scale (its fp16 bits) from its extreme's key. The signed
 // extreme lands on the lowest level, so it is never clipped.
-DINLINE uint32_t quantize_scale(uint32_t key) {
+DINLINE uint32_t quantization_scale(uint32_t key) {
   const float extreme = __builtin_bit_cast(float, (key >> 1) | (key << 31));
   return __builtin_bit_cast(
       uint16_t,
@@ -91,15 +91,13 @@ DINLINE uint32_t quantize(const T (&pack)[P], uint32_t scale_bits) {
       __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u), 0x05040100u);
 }
 
-// INT4 decode: a word of 8 values and its group's fp16 scale
-// to a pack.
+// INT4 decode: a word of 8 values and its group's scale to a pack.
 template <typename U, int P>
-DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
-  const uint32_t word = encoded[0];
+DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
   const float scale = static_cast<float>(
-      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits)));
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+      ((scale_bits >> 16) != 0 || !__builtin_isfinite(scale)))
     report_error(__FILE__, __LINE__);
   static_assert(P == 8, "a word is 8 values");
   static_assert(std::is_same_v<U, float> || sizeof(U) == 2,

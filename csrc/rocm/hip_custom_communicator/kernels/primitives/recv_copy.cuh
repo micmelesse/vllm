@@ -272,7 +272,8 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       }
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
+      for (int p = 0; p < kInt4GroupPacks; ++p)
+        dequantize(words[p][0], words[p][1], out[0][p]);
       {
         // This thread's group of the piece (kInt4GroupPacks packs), written
         // where part w lies in the tensor, row-major. A group past the part's
@@ -646,7 +647,8 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       }
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
+      for (int p = 0; p < kInt4GroupPacks; ++p)
+        dequantize(words[p][0], words[p][1], out[0][p]);
       {
         // This thread's group of the piece (kInt4GroupPacks packs), written
         // where part w lies in the tensor, row-major. A group past the part's

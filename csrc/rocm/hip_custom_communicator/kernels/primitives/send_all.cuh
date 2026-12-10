@@ -79,21 +79,23 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   }
   asm volatile("" ::: "memory");
   __builtin_amdgcn_sched_barrier(0);
-  [[maybe_unused]] uint32_t payload[kRows][kPacks][2];
+  [[maybe_unused]] uint32_t payload[kRows][kPacks], scales[kRows][kPacks];
   if constexpr (QUANTIZE_INT4) {
 #pragma unroll
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         // The group is this pack and its three neighbours': four lanes.
-        uint32_t key = quantize_extreme(mine[i][p]);
-        key = max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                           static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
-        key = max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                           static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
-        const uint32_t scale_bits = quantize_scale(key);
-        payload[i][p][0] = quantize(mine[i][p], scale_bits);
-        payload[i][p][1] = scale_bits;
+        uint32_t extreme = quantization_extreme(mine[i][p]);
+        extreme = max(extreme,
+                      static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                          static_cast<int>(extreme), 0xb1, 0xf, 0xf, false)));
+        extreme = max(extreme,
+                      static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                          static_cast<int>(extreme), 0x4e, 0xf, 0xf, false)));
+        const uint32_t scale_bits = quantization_scale(extreme);
+        payload[i][p] = quantize(mine[i][p], scale_bits);
+        scales[i][p] = scale_bits;
       }
   }
 
@@ -176,8 +178,8 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
         if (col >= cols / kPackElems) continue;
         uint32_t words[2 * kLines] = {};
         if constexpr (QUANTIZE_INT4) {
-          words[0] = payload[i][p][0];
-          words[1] = payload[i][p][1];
+          words[0] = payload[i][p];
+          words[1] = scales[i][p];
         } else {
           __builtin_memcpy(words, mine[i][p], sizeof(V));
         }
