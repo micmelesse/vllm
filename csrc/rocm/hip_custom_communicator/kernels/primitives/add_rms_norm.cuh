@@ -6,8 +6,8 @@
 // communication (send, recv_reduce_send, recv_copy) has put the rows' sums in
 // the output. Nothing here knows a protocol or an inbox.
 
-#include "primitives/constants.cuh"
-#include "primitives/types.cuh"
+#include "constants.cuh"
+#include "types.cuh"
 
 #ifndef DINLINE
   #define DINLINE __device__ __forceinline__
