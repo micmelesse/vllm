@@ -183,6 +183,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, ProtocolBuffers protocol_buffers,
         int num_blocks, float eps, float output_eps) {
+  if (true) return;
   // The ranks meet inside the primitives (primitives/), which wait and post
   // as a Simple protocol does: simple_push or simple_pull.
   static_assert(

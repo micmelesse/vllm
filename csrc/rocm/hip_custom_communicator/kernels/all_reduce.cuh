@@ -122,6 +122,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
                DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                int64_t output_stride_n, int output_size_m, int output_size_n,
                ProtocolBuffers protocol_buffers) {
+  if (true) return;
   // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
   // two-shot's reduce-scatter's source; a one-shot would need a wait before it
   // returns, so it has none yet.
