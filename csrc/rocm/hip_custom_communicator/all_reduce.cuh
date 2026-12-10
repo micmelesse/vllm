@@ -76,6 +76,10 @@ ErrorCode hip_custom_communicator_all_reduce(
       grid_x > s.symmetric.max_blocks)
     return error_code(Error::launch_out_of_range);
   if (tile_m < 1 || tile_n < 1) return error_code(Error::field_not_positive);
+  // A block's rows of threads share the peers evenly (the one-shot on LL and
+  // Lamport): a kernel is built for the worlds its rows divide, and no other.
+  if (block_y > 0 && s.world % block_y != 0)
+    return error_code(Error::block_rows_do_not_divide_world);
 
   if (pack_bytes < 2 || pack_bytes > kPackBytes ||
       (pack_bytes & (pack_bytes - 1)) != 0)

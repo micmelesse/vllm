@@ -83,6 +83,7 @@ enum class Error : int {
   peers_not_opened = 41,
   no_such_protocol = 42,
   graph_unknown = 43,
+  block_rows_do_not_divide_world = 44,
 };
 
 template <typename ALGORITHM>

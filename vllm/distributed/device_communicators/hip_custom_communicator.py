@@ -171,6 +171,7 @@ class Error(IntEnum):
     peers_not_opened = 41
     no_such_protocol = 42
     graph_unknown = 43
+    block_rows_do_not_divide_world = 44
 
     no_problem_size = 100
     no_tuned_table = 101
