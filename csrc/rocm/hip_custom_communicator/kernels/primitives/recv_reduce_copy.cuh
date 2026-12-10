@@ -911,13 +911,15 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
         sum[0][p][j] = static_cast<DTYPE>(acc);
       }
     // This thread's packs of the piece, written where the range lies in the
-    // tensor, row-major; a pack past the range's end is not written.
+    // tensor, row-major; a pack past the piece's end is not written (a block
+    // wider than the piece has threads with none: the next piece is not
+    // theirs).
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = tile * kTileN / kPackElems +
-                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
-      if (n >= count / kPackElems) continue;
+      const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      if (col >= cols / kPackElems) continue;
+      const int n = tile * kTileN / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       DTYPE* at = output_ptr + e * output_stride_n;
       if (output_stride_m != int64_t{size_n} * output_stride_n) {
@@ -1025,13 +1027,15 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
         sum[0][p][j] = static_cast<DTYPE>(acc);
       }
     // This thread's packs of the piece, written where the range lies in the
-    // tensor, row-major; a pack past the range's end is not written.
+    // tensor, row-major; a pack past the piece's end is not written (a block
+    // wider than the piece has threads with none: the next piece is not
+    // theirs).
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = tile * kTileN / kPackElems +
-                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
-      if (n >= count / kPackElems) continue;
+      const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      if (col >= cols / kPackElems) continue;
+      const int n = tile * kTileN / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       DTYPE* at = output_ptr + e * output_stride_n;
       if (output_stride_m != int64_t{size_n} * output_stride_n) {
