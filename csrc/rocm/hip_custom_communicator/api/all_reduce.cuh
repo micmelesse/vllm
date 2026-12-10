@@ -156,14 +156,15 @@ ErrorCode hip_custom_communicator_all_reduce(
   InputTables& tables = s.input_tables;
   const int64_t slot = zero_copy ? free_slot(tables) : -1;
   if (zero_copy && slot < 0) return error_code(Error::tables_full);
-  const void* const* inputs_ptr_array =
-      zero_copy ? tables.device + slot * s.world : nullptr;
+  const InputsBuffers inputs_buffers =
+      zero_copy ? registered_inputs_buffers(s, tables.device + slot * s.world,
+                                            input_stride_m, input_stride_n,
+                                            input_size_m, input_size_n)
+                : copied_inputs_buffers();
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(
           s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
-          layout_row_elems, e, pack_bytes, quantize_int4, chunk_size,
-          inputs_ptr_array, input_stride_m, input_stride_n, input_size_m,
-          input_size_n);
+          layout_row_elems, e, pack_bytes, quantize_int4, chunk_size);
   if (!protocol_buffers) return error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 
@@ -213,7 +214,7 @@ ErrorCode hip_custom_communicator_all_reduce(
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
         static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
-        *protocol_buffers);
+        *protocol_buffers, inputs_buffers);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16, c10::BFloat16>();

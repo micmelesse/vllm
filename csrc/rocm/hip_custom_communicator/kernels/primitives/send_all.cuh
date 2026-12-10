@@ -18,8 +18,8 @@ namespace hip_custom_communicator {
 namespace internal::send_all {
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
-DINLINE void post(ProtocolBuffers& protocol_buffers) {
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
+DINLINE void post(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -80,7 +80,7 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
                 int64_t input_stride_n, int size_m, int size_n,
-                ProtocolBuffers& protocol_buffers, int offset, int count) {
+                LlBuffers& protocol_buffers, int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -255,7 +255,7 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
-                     ProtocolBuffers& protocol_buffers, int offset, int count) {
+                     LamportBuffers& protocol_buffers, int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
                 "the sentinel is a 2-byte NaN");
@@ -399,7 +399,7 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
@@ -524,7 +524,7 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
@@ -655,26 +655,30 @@ DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
                       int64_t input_stride_n, int size_m, int size_n,
                       ProtocolBuffers& protocol_buffers, int offset,
                       int count) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
+    internal::report_error(__FILE__, __LINE__);
   if constexpr (PROTOCOL == Protocol::ll)
     internal::send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
                            BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers.ll, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
     internal::send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers.lamport, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
     internal::send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
-  else
+        protocol_buffers.simple_push, offset, count);
+  else if constexpr (PROTOCOL == Protocol::simple_pull)
     internal::send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers.simple_pull, offset, count);
+  else
+    static_assert(false, "a protocol with no send_all");
 }
 
 }  // namespace hip_custom_communicator

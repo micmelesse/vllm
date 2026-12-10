@@ -24,8 +24,8 @@ namespace internal::recv_reduce_send {
 // the slots are read at the next launch's start. A peer that has passed
 // this wait may already have posted the next phase (it cannot pass that
 // without this block's post), so either is here.
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
-DINLINE void wait(ProtocolBuffers& protocol_buffers) {
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
+DINLINE void wait(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -144,8 +144,8 @@ DINLINE void wait(ProtocolBuffers& protocol_buffers) {
 
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
-DINLINE void post(ProtocolBuffers& protocol_buffers) {
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
+DINLINE void post(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -200,7 +200,8 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_push(int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePushBuffers& protocol_buffers,
+                         const InputsBuffers& inputs_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -307,13 +308,13 @@ DINLINE void simple_push(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (protocol_buffers.inputs_ptr_array == nullptr ||
-         protocol_buffers.inputs_ptr_array_size != WORLD ||
-         protocol_buffers.inputs_stride_n != 1 ||
-         protocol_buffers.inputs_size_n % kPackElems != 0 ||
-         (CONTIGUOUS && protocol_buffers.inputs_stride_m !=
-                            int64_t{protocol_buffers.inputs_size_n} *
-                                protocol_buffers.inputs_stride_n)))
+        (inputs_buffers.registered.ptr_array == nullptr ||
+         inputs_buffers.registered.ptr_array_size != WORLD ||
+         inputs_buffers.registered.stride_n != 1 ||
+         inputs_buffers.registered.size_n % kPackElems != 0 ||
+         (CONTIGUOUS && inputs_buffers.registered.stride_m !=
+                            int64_t{inputs_buffers.registered.size_n} *
+                                inputs_buffers.registered.stride_n)))
       report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -322,7 +323,7 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)protocol_buffers.inputs_ptr_array)[entry]);
+          ((InputsTable)inputs_buffers.registered.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -633,8 +634,8 @@ DINLINE void simple_push(int size_m, int size_n,
           // which is the input's: those values go nowhere. Counted from `place`
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
-          const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
-                                   protocol_buffers.inputs_size_n -
+          const int64_t left = int64_t{inputs_buffers.registered.size_m} *
+                                   inputs_buffers.registered.size_n -
                                place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
@@ -652,11 +653,11 @@ DINLINE void simple_push(int size_m, int size_n,
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
                                 static_cast<uint32_t>(
-                                    protocol_buffers.inputs_size_n)}
-                      : e / protocol_buffers.inputs_size_n;
-              at = source + row * protocol_buffers.inputs_stride_m +
-                   (e - row * protocol_buffers.inputs_size_n) *
-                       protocol_buffers.inputs_stride_n;
+                                    inputs_buffers.registered.size_n)}
+                      : e / inputs_buffers.registered.size_n;
+              at = source + row * inputs_buffers.registered.stride_m +
+                   (e - row * inputs_buffers.registered.size_n) *
+                       inputs_buffers.registered.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));
@@ -756,7 +757,8 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_pull(int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePullBuffers& protocol_buffers,
+                         const InputsBuffers& inputs_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -833,13 +835,13 @@ DINLINE void simple_pull(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (protocol_buffers.inputs_ptr_array == nullptr ||
-         protocol_buffers.inputs_ptr_array_size != WORLD ||
-         protocol_buffers.inputs_stride_n != 1 ||
-         protocol_buffers.inputs_size_n % kPackElems != 0 ||
-         (CONTIGUOUS && protocol_buffers.inputs_stride_m !=
-                            int64_t{protocol_buffers.inputs_size_n} *
-                                protocol_buffers.inputs_stride_n)))
+        (inputs_buffers.registered.ptr_array == nullptr ||
+         inputs_buffers.registered.ptr_array_size != WORLD ||
+         inputs_buffers.registered.stride_n != 1 ||
+         inputs_buffers.registered.size_n % kPackElems != 0 ||
+         (CONTIGUOUS && inputs_buffers.registered.stride_m !=
+                            int64_t{inputs_buffers.registered.size_n} *
+                                inputs_buffers.registered.stride_n)))
       report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -848,7 +850,7 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)protocol_buffers.inputs_ptr_array)[entry]);
+          ((InputsTable)inputs_buffers.registered.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -1188,8 +1190,8 @@ DINLINE void simple_pull(int size_m, int size_n,
           // which is the input's: those values go nowhere. Counted from `place`
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
-          const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
-                                   protocol_buffers.inputs_size_n -
+          const int64_t left = int64_t{inputs_buffers.registered.size_m} *
+                                   inputs_buffers.registered.size_n -
                                place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
@@ -1207,11 +1209,11 @@ DINLINE void simple_pull(int size_m, int size_n,
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
                                 static_cast<uint32_t>(
-                                    protocol_buffers.inputs_size_n)}
-                      : e / protocol_buffers.inputs_size_n;
-              at = source + row * protocol_buffers.inputs_stride_m +
-                   (e - row * protocol_buffers.inputs_size_n) *
-                       protocol_buffers.inputs_stride_n;
+                                    inputs_buffers.registered.size_n)}
+                      : e / inputs_buffers.registered.size_n;
+              at = source + row * inputs_buffers.registered.stride_m +
+                   (e - row * inputs_buffers.registered.size_n) *
+                       inputs_buffers.registered.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));
@@ -1309,8 +1311,11 @@ template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
           bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 DINLINE void recv_reduce_send(int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int offset,
+                              ProtocolBuffers& protocol_buffers,
+                              const InputsBuffers& inputs_buffers, int offset,
                               int count) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
+    internal::report_error(__FILE__, __LINE__);
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
@@ -1324,12 +1329,16 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
     internal::recv_reduce_send::simple_push<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-        size_m, size_n, protocol_buffers, offset, count);
-  else
+        size_m, size_n, protocol_buffers.simple_push, inputs_buffers, offset,
+        count);
+  else if constexpr (PROTOCOL == Protocol::simple_pull)
     internal::recv_reduce_send::simple_pull<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-        size_m, size_n, protocol_buffers, offset, count);
+        size_m, size_n, protocol_buffers.simple_pull, inputs_buffers, offset,
+        count);
+  else
+    static_assert(false, "a protocol with no recv_reduce_send");
 }
 
 }  // namespace hip_custom_communicator

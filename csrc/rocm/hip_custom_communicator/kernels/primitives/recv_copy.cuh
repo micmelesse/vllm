@@ -24,8 +24,8 @@ namespace internal::recv_copy {
 // the slots are read at the next launch's start. A peer that has passed
 // this wait may already have posted the next phase (it cannot pass that
 // without this block's post), so either is here.
-template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
-DINLINE void wait(ProtocolBuffers& protocol_buffers) {
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
+DINLINE void wait(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -158,7 +158,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool QUANTIZE_INT4>
 DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -392,7 +392,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool QUANTIZE_INT4>
 DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
+                         SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -653,6 +653,8 @@ DINLINE void recv_copy(DTYPE* output_ptr, int64_t output_stride_m,
                        int64_t output_stride_n, int size_m, int size_n,
                        ProtocolBuffers& protocol_buffers, int offset,
                        int count) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
+    internal::report_error(__FILE__, __LINE__);
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
@@ -662,13 +664,15 @@ DINLINE void recv_copy(DTYPE* output_ptr, int64_t output_stride_m,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
                                      QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
-  else
+        protocol_buffers.simple_push, offset, count);
+  else if constexpr (PROTOCOL == Protocol::simple_pull)
     internal::recv_copy::simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
                                      WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
                                      QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers.simple_pull, offset, count);
+  else
+    static_assert(false, "a protocol with no recv_copy");
 }
 
 }  // namespace hip_custom_communicator

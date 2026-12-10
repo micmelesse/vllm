@@ -99,32 +99,63 @@ typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
 // whatever the grid and rows of the launches before and after; a launch lays
 // only its rows out within a region (a chunk a slot, rows of row_elems; an INT4
 // payload's values for every slot, then their scales).
-//
-// A launch's protocol buffers, read-only: this rank (its slot in every inbox),
-// the protocol's inbox (every rank's address, and its layout), the registered
-// inputs (ZERO_COPY's), its counters, its steps (STEPS), and the status record
-// and wait limit a send or recv waits by. The host lays it out and passes it
-// as one kernel argument; stages hand it to send and recv unread.
-struct ProtocolBuffers {
+
+// A LAUNCH'S PROTOCOL BUFFERS: the memory its protocol works in. A sum
+// (ProtocolBuffers): a case a protocol, each its own struct holding every
+// field its leaves read and no other; no case knows another. The host lays the
+// launch's case out and passes the sum as one kernel argument; an op hands it
+// to the primitives, whose dispatch gives each leaf its own case.
+
+// LL's: this rank (its slot in every inbox), every rank's inbox and its lines'
+// layout (fixed: a row a block, a bank a step), the block's steps (STEPS), and
+// the status record and wait limit a recv polls by.
+struct LlBuffers {
   int rank;
   char* const* inbox_ptr_array;
   int inbox_ptr_array_size;
   int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
   int inbox_size_slot, inbox_size_m, inbox_size_n;
-  // A Simple inbox's region strides (bytes, REGIONS): block b's region in
-  // bank j is at b * inbox_stride_block + j * inbox_stride_bank, its slots
-  // and rows (inbox_size_m of them, a chunk's) within it. LL and Lamport,
-  // 0: their lines are fixed.
+  uint32_t* steps_ptr;
+  int64_t steps_stride_block, steps_stride_wave;
+  int steps_size_block, steps_size_wave;
+  uint32_t* status_ptr;
+  int64_t status_stride_field;
+  int status_size_field;
+  uint64_t timeout_ticks;
+};
+
+// Lamport's: this rank, every rank's inbox and its rows' layout (fixed: a row
+// a block, a bank a step, armed with the sentinel), the block's steps (STEPS),
+// and the status record and wait limit a recv polls by.
+struct LamportBuffers {
+  int rank;
+  char* const* inbox_ptr_array;
+  int inbox_ptr_array_size;
+  int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
+  int inbox_size_slot, inbox_size_m, inbox_size_n;
+  uint32_t* steps_ptr;
+  int64_t steps_stride_block, steps_stride_wave;
+  int steps_size_block, steps_size_wave;
+  uint32_t* status_ptr;
+  int64_t status_stride_field;
+  int status_size_field;
+  uint64_t timeout_ticks;
+};
+
+// simple_push's: this rank, every rank's inbox with its regions (REGIONS:
+// block b's region in bank j is at b * inbox_stride_block +
+// j * inbox_stride_bank bytes, its slots and rows within it), every rank's
+// counters (COUNTERS), the block's steps (STEPS), the status record and wait
+// limit a wait polls by, and the phase: this wave's step, held in a register
+// from the launch's first primitive, which reads it from the wave's slot, and
+// advanced by each wait, which writes the slot as well; the host leaves it 0.
+struct SimplePushBuffers {
+  int rank;
+  char* const* inbox_ptr_array;
+  int inbox_ptr_array_size;
+  int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
+  int inbox_size_slot, inbox_size_m, inbox_size_n;
   int64_t inbox_stride_block, inbox_stride_bank;
-  // A zero-copy launch's source: every rank's address of the launch's input
-  // (its slot of the input tables, filled after the capture, before any
-  // replay) and the input's layout, in elements, every rank's the same; a
-  // ZERO_COPY recv reads a peer's tile there. Null (and size 0) when the launch
-  // is not zero-copy.
-  const void* const* inputs_ptr_array;
-  int inputs_ptr_array_size;
-  int64_t inputs_stride_m, inputs_stride_n;
-  int inputs_size_m, inputs_size_n;
   uint32_t* const* counters_ptr_array;
   int counters_ptr_array_size;
   int64_t counters_stride_kind, counters_stride_block, counters_stride_peer;
@@ -136,14 +167,66 @@ struct ProtocolBuffers {
   int64_t status_stride_field;
   int status_size_field;
   uint64_t timeout_ticks;
-  // THE PHASE, the Simple protocols' own (the host leaves it 0): this wave's
-  // step, held in a register from the launch's first primitive,
-  // which reads it from the wave's slot (STEPS), and advanced by each wait,
-  // which writes the slot as well; so a send or recv places its tile from a
-  // register, and nothing it places from changes within a phase. The
-  // kernel's argument is the block's copy, which the primitives keep; the
-  // stages hand it on unread.
   uint32_t step;
+};
+
+// simple_pull's: as simple_push's, of its own inbox and counters: a sender
+// writes its own inbox and a receiver loads from it.
+struct SimplePullBuffers {
+  int rank;
+  char* const* inbox_ptr_array;
+  int inbox_ptr_array_size;
+  int64_t inbox_stride_slot, inbox_stride_m, inbox_stride_n;
+  int inbox_size_slot, inbox_size_m, inbox_size_n;
+  int64_t inbox_stride_block, inbox_stride_bank;
+  uint32_t* const* counters_ptr_array;
+  int counters_ptr_array_size;
+  int64_t counters_stride_kind, counters_stride_block, counters_stride_peer;
+  int counters_size_block, counters_size_peer;
+  uint32_t* steps_ptr;
+  int64_t steps_stride_block, steps_stride_wave;
+  int steps_size_block, steps_size_wave;
+  uint32_t* status_ptr;
+  int64_t status_stride_field;
+  int status_size_field;
+  uint64_t timeout_ticks;
+  uint32_t step;
+};
+
+struct ProtocolBuffers {
+  Protocol protocol;
+  union {
+    LlBuffers ll;
+    LamportBuffers lamport;
+    SimplePushBuffers simple_push;
+    SimplePullBuffers simple_pull;
+  };
+};
+
+// WHERE A LAUNCH'S PARTS ARE READ FROM, a sum (InputsBuffers), a choice of
+// the launch and not of its protocol. copied: each rank copies its parts into
+// an inbox, so there is nothing more to know. registered (a ZERO_COPY
+// launch): every rank's address of the launch's input (its slot of the input
+// tables, filled after the capture, before any replay) and the input's
+// layout, in elements, every rank's the same; a recv reads a peer's tile
+// there.
+enum class Inputs { copied, registered };
+
+struct CopiedInputsBuffer {};
+
+struct RegisteredInputsBuffer {
+  const void* const* ptr_array;
+  int ptr_array_size;
+  int64_t stride_m, stride_n;
+  int size_m, size_n;
+};
+
+struct InputsBuffers {
+  Inputs inputs;
+  union {
+    CopiedInputsBuffer copied;
+    RegisteredInputsBuffer registered;
+  };
 };
 
 }  // namespace hip_custom_communicator
