@@ -17,6 +17,18 @@ namespace hip_custom_communicator {
 
 namespace internal::send_all {
 
+// The max of a value over each group of four lanes (lanes 4g to 4g + 3), in
+// each of them. Two rounds: each lane with the other of its pair (0 with 1, 2
+// with 3), then each pair with the other pair (0 with 2, 1 with 3).
+DINLINE uint32_t group_max(uint32_t value) {
+  uint32_t most = value;
+  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                       static_cast<int>(most), 0xb1, 0xf, 0xf, false)));
+  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                       static_cast<int>(most), 0x4e, 0xf, 0xf, false)));
+  return most;
+}
+
 // An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
 // from the input (INT4: quantized once), to every rank, at this rank's slot of
 // its inbox, at the block's own row, in the bank of the tile's step: the next
@@ -85,17 +97,8 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
-        // The group is this pack and its three neighbours': lanes 4g to
-        // 4g + 3. Its extreme is the max over them, in two rounds: each lane
-        // with the other of its pair (0 with 1, 2 with 3), then each pair with
-        // the other pair (0 with 2, 1 with 3).
-        uint32_t extreme = quantization_extreme(mine[i][p]);
-        extreme = max(extreme,
-                      static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                          static_cast<int>(extreme), 0xb1, 0xf, 0xf, false)));
-        extreme = max(extreme,
-                      static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                          static_cast<int>(extreme), 0x4e, 0xf, 0xf, false)));
+        // The group is this pack and its three neighbours': four lanes.
+        const uint32_t extreme = group_max(quantization_extreme(mine[i][p]));
         const uint32_t scale_bits = quantization_scale(extreme);
         payload[i][p] = quantize(mine[i][p], scale_bits);
         scales[i][p] = scale_bits;

@@ -22,6 +22,41 @@ namespace internal::add_attn_res_rms_norm {
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
 
+// The sum of a value over a wave's lanes, in every lane. Six rounds, each
+// adding a lane's partner's partial sum to its own: its pair's, its four's,
+// its eight's, its row of sixteen's, then the row before's, then the half
+// before's. The wave's last lane then holds the whole sum, and every lane
+// reads it.
+DINLINE float wave_sum(float value) {
+  float total = value;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x142, 0xa, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x143, 0xc, 0xf, false)) +
+          total;
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+}
+
 // Calls f with the integral_constant that equals value, of those below COUNT:
 // a run-time number picks the code built for it.
 template <int COUNT, typename F, int AT = 0>
@@ -313,35 +348,7 @@ DINLINE void row_in_registers(
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
           float total = (sums)[0][value];
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0xb1, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x4e, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x141, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x140, 0xf, 0xf, false)) +
-                  total;
-          total =
-              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                            0, __builtin_bit_cast(int, total),
-                                            0x142, 0xa, 0xf, false)) +
-              total;
-          total =
-              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                            0, __builtin_bit_cast(int, total),
-                                            0x143, 0xc, 0xf, false)) +
-              total;
-          total = __builtin_bit_cast(
-              float,
-              __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+          total = wave_sum(total);
           (sums)[0][value] = total;
         }
         if (threadIdx.x % WAVE_SIZE == 0) {
@@ -458,33 +465,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int value = 0; value < kValues; ++value) {
         float total = (ss)[0][value];
-        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                              __builtin_bit_cast(int, total),
-                                              0xb1, 0xf, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                              __builtin_bit_cast(int, total),
-                                              0x4e, 0xf, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                              __builtin_bit_cast(int, total),
-                                              0x141, 0xf, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                              __builtin_bit_cast(int, total),
-                                              0x140, 0xf, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                              0, __builtin_bit_cast(int, total),
-                                              0x142, 0xa, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                              0, __builtin_bit_cast(int, total),
-                                              0x143, 0xc, 0xf, false)) +
-                total;
-        total = __builtin_bit_cast(
-            float,
-            __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+        total = wave_sum(total);
         (ss)[0][value] = total;
       }
       if (threadIdx.x % WAVE_SIZE == 0) {
@@ -829,39 +810,7 @@ DINLINE void row_stored(
 #pragma unroll
           for (int value = 0; value < kValues; ++value) {
             float total = (sums)[0][value];
-            total = __builtin_bit_cast(
-                        float,
-                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                 0xb1, 0xf, 0xf, false)) +
-                    total;
-            total = __builtin_bit_cast(
-                        float,
-                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                 0x4e, 0xf, 0xf, false)) +
-                    total;
-            total = __builtin_bit_cast(
-                        float,
-                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                 0x141, 0xf, 0xf, false)) +
-                    total;
-            total = __builtin_bit_cast(
-                        float,
-                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                 0x140, 0xf, 0xf, false)) +
-                    total;
-            total =
-                __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                              0, __builtin_bit_cast(int, total),
-                                              0x142, 0xa, 0xf, false)) +
-                total;
-            total =
-                __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                              0, __builtin_bit_cast(int, total),
-                                              0x143, 0xc, 0xf, false)) +
-                total;
-            total = __builtin_bit_cast(
-                float,
-                __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+            total = wave_sum(total);
             (sums)[0][value] = total;
           }
           if (threadIdx.x % WAVE_SIZE == 0) {
@@ -1028,35 +977,7 @@ DINLINE void row_stored(
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
           float total = (ss)[0][value];
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0xb1, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x4e, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x141, 0xf, 0xf, false)) +
-                  total;
-          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-                                                __builtin_bit_cast(int, total),
-                                                0x140, 0xf, 0xf, false)) +
-                  total;
-          total =
-              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                            0, __builtin_bit_cast(int, total),
-                                            0x142, 0xa, 0xf, false)) +
-              total;
-          total =
-              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                            0, __builtin_bit_cast(int, total),
-                                            0x143, 0xc, 0xf, false)) +
-              total;
-          total = __builtin_bit_cast(
-              float,
-              __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+          total = wave_sum(total);
           (ss)[0][value] = total;
         }
         if (threadIdx.x % WAVE_SIZE == 0) {

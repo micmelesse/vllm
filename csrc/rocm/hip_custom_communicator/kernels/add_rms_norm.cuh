@@ -15,6 +15,47 @@
 
 namespace hip_custom_communicator {
 
+namespace internal::add_rms_norm {
+
+// THIS FILE'S OWN (nothing here is shared with another file).
+
+// The sum of a value over a wave's lanes, in every lane. Six rounds, each
+// adding a lane's partner's partial sum to its own: its pair's, its four's,
+// its eight's, its row of sixteen's, then the row before's, then the half
+// before's. The wave's last lane then holds the whole sum, and every lane
+// reads it.
+DINLINE float wave_sum(float value) {
+  float total = value;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x142, 0xa, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x143, 0xc, 0xf, false)) +
+          total;
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+}
+
+}  // namespace internal::add_rms_norm
+
 // A row: the residual added and written, the row's norm, the output written.
 // The norm needs the whole row's sum of squares before any element is scaled,
 // so a row is two passes, a span a trip (a span: as many packs as the block's
@@ -112,32 +153,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // THE BLOCK'S SUM: within each wave (lane to lane, then the wave's last
     // lane holds it), then across the waves through the block's shared
     // memory.
-    total = __builtin_bit_cast(
-                float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                0xb1, 0xf, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(
-                float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                0x4e, 0xf, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(
-                float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                0x141, 0xf, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(
-                float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
-                                                0x140, 0xf, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                          0, __builtin_bit_cast(int, total),
-                                          0x142, 0xa, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-                                          0, __builtin_bit_cast(int, total),
-                                          0x143, 0xc, 0xf, false)) +
-            total;
-    total = __builtin_bit_cast(
-        float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+    total = internal::add_rms_norm::wave_sum(total);
     if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = total;
     __syncthreads();
     total = partial[0];
