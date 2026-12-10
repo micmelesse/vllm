@@ -19,13 +19,13 @@ namespace hip_custom_communicator {
 
 namespace internal::recv_add_rms_norm_copy {
 
-// A checked build's failed check: it says where, from the wave's first active
-// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// A checked build's failed check reported: one line saying where (the file
+// and line of the check, the block and thread), from the wave's first active
+// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up the same way (give_up), and the results the wave did not write
-// fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void check_failed(
-    const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
+// gives up, and the results the wave did not write fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
+    const char* file, int line) {
   const uint64_t active = __builtin_amdgcn_read_exec();
   const uint32_t lane =
       __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
@@ -43,9 +43,6 @@ namespace internal::recv_add_rms_norm_copy {
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
 // its scale at scales_offset + (at / kInt4Group + g) scales.
 
-// THIS FILE'S OWN (nothing here is shared with another file): a row of a
-// tensor of this rank's to and from a thread's registers, and a block's sum.
-
 // INT4 decode, this file's own: a word of 8 values and its group's fp16 scale
 // to a pack.
 template <typename U, int P>
@@ -55,7 +52,7 @@ DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
       __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   static_assert(P == 8, "a word is 8 values");
   static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                 "fp32 terms or a 16-bit dtype");
@@ -113,252 +110,285 @@ DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
   }
 }
 
-// This thread's packs of a row, into registers: pack k of the thread is the
-// row's pack offs_n / P + thread + k * BLOCK_X; one past the row reads the
-// row's last. The row's packs are contiguous.
-template <int BLOCK_X, typename T, int K, int P>
-DINLINE void load_row(const T* input, int64_t stride_m, int row, int offs_n,
-                      int size_n, T (&output)[1][K][P]) {
-  using Pack = vec<T, P>;
-  const Pack* const from = reinterpret_cast<const Pack*>(input);
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    const int n =
-        offs_n / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    const int pack = n < size_n / P ? n : size_n / P - 1;
-    int64_t at = int64_t{row} * (stride_m / P) + pack;
-    asm volatile("" : "+v"(at));
-    Pack v;
-    if constexpr (sizeof(Pack) == 16) {
-      const u32x4 raw = *(const global_u32x4*)(from + at);
-      __builtin_memcpy(&v, &raw, 16);
-    } else {
-      v = from[at];
-    }
-    __builtin_memcpy(output[0][k], &v, sizeof(v));
-  }
-  asm volatile("" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
-}
-
-// This thread's packs of a row, from registers; a pack past the row is not
-// written.
-template <int BLOCK_X, typename T, int K, int P>
-DINLINE void store_row(const T (&input)[1][K][P], T* output, int64_t stride_m,
-                       int row, int offs_n, int size_n) {
-  using Pack = vec<T, P>;
-  Pack* const to_row =
-      reinterpret_cast<Pack*>(output) + int64_t{row} * (stride_m / P);
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    const int n =
-        offs_n / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    if (n >= size_n / P) continue;
-    uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
-    asm volatile("" : "+v"(byte));
-    Pack* const to =
-        reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
-    Pack v;
-    __builtin_memcpy(&v, input[0][k], sizeof(v));
-    if constexpr (sizeof(Pack) == 16) {
-      u32x4 raw;
-      __builtin_memcpy(&raw, &v, 16);
-      *(global_u32x4*)(to) = raw;
-    } else {
-      *to = v;
-    }
-  }
-}
-
-// Each of a thread's N values summed over the block's threads: within each
-// wave, then across the waves through the block's shared memory.
-template <int BLOCK_X, int WAVE_SIZE, int N>
-DINLINE void block_sum(float (&values)[1][N]) {
+// THE OP'S STEP ON A ROW, all of it here: the residual added and written, the
+// row's norm, the output written. The norm needs the whole row's sum of
+// squares before any element is scaled, so the step is two passes over the
+// row, a span a trip (a span: as many packs as the block's registers hold),
+// with the block's sum between them.
+// STORED: the row's sums are in the output (its pieces were stored as they
+// arrived) and are read from there; else every thread holds its packs of the
+// whole row in `sums`. CHUNKED: the row is more spans than one, so the second
+// pass reads each span again; else what the first pass read is still held.
+template <bool STORED, bool CHUNKED, bool RESIDUAL, typename DTYPE,
+          typename WEIGHT_DTYPE, int TILE_N, int BLOCK_X, int WAVE_SIZE,
+          int PACK_BYTES>
+DINLINE void add_rms_norm(int row, const DTYPE* sums, DTYPE* output_ptr,
+                          int64_t output_stride_m, int size_n,
+                          const DTYPE* residual_ptr, int64_t residual_stride_m,
+                          const WEIGHT_DTYPE* weight_ptr,
+                          DTYPE* residual_output_ptr,
+                          int64_t residual_output_stride_m, float eps) {
+  static_assert(STORED || !CHUNKED, "a row in registers is one span");
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
-  constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
-  __shared__ float partial[N][kSumWaves];
-#pragma unroll
-  for (int n = 0; n < N; ++n) {
-    float x = values[0][n];
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0xb1,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x4e,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x141,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x140,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
-                                               0x142, 0xa, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
-                                               0x143, 0xc, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-        float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), 63));
-    values[0][n] = x;
-  }
-  if (threadIdx.x % WAVE_SIZE == 0) {
-#pragma unroll
-    for (int n = 0; n < N; ++n)
-      partial[n][threadIdx.x / WAVE_SIZE] = values[0][n];
-  }
-  __syncthreads();
-#pragma unroll
-  for (int n = 0; n < N; ++n) {
-    float x = partial[n][0];
-#pragma unroll
-    for (int wave = 1; wave < kSumWaves; ++wave) x = x + partial[n][wave];
-    values[0][n] = x;
-  }
-  __syncthreads();
-}
-
-// THE OP'S STEP on a row in registers (every thread holds its packs of the
-// whole row): the residual added and written, the row's norm, the output
-// written.
-template <bool RESIDUAL, int BLOCK_X, int WAVE_SIZE, typename DTYPE,
-          typename WEIGHT_DTYPE, int K, int P>
-DINLINE void row_in_registers(int row, const DTYPE (&sum)[1][K][P],
-                              DTYPE* output_ptr, int64_t output_stride_m,
-                              int size_n, const DTYPE* residual_ptr,
-                              int64_t residual_stride_m,
-                              const WEIGHT_DTYPE* weight_ptr,
-                              DTYPE* residual_output_ptr,
-                              int64_t residual_output_stride_m, float eps) {
-  [[maybe_unused]] DTYPE res[1][K][P];
-  if constexpr (RESIDUAL)
-    load_row<BLOCK_X>(residual_ptr, residual_stride_m, row, 0, size_n, res);
-  WEIGHT_DTYPE weight[1][K][P];
-  load_row<BLOCK_X>(weight_ptr, 0, 0, 0, size_n, weight);
-  float s[1][K][P];
-  [[maybe_unused]] DTYPE added[1][K][P];
-  float ss[1][1] = {{0.0f}};
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    float ss_k = 0.0f;
-#pragma unroll
-    for (int j = 0; j < P; ++j) {
-      s[0][k][j] = static_cast<float>(sum[0][k][j]);
-      if constexpr (RESIDUAL) {
-        s[0][k][j] += static_cast<float>(res[0][k][j]);
-        added[0][k][j] = static_cast<DTYPE>(s[0][k][j]);
-      }
-      ss_k = fmaf(s[0][k][j], s[0][k][j], ss_k);
-    }
-    // A pack past the row is selected out of the sum of squares.
-    const int n = static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    ss[0][0] += n < size_n / P ? ss_k : 0.0f;
-  }
-  if constexpr (RESIDUAL)
-    store_row<BLOCK_X>(added, residual_output_ptr, residual_output_stride_m,
-                       row, 0, size_n);
-  block_sum<BLOCK_X, WAVE_SIZE>(ss);
-  // The row scaled by its inverse RMS, rounded to the weight's type as the
-  // model's own norm rounds it, times the weight.
-  const float scale =
-      rsqrtf(ss[0][0] * (1.0f / static_cast<float>(size_n)) + eps);
-  DTYPE normed[1][K][P];
-#pragma unroll
-  for (int k = 0; k < K; ++k)
-#pragma unroll
-    for (int j = 0; j < P; ++j) {
-      float y =
-          static_cast<float>(static_cast<WEIGHT_DTYPE>(s[0][k][j] * scale));
-      y *= static_cast<float>(weight[0][k][j]);
-      normed[0][k][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
-    }
-  store_row<BLOCK_X>(normed, output_ptr, output_stride_m, row, 0, size_n);
-}
-
-// THE OP'S STEP on a row whose sums are stored in the output: a span of the
-// row a trip (as many packs as the block's registers hold). The sum of
-// squares over the spans, then the residual added and written, the norm and
-// the output written, a span at a time. A row of one span is read once.
-template <bool RESIDUAL, bool CHUNKED, typename DTYPE, typename WEIGHT_DTYPE,
-          int TILE_N, int BLOCK_X, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void row_stored(int row, DTYPE* output_ptr, int64_t output_stride_m,
-                        int size_n, const DTYPE* residual_ptr,
-                        int64_t residual_stride_m,
-                        const WEIGHT_DTYPE* weight_ptr,
-                        DTYPE* residual_output_ptr,
-                        int64_t residual_output_stride_m, float eps) {
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   constexpr int K = (TILE_N + P * BLOCK_X - 1) / (P * BLOCK_X);
   constexpr int kSpan = K * P * BLOCK_X;
-  const int n = size_n;
-  if constexpr (!CHUNKED) {
-    DTYPE x[1][K][P];
-    load_row<BLOCK_X>(static_cast<const DTYPE*>(output_ptr), output_stride_m,
-                      row, 0, n, x);
-    row_in_registers<RESIDUAL, BLOCK_X, WAVE_SIZE>(
-        row, x, output_ptr, output_stride_m, n, residual_ptr, residual_stride_m,
-        weight_ptr, residual_output_ptr, residual_output_stride_m, eps);
-  } else {
-    float ss[1][1] = {{0.0f}};
-    for (int c = 0; c < n; c += kSpan) {
-      DTYPE x[1][K][P];
-      [[maybe_unused]] DTYPE res[1][K][P];
-      load_row<BLOCK_X>(static_cast<const DTYPE*>(output_ptr), output_stride_m,
-                        row, c, n, x);
-      if constexpr (RESIDUAL)
-        load_row<BLOCK_X>(residual_ptr, residual_stride_m, row, c, n, res);
+  const int lane = static_cast<int>(threadIdx.x) % BLOCK_X;
+  const int spans_end = CHUNKED ? size_n : 1;
+  DTYPE x[1][K][P];
+  [[maybe_unused]] DTYPE res[1][K][P];
+
+  // PASS 1: the row's sum of squares, this thread's part of it.
+  float total = 0.0f;
+  for (int c = 0; c < spans_end; c += kSpan) {
+    if constexpr (STORED) {
+      // This thread's packs of the span, from the output.
+      {
+        using Pack = vec<DTYPE, P>;
+        const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
 #pragma unroll
-      for (int k = 0; k < K; ++k) {
-        float ss_k = 0.0f;
-#pragma unroll
-        for (int j = 0; j < P; ++j) {
-          float v = static_cast<float>(x[0][k][j]);
-          if constexpr (RESIDUAL) v += static_cast<float>(res[0][k][j]);
-          ss_k = fmaf(v, v, ss_k);
+        for (int k = 0; k < K; ++k) {
+          const int n = c / P + lane + k * BLOCK_X;
+          const int pack = n < size_n / P ? n : size_n / P - 1;
+          int64_t at = int64_t{row} * (output_stride_m / P) + pack;
+          asm volatile("" : "+v"(at));
+          Pack v;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(from + at);
+            __builtin_memcpy(&v, &raw, 16);
+          } else {
+            v = from[at];
+          }
+          __builtin_memcpy(x[0][k], &v, sizeof(v));
         }
-        const int pack =
-            c / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-        ss[0][0] += pack < n / P ? ss_k : 0.0f;
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
       }
-    }
-    block_sum<BLOCK_X, WAVE_SIZE>(ss);
-    const float scale = rsqrtf(ss[0][0] * (1.0f / static_cast<float>(n)) + eps);
-    for (int c = 0; c < n; c += kSpan) {
-      DTYPE x[1][K][P];
-      [[maybe_unused]] DTYPE res[1][K][P];
-      load_row<BLOCK_X>(static_cast<const DTYPE*>(output_ptr), output_stride_m,
-                        row, c, n, x);
-      if constexpr (RESIDUAL)
-        load_row<BLOCK_X>(residual_ptr, residual_stride_m, row, c, n, res);
-      WEIGHT_DTYPE weight[1][K][P];
-      load_row<BLOCK_X>(weight_ptr, 0, 0, c, n, weight);
-      [[maybe_unused]] DTYPE added[1][K][P];
-      DTYPE normed[1][K][P];
+    } else {
 #pragma unroll
       for (int k = 0; k < K; ++k)
 #pragma unroll
-        for (int j = 0; j < P; ++j) {
-          float v = static_cast<float>(x[0][k][j]);
-          if constexpr (RESIDUAL) {
-            v += static_cast<float>(res[0][k][j]);
-            added[0][k][j] = static_cast<DTYPE>(v);
+        for (int j = 0; j < P; ++j) x[0][k][j] = sums[k * P + j];
+    }
+    if constexpr (RESIDUAL) {
+      // ...and of the residual.
+      {
+        using Pack = vec<DTYPE, P>;
+        const Pack* const from = reinterpret_cast<const Pack*>(residual_ptr);
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+          const int n = c / P + lane + k * BLOCK_X;
+          const int pack = n < size_n / P ? n : size_n / P - 1;
+          int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
+          asm volatile("" : "+v"(at));
+          Pack v;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(from + at);
+            __builtin_memcpy(&v, &raw, 16);
+          } else {
+            v = from[at];
           }
-          float y = static_cast<float>(static_cast<WEIGHT_DTYPE>(v * scale));
-          y *= static_cast<float>(weight[0][k][j]);
-          normed[0][k][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+          __builtin_memcpy(res[0][k], &v, sizeof(v));
         }
-      if constexpr (RESIDUAL)
-        store_row<BLOCK_X>(added, residual_output_ptr, residual_output_stride_m,
-                           row, c, n);
-      store_row<BLOCK_X>(normed, output_ptr, output_stride_m, row, c, n);
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      float squares = 0.0f;
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+        float v = static_cast<float>(x[0][k][j]);
+        if constexpr (RESIDUAL) v += static_cast<float>(res[0][k][j]);
+        squares = fmaf(v, v, squares);
+      }
+      // A pack past the row is selected out of the sum.
+      const int pack = c / P + lane + k * BLOCK_X;
+      total += pack < size_n / P ? squares : 0.0f;
     }
   }
+
+  // THE BLOCK'S SUM: within each wave (lane to lane, then the wave's last
+  // lane holds it), then across the waves through the block's shared memory.
+  constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+  __shared__ float partial[kSumWaves];
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x142, 0xa, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x143, 0xc, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+      float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+  if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = total;
+  __syncthreads();
+  total = partial[0];
+#pragma unroll
+  for (int wave = 1; wave < kSumWaves; ++wave) total = total + partial[wave];
+  __syncthreads();
+
+  // PASS 2: the row scaled by its inverse RMS, rounded to the weight's type as
+  // the model's own norm rounds it, times the weight; the residual sum and the
+  // output written.
+  const float scale = rsqrtf(total * (1.0f / static_cast<float>(size_n)) + eps);
+  for (int c = 0; c < spans_end; c += kSpan) {
+    if constexpr (CHUNKED) {
+      // This thread's packs of the span again, from the output...
+      {
+        using Pack = vec<DTYPE, P>;
+        const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+          const int n = c / P + lane + k * BLOCK_X;
+          const int pack = n < size_n / P ? n : size_n / P - 1;
+          int64_t at = int64_t{row} * (output_stride_m / P) + pack;
+          asm volatile("" : "+v"(at));
+          Pack v;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(from + at);
+            __builtin_memcpy(&v, &raw, 16);
+          } else {
+            v = from[at];
+          }
+          __builtin_memcpy(x[0][k], &v, sizeof(v));
+        }
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if constexpr (RESIDUAL) {
+        // ...and of the residual.
+        {
+          using Pack = vec<DTYPE, P>;
+          const Pack* const from = reinterpret_cast<const Pack*>(residual_ptr);
+#pragma unroll
+          for (int k = 0; k < K; ++k) {
+            const int n = c / P + lane + k * BLOCK_X;
+            const int pack = n < size_n / P ? n : size_n / P - 1;
+            int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
+            asm volatile("" : "+v"(at));
+            Pack v;
+            if constexpr (sizeof(Pack) == 16) {
+              const u32x4 raw = *(const global_u32x4*)(from + at);
+              __builtin_memcpy(&v, &raw, 16);
+            } else {
+              v = from[at];
+            }
+            __builtin_memcpy(res[0][k], &v, sizeof(v));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    }
+    // The weight's packs of the span.
+    WEIGHT_DTYPE weight[1][K][P];
+    {
+      using Pack = vec<WEIGHT_DTYPE, P>;
+      const Pack* const from = reinterpret_cast<const Pack*>(weight_ptr);
+#pragma unroll
+      for (int k = 0; k < K; ++k) {
+        const int n = c / P + lane + k * BLOCK_X;
+        const int pack = n < size_n / P ? n : size_n / P - 1;
+        int64_t at = pack;
+        asm volatile("" : "+v"(at));
+        Pack v;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(from + at);
+          __builtin_memcpy(&v, &raw, 16);
+        } else {
+          v = from[at];
+        }
+        __builtin_memcpy(weight[0][k], &v, sizeof(v));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    [[maybe_unused]] DTYPE added[1][K][P];
+    DTYPE normed[1][K][P];
+#pragma unroll
+    for (int k = 0; k < K; ++k)
+#pragma unroll
+      for (int j = 0; j < P; ++j) {
+        float v = static_cast<float>(x[0][k][j]);
+        if constexpr (RESIDUAL) {
+          v += static_cast<float>(res[0][k][j]);
+          added[0][k][j] = static_cast<DTYPE>(v);
+        }
+        float y = static_cast<float>(static_cast<WEIGHT_DTYPE>(v * scale));
+        y *= static_cast<float>(weight[0][k][j]);
+        normed[0][k][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+      }
+    if constexpr (RESIDUAL) {
+      // The residual sum written; a pack past the row is not.
+      {
+        using Pack = vec<DTYPE, P>;
+        Pack* const to_row = reinterpret_cast<Pack*>(residual_output_ptr) +
+                             int64_t{row} * (residual_output_stride_m / P);
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+          const int n = c / P + lane + k * BLOCK_X;
+          if (n >= size_n / P) continue;
+          uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
+          asm volatile("" : "+v"(byte));
+          Pack* const to =
+              reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
+          Pack v;
+          __builtin_memcpy(&v, added[0][k], sizeof(v));
+          if constexpr (sizeof(Pack) == 16) {
+            u32x4 raw;
+            __builtin_memcpy(&raw, &v, 16);
+            *(global_u32x4*)(to) = raw;
+          } else {
+            *to = v;
+          }
+        }
+      }
+    }
+    // The output written; a pack past the row is not.
+    {
+      using Pack = vec<DTYPE, P>;
+      Pack* const to_row = reinterpret_cast<Pack*>(output_ptr) +
+                           int64_t{row} * (output_stride_m / P);
+#pragma unroll
+      for (int k = 0; k < K; ++k) {
+        const int n = c / P + lane + k * BLOCK_X;
+        if (n >= size_n / P) continue;
+        uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
+        asm volatile("" : "+v"(byte));
+        Pack* const to =
+            reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
+        Pack v;
+        __builtin_memcpy(&v, normed[0][k], sizeof(v));
+        if constexpr (sizeof(Pack) == 16) {
+          u32x4 raw;
+          __builtin_memcpy(&raw, &v, 16);
+          *(global_u32x4*)(to) = raw;
+        } else {
+          *to = v;
+        }
+      }
+    }
+  }
+  if constexpr (STORED) (void)sums;
 }
 
 // A simple_push two-shot recv (the all-gather's): the phase's wait, then
@@ -408,7 +438,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -418,7 +448,8 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -438,7 +469,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -458,7 +489,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
         ((CountersTable)protocol_buffers
@@ -476,7 +507,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        check_failed();
+        report_error(__FILE__, __LINE__);
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -572,7 +603,8 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -724,11 +756,11 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = offset / size_n; row < (offset + count) / size_n; ++row)
-    row_stored<RESIDUAL, CHUNKED, DTYPE, WEIGHT_DTYPE, ROW_TILE_N, BLOCK_X,
-               WAVE_SIZE, PACK_BYTES>(row, output_ptr, output_stride_m, size_n,
-                                      residual_ptr, residual_stride_m,
-                                      weight_ptr, residual_output_ptr,
-                                      residual_output_stride_m, eps);
+    add_rms_norm<true, CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, ROW_TILE_N,
+                 BLOCK_X, WAVE_SIZE, PACK_BYTES>(
+        row, nullptr, output_ptr, output_stride_m, size_n, residual_ptr,
+        residual_stride_m, weight_ptr, residual_output_ptr,
+        residual_output_stride_m, eps);
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -781,7 +813,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -791,7 +823,8 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -811,7 +844,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -831,7 +864,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
         ((CountersTable)protocol_buffers
@@ -849,7 +882,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        check_failed();
+        report_error(__FILE__, __LINE__);
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -968,7 +1001,8 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -1120,11 +1154,11 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = offset / size_n; row < (offset + count) / size_n; ++row)
-    row_stored<RESIDUAL, CHUNKED, DTYPE, WEIGHT_DTYPE, ROW_TILE_N, BLOCK_X,
-               WAVE_SIZE, PACK_BYTES>(row, output_ptr, output_stride_m, size_n,
-                                      residual_ptr, residual_stride_m,
-                                      weight_ptr, residual_output_ptr,
-                                      residual_output_stride_m, eps);
+    add_rms_norm<true, CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, ROW_TILE_N,
+                 BLOCK_X, WAVE_SIZE, PACK_BYTES>(
+        row, nullptr, output_ptr, output_stride_m, size_n, residual_ptr,
+        residual_stride_m, weight_ptr, residual_output_ptr,
+        residual_output_stride_m, eps);
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;

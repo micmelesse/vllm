@@ -16,13 +16,13 @@ namespace hip_custom_communicator {
 
 namespace internal::send_all {
 
-// A checked build's failed check: it says where, from the wave's first active
-// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// A checked build's failed check reported: one line saying where (the file
+// and line of the check, the block and thread), from the wave's first active
+// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up the same way (give_up), and the results the wave did not write
-// fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void check_failed(
-    const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
+// gives up, and the results the wave did not write fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
+    const char* file, int line) {
   const uint64_t active = __builtin_amdgcn_read_exec();
   const uint32_t lane =
       __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
@@ -169,7 +169,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int inbox_m = protocol_buffers.inbox_size_m;
   const int bank_rows = inbox_m / kLlBanks;
   const uint32_t half =
@@ -188,7 +188,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const step_at =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
@@ -232,7 +232,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
       const int row =
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
-        check_failed();
+        report_error(__FILE__, __LINE__);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
@@ -324,7 +324,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int inbox_m = protocol_buffers.inbox_size_m;
   const int bank_rows = inbox_m / kLamportBanks;
   const uint32_t row_bytes = static_cast<uint32_t>(
@@ -343,7 +343,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const step_at =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
@@ -387,7 +387,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       const int row =
           row_in + static_cast<int>(flags[i] % kLamportBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
-        check_failed();
+        report_error(__FILE__, __LINE__);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
@@ -439,12 +439,13 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -457,7 +458,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
         protocol_buffers.steps_ptr +
@@ -480,7 +481,8 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
@@ -535,7 +537,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Rank tid's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
     uint64_t counters_of_lane = 0;
@@ -594,12 +596,13 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -612,7 +615,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
         protocol_buffers.steps_ptr +
@@ -640,7 +643,8 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
@@ -689,7 +693,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Rank tid's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
     uint64_t counters_of_lane = 0;

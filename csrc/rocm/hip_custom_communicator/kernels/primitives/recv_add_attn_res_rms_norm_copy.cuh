@@ -19,13 +19,13 @@ namespace hip_custom_communicator {
 
 namespace internal::recv_add_attn_res_rms_norm_copy {
 
-// A checked build's failed check: it says where, from the wave's first active
-// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// A checked build's failed check reported: one line saying where (the file
+// and line of the check, the block and thread), from the wave's first active
+// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up the same way (give_up), and the results the wave did not write
-// fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void check_failed(
-    const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
+// gives up, and the results the wave did not write fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
+    const char* file, int line) {
   const uint64_t active = __builtin_amdgcn_read_exec();
   const uint32_t lane =
       __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
@@ -55,7 +55,7 @@ DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
       __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   static_assert(P == 8, "a word is 8 values");
   static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                 "fp32 terms or a 16-bit dtype");
@@ -733,7 +733,7 @@ DINLINE void simple_push(
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -743,7 +743,8 @@ DINLINE void simple_push(
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -763,7 +764,7 @@ DINLINE void simple_push(
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -783,7 +784,7 @@ DINLINE void simple_push(
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
         ((CountersTable)protocol_buffers
@@ -801,7 +802,7 @@ DINLINE void simple_push(
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        check_failed();
+        report_error(__FILE__, __LINE__);
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -897,7 +898,8 @@ DINLINE void simple_push(
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -1114,7 +1116,7 @@ DINLINE void simple_pull(
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -1124,7 +1126,8 @@ DINLINE void simple_pull(
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -1144,7 +1147,7 @@ DINLINE void simple_pull(
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    check_failed();
+    report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -1164,7 +1167,7 @@ DINLINE void simple_pull(
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      check_failed();
+      report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
         ((CountersTable)protocol_buffers
@@ -1182,7 +1185,7 @@ DINLINE void simple_pull(
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        check_failed();
+        report_error(__FILE__, __LINE__);
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -1301,7 +1304,8 @@ DINLINE void simple_pull(
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
