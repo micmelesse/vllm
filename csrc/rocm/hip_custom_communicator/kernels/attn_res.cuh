@@ -13,6 +13,20 @@
 
 namespace hip_custom_communicator {
 
+namespace internal {
+// Calls f with the integral_constant that equals value, of those below COUNT:
+// a run-time number picks the code built for it.
+template <int COUNT, typename F, int AT = 0>
+DINLINE void for_one_below(int value, F&& f) {
+  if constexpr (AT < COUNT) {
+    if (value == AT)
+      f(std::integral_constant<int, AT>{});
+    else
+      for_one_below<COUNT, F, AT + 1>(value, static_cast<F&&>(f));
+  }
+}
+}  // namespace internal
+
 template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, Layout LAYOUT,
           bool TAIL, typename DTYPE, int ROWS, int K, int P>
 DINLINE void attn_res(

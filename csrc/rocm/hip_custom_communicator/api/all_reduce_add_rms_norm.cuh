@@ -242,20 +242,15 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   // The message a block sends a round, in elements: the one-shot's tile
   // row, the two-shot's share (exact, the tile; INT4, a group a lane).
   const int64_t elems = pack_bytes / e;
-  const int64_t span =
+  // A row of the inbox is what the kernel moves a trip: the one-shot's tile
+  // row; the two-shot's piece of a part (exact, a rank's share of the tile;
+  // INT4, a group a lane). A step is as many pieces as a chunk has rows.
+  const int64_t share_n = (tile_n + s.world - 1) / s.world;
+  const int64_t row_elems =
       algorithm == AllReduceAddRmsNormKernelAlgorithm::one_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
       : quantize_int4 ? block_x / s.world * kInt4Group
-                      : (tile_n + elems - 1) / elems * elems;
-  // A row of the inbox: the two-shot's no longer than its share. A phase is
-  // as many of a block's tiles as a chunk has rows (REGIONS).
-  int64_t row_elems = span;
-  if (algorithm != AllReduceAddRmsNormKernelAlgorithm::one_shot) {
-    const int64_t unit = quantize_int4 ? kInt4Group : elems;
-    const int64_t units = quantize_int4 ? int4_groups(n) : n / elems;
-    const int64_t slice = (units + s.world - 1) / s.world * unit;
-    row_elems = std::min(span, slice);
-  }
+                      : (share_n + elems - 1) / elems * elems;
   const std::optional<ProtocolBuffers> protocol_buffers =
       layout_protocol_buffers(s, protocol, grid_x, row_elems, e, pack_bytes,
                               quantize_int4, chunk_size, inputs_ptr_array,

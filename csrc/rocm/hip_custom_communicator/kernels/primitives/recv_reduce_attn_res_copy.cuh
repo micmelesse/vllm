@@ -15,6 +15,20 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
+// This file's own: the code built for a run-time number below COUNT.
+// Calls f with the integral_constant that equals value, of those below COUNT:
+// a run-time number picks the code built for it.
+template <int COUNT, typename F, int AT = 0>
+DINLINE void recv_reduce_attn_res_copy_one_below(int value, F&& f) {
+  if constexpr (AT < COUNT) {
+    if (value == AT)
+      f(std::integral_constant<int, AT>{});
+    else
+      recv_reduce_attn_res_copy_one_below<COUNT, F, AT + 1>(
+          value, static_cast<F&&>(f));
+  }
+}
+
 // A simple_push one-shot recv_reduce_copy: the phase's wait, then each of the
 // phase's tiles, every rank's copy of it in this rank's inbox at the writer's
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;
@@ -478,9 +492,9 @@ DINLINE void recv_reduce_attn_res_copy_simple_push(
           softmax_step(src0, std::integral_constant<int, TILE_K>{},
                        std::false_type{});
         // The blocks left over, fewer than TILE_K, go with the prefix.
-        internal::for_one_below<TILE_K>(num_blocks - full, [&](auto left) {
-          softmax_step(full, left, std::true_type{});
-        });
+        internal::recv_reduce_attn_res_copy_one_below<TILE_K>(
+            num_blocks - full,
+            [&](auto left) { softmax_step(full, left, std::true_type{}); });
         float inv_den[ROWS];
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
@@ -994,9 +1008,9 @@ DINLINE void recv_reduce_attn_res_copy_simple_pull(
           softmax_step(src0, std::integral_constant<int, TILE_K>{},
                        std::false_type{});
         // The blocks left over, fewer than TILE_K, go with the prefix.
-        internal::for_one_below<TILE_K>(num_blocks - full, [&](auto left) {
-          softmax_step(full, left, std::true_type{});
-        });
+        internal::recv_reduce_attn_res_copy_one_below<TILE_K>(
+            num_blocks - full,
+            [&](auto left) { softmax_step(full, left, std::true_type{}); });
         float inv_den[ROWS];
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
