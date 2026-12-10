@@ -27,7 +27,7 @@
 #include "kernels/primitives/constants.cuh"
 #include "kernels/primitives/types.cuh"
 
-namespace hip_custom_communicator {
+namespace hip_custom_communicator::types {
 
 // The modules below the host: their types and constants are the host's to name.
 using namespace kernels::primitives::types;
@@ -120,7 +120,15 @@ using AllReduceAddAttnResRmsNormKernel =
                      Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
                      false, false>);
 
+}  // namespace hip_custom_communicator::types
+
+// Every kernel instance is declared where its template's namespace is enclosed.
+namespace hip_custom_communicator {
 #include "hip_custom_communicator_instances.inc"
+}  // namespace hip_custom_communicator
+
+namespace hip_custom_communicator::types {
+
 #include "hip_custom_communicator_builds.inc"
 
 // The captured inputs' tables (register_graph): a slot a captured zero-copy
@@ -222,8 +230,8 @@ struct CommsState {
   InputTables input_tables;
 };
 
-}  // namespace hip_custom_communicator
-
 using OpenWire = std::tuple<std::optional<int64_t>, int64_t, std::string>;
 
 using ErrorCode = std::optional<int64_t>;
+
+}  // namespace hip_custom_communicator::types

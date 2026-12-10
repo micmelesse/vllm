@@ -6,13 +6,16 @@
 #include "types.cuh"
 #include "common.h"
 
-ErrorCode hip_custom_communicator_close(int64_t state, bool alone) {
-  using namespace hip_custom_communicator;
-  if (state == 0) return error_code(Error::not_open);
+namespace hip_custom_communicator::close {
+
+using namespace types;
+
+ErrorCode close(int64_t state, bool alone) {
+  if (state == 0) return common::error_code(Error::not_open);
   auto* s = reinterpret_cast<CommsState*>(state);
   ErrorCode first;
-  if (!alone && !all_gathered(*s->group, "1", s->timeout_seconds)) {
-    first = error_code(Error::exchange_failed);
+  if (!alone && !common::all_gathered(*s->group, "1", s->timeout_seconds)) {
+    first = common::error_code(Error::exchange_failed);
     alone = true;
   }
   std::vector<char*> borrowed = s->symmetric.peers;
@@ -21,10 +24,11 @@ ErrorCode hip_custom_communicator_close(int64_t state, bool alone) {
   for (char* base : borrowed)
     if (hipIpcCloseMemHandle(base) != hipSuccess) {
       (void)hipGetLastError();
-      if (!first) first = error_code(Error::hip_failed);
+      if (!first) first = common::error_code(Error::hip_failed);
     }
-  if (!alone && !all_gathered(*s->group, "1", s->timeout_seconds) && !first)
-    first = error_code(Error::exchange_failed);
+  if (!alone && !common::all_gathered(*s->group, "1", s->timeout_seconds) &&
+      !first)
+    first = common::error_code(Error::exchange_failed);
   for (const void* p :
        {static_cast<const void*>(s->symmetric.unfenced),
         static_cast<const void*>(s->symmetric.lamport),
@@ -41,8 +45,10 @@ ErrorCode hip_custom_communicator_close(int64_t state, bool alone) {
         static_cast<const void*>(s->input_tables.device)})
     if (p != nullptr && hipFree(const_cast<void*>(p)) != hipSuccess) {
       (void)hipGetLastError();
-      if (!first) first = error_code(Error::hip_failed);
+      if (!first) first = common::error_code(Error::hip_failed);
     }
   delete s;
   return first;
 }
+
+}  // namespace hip_custom_communicator::close

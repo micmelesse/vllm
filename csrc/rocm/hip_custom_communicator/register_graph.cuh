@@ -6,7 +6,9 @@
 #include "types.cuh"
 #include "common.h"
 
-namespace hip_custom_communicator {
+namespace hip_custom_communicator::register_graph {
+
+using namespace types;
 
 // The exchange of the pending inputs and the tables' fill, apart from
 // register_graph so register_graph releases the capture's slots in one place
@@ -41,15 +43,15 @@ inline ErrorCode register_pending(CommsState& s) {
   std::string header(1, made ? '1' : '0');
   header.append(reinterpret_cast<const char*>(&count), sizeof(count));
   const std::optional<std::vector<std::string>> headers =
-      all_gathered(*s.group, header, s.timeout_seconds);
-  if (!headers) return error_code(Error::exchange_failed);
-  if (!made) return error_code(Error::hip_failed);
+      common::all_gathered(*s.group, header, s.timeout_seconds);
+  if (!headers) return common::error_code(Error::exchange_failed);
+  if (!made) return common::error_code(Error::hip_failed);
   for (const std::string& h : *headers)
-    if (h != header) return error_code(Error::ranks_disagree);
+    if (h != header) return common::error_code(Error::ranks_disagree);
   if (count == 0) return std::nullopt;
   const std::optional<std::vector<std::string>> everyone =
-      all_gathered(*s.group, mine, s.timeout_seconds);
-  if (!everyone) return error_code(Error::exchange_failed);
+      common::all_gathered(*s.group, mine, s.timeout_seconds);
+  if (!everyone) return common::error_code(Error::exchange_failed);
 
   std::vector<const void*> tables(static_cast<size_t>(count * s.world),
                                   nullptr);
@@ -71,7 +73,7 @@ inline ErrorCode register_pending(CommsState& s) {
         if (hipIpcOpenMemHandle(&base, h, hipIpcMemLazyEnablePeerAccess) !=
             hipSuccess) {
           (void)hipGetLastError();
-          return error_code(Error::hip_failed);
+          return common::error_code(Error::hip_failed);
         }
         it = s.input_tables.opened.emplace(key, static_cast<char*>(base)).first;
       }
@@ -85,24 +87,21 @@ inline ErrorCode register_pending(CommsState& s) {
             tables.data() + i * s.world, s.world * sizeof(void*),
             hipMemcpyHostToDevice) != hipSuccess) {
       (void)hipGetLastError();
-      return error_code(Error::hip_failed);
+      return common::error_code(Error::hip_failed);
     }
   return std::nullopt;
 }
-
-}  // namespace hip_custom_communicator
 
 // After a capture, before any replay: every rank's captured inputs exchanged
 // and their slots filled, and the slots filed under `graph`, the id the
 // caller gives the captured graph, which owns them until release_graph. A
 // collective: every rank calls it after the same capture.
-ErrorCode hip_custom_communicator_register_graph(int64_t state, int64_t graph) {
-  using namespace hip_custom_communicator;
-  if (state == 0) return error_code(Error::not_open);
+ErrorCode register_graph(int64_t state, int64_t graph) {
+  if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   InputTables& tables = s.input_tables;
   const ErrorCode error = tables.graphs.count(graph)
-                              ? error_code(Error::field_out_of_range)
+                              ? common::error_code(Error::field_out_of_range)
                               : register_pending(s);
   // On an error, the capture's slots go back unregistered: no graph replays
   // them.
@@ -115,3 +114,5 @@ ErrorCode hip_custom_communicator_register_graph(int64_t state, int64_t graph) {
   tables.pending_slots.clear();
   return error;
 }
+
+}  // namespace hip_custom_communicator::register_graph

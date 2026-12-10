@@ -362,13 +362,13 @@ def emit(generated: list[Generated], out: Path) -> None:
         "// Every kernel instance, compiled in its build's own file; declared here so",
         "// the host instantiates none.",
         (
-            f"static_assert(kPackBytes == {PACK_BYTES}, \"builds.py's widest pack "
-            "is not the host's\");"
+            f"static_assert(types::kPackBytes == {PACK_BYTES}, "
+            "\"builds.py's widest pack is not the host's\");"
         ),
-        "static_assert(kWorlds == std::array<int, 3>{"
+        "static_assert(types::kWorlds == std::array<int, 3>{"
         + ", ".join(map(str, WORLDS))
         + "}, \"builds.py's worlds are not the host's\");",
-        "static_assert(kDtypes == std::array<at::ScalarType, 2>{"
+        "static_assert(types::kDtypes == std::array<at::ScalarType, 2>{"
         + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
         + "}, \"builds.py's dtypes are not the host's\");",
         "",

@@ -9,48 +9,49 @@
 #include "../ops.h"
 #include "types.cuh"
 #include "common.h"
+#include "close.cuh"
 
-OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
-                                      int64_t max_rows, int64_t max_cols,
-                                      int64_t simple_blocks,
-                                      int64_t chunk_bytes,
-                                      int64_t input_table_slots,
-                                      double timeout_seconds) {
-  using namespace hip_custom_communicator;
+namespace hip_custom_communicator::open {
 
+using namespace types;
+
+OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
+              int64_t max_cols, int64_t simple_blocks, int64_t chunk_bytes,
+              int64_t input_table_slots, double timeout_seconds) {
   c10::intrusive_ptr<c10d::ProcessGroup> process_group;
   try {
     process_group = c10d::resolve_process_group(group);
   } catch (const std::exception&) {
-    return {error_code(Error::no_such_group), 0, ""};
+    return {common::error_code(Error::no_such_group), 0, ""};
   }
   const int64_t rank = process_group->getRank();
   const int64_t world = process_group->getSize();
   for (const int64_t v : {rank, world, device})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
-      return {error_code(Error::field_out_of_range), 0, ""};
+      return {common::error_code(Error::field_out_of_range), 0, ""};
   if (rank < 0 || rank >= world ||
       std::find(kWorlds.begin(), kWorlds.end(), world) == kWorlds.end())
-    return {error_code(Error::world_not_built), 0, ""};
+    return {common::error_code(Error::world_not_built), 0, ""};
   if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 || chunk_bytes < 1 ||
       input_table_slots < 1)
-    return {error_code(Error::field_not_positive), 0, ""};
+    return {common::error_code(Error::field_not_positive), 0, ""};
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, static_cast<int>(device)) != hipSuccess) {
     (void)hipGetLastError();
-    return {error_code(Error::device_not_built), 0, ""};
+    return {common::error_code(Error::device_not_built), 0, ""};
   }
   const std::string name = prop.gcnArchName;
   const std::string arch = name.substr(0, name.find(':'));
   if (hipSetDevice(static_cast<int>(device)) != hipSuccess)
-    return {error_code(Error::hip_failed), 0, ""};
+    return {common::error_code(Error::hip_failed), 0, ""};
 
   hipFuncAttributes attrs;
   const hipError_t found =
       hipFuncGetAttributes(&attrs, kAllReduceInstances[0].kernel);
   (void)hipGetLastError();
-  if (found != hipSuccess) return {error_code(Error::device_not_built), 0, ""};
+  if (found != hipSuccess)
+    return {common::error_code(Error::device_not_built), 0, ""};
   int khz = 0, lds = 0, cus = 0, threads_a_cu = 0, wave = 0;
   size_t scratch = 0;
   if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate,
@@ -65,10 +66,10 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
                             hipDeviceAttributeMaxThreadsPerMultiProcessor,
                             static_cast<int>(device)) != hipSuccess ||
       hipDeviceGetLimit(&scratch, hipExtLimitScratchMax) != hipSuccess)
-    return {error_code(Error::hip_failed), 0, ""};
+    return {common::error_code(Error::hip_failed), 0, ""};
   hipUUID uuid{};
   if (hipDeviceGetUuid(&uuid, static_cast<int>(device)) != hipSuccess)
-    return {error_code(Error::hip_failed), 0, ""};
+    return {common::error_code(Error::hip_failed), 0, ""};
 
   const int64_t max_blocks = int64_t{cus} * (threads_a_cu / wave);
   // A Simple protocol's counters, after its inbox in its buffer.
@@ -88,7 +89,7 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   // counters hold, and each region where an INT4 payload's scales align.
   if (simple_blocks > std::min(max_blocks, lamport_blocks) ||
       chunk_bytes % kInt4ScalesAlign != 0)
-    return {error_code(Error::field_out_of_range), 0, ""};
+    return {common::error_code(Error::field_out_of_range), 0, ""};
 
   const int64_t scratch_shares = 16;
 
@@ -192,15 +193,15 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   }
   if (!made || hipDeviceSynchronize() != hipSuccess) {
     (void)hipGetLastError();
-    (void)hip_custom_communicator_close(reinterpret_cast<int64_t>(s), true);
-    return {error_code(Error::hip_failed), 0, ""};
+    (void)close::close(reinterpret_cast<int64_t>(s), true);
+    return {common::error_code(Error::hip_failed), 0, ""};
   }
 
   const std::optional<std::vector<std::string>> everyone =
-      all_gathered(*process_group, mine, timeout_seconds);
+      common::all_gathered(*process_group, mine, timeout_seconds);
   if (!everyone) {
-    (void)hip_custom_communicator_close(reinterpret_cast<int64_t>(s), true);
-    return {error_code(Error::exchange_failed), 0, ""};
+    (void)close::close(reinterpret_cast<int64_t>(s), true);
+    return {common::error_code(Error::exchange_failed), 0, ""};
   }
 
   std::optional<Error> failed;
@@ -263,46 +264,19 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
   }
   (void)hipGetLastError();
 
-  const std::optional<std::vector<std::string>> opened = all_gathered(
+  const std::optional<std::vector<std::string>> opened = common::all_gathered(
       *process_group, std::string(1, failed ? '0' : '1'), timeout_seconds);
   const bool everyone_opened =
       opened && std::count(opened->begin(), opened->end(), "1") == world;
   if (!everyone_opened) {
-    (void)hip_custom_communicator_close(reinterpret_cast<int64_t>(s), !opened);
-    return {error_code(failed    ? *failed
-                       : !opened ? Error::exchange_failed
-                                 : Error::ranks_disagree),
+    (void)close::close(reinterpret_cast<int64_t>(s), !opened);
+    return {common::error_code(failed    ? *failed
+                               : !opened ? Error::exchange_failed
+                                         : Error::ranks_disagree),
             0, ""};
   }
 
   return {std::nullopt, reinterpret_cast<int64_t>(s), s->device.arch};
 }
 
-// For the tests: views of the state the protocols keep from launch to launch,
-// this rank's Lamport inbox (bytes), the steps ([protocol][block][wave],
-// STEPS), simple_push's counters and simple_pull's (each [tail, head][block]
-// [peer], COUNTERS) and the status record (StatusField), so a test
-// can check what every launch must leave: the inbox all the sentinel, every
-// slot of a block at one step and the steps equal on every rank, every counter
-// of a block at its step (every round posted was read), and no wait given up.
-// No copy; the views live as long as the communicator.
-std::vector<torch::Tensor> hip_custom_communicator_inspect(int64_t state) {
-  using namespace hip_custom_communicator;
-  TORCH_CHECK(state != 0, "hip_custom_communicator_inspect: not open");
-  CommsState& s = *reinterpret_cast<CommsState*>(state);
-  const auto on = torch::TensorOptions().device(torch::kCUDA, s.device.index);
-  return {
-      torch::from_blob(s.symmetric.lamport, {s.symmetric.lamport_bytes},
-                       on.dtype(torch::kUInt8)),
-      torch::from_blob(s.steps, {4, s.step_blocks, int64_t{kStepWaves}},
-                       on.dtype(torch::kInt32)),
-      torch::from_blob(s.symmetric.simple_push + s.symmetric.inbox_bytes,
-                       {2, s.symmetric.max_blocks, int64_t{s.world}},
-                       on.dtype(torch::kInt32)),
-      torch::from_blob(s.symmetric.simple_pull + s.symmetric.inbox_bytes,
-                       {2, s.symmetric.max_blocks, int64_t{s.world}},
-                       on.dtype(torch::kInt32)),
-      torch::from_blob(s.status_device, {int64_t{kStatusFields}},
-                       on.dtype(torch::kInt32)),
-  };
-}
+}  // namespace hip_custom_communicator::open
