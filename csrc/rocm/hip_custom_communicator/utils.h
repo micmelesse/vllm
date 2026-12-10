@@ -61,8 +61,8 @@ inline void take_slot(InputTables& tables, const void* input) {
   tables.pending.push_back(input);
 }
 
-// A launch's protocol buffers (ProtocolBuffers, kernels/types.cuh): the
-// protocol's inbox laid out for `blocks` blocks and rows of `row_elems`
+// A launch's protocol buffers (ProtocolBuffers, kernels/primitives/types.cuh):
+// the protocol's inbox laid out for `blocks` blocks and rows of `row_elems`
 // elements of `elem_bytes` each, its counters and its steps; none when the
 // inbox cannot hold a row. Each protocol has one layout. LL's and Lamport's
 // are fixed lines, a row a block, so a row keeps its place from launch to

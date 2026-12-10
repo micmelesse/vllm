@@ -2,12 +2,17 @@
 
 // All-reduce kernels, one function per algorithm.
 
-#include "types.cuh"
+#include "primitives/constants.cuh"
+#include "primitives/types.cuh"
 #include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
 #include "primitives/send.cuh"
 #include "primitives/send_all.cuh"
+
+#ifndef DINLINE
+  #define DINLINE __device__ __forceinline__
+#endif
 
 namespace hip_custom_communicator {
 

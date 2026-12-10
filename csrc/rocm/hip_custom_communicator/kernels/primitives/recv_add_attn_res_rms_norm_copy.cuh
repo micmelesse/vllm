@@ -8,11 +8,8 @@
 // One function a protocol (namespace internal); the public function only picks
 // the protocol's.
 
-#include <hip/hip_runtime.h>
-
-#include <cstdint>
-#include <limits>
-#include <type_traits>
+#include "constants.cuh"
+#include "types.cuh"
 
 #ifndef DINLINE
   #define DINLINE __device__ __forceinline__
@@ -21,181 +18,6 @@
 namespace hip_custom_communicator {
 
 namespace internal {
-
-// EVERYTHING THIS PRIMITIVE USES IS IN THIS FILE: it includes nothing of ours.
-// What it is handed (the protocol buffers, the protocol) it takes as template
-// arguments. The types and constants below are this file's own copies of the
-// layout host and device agree on; the op kernels hold the ones the host
-// reads (kernels/types.cuh).
-namespace recv_add_attn_res_rms_norm_copy {
-
-// THE CONSTANTS host and device both read.
-
-// Lamport's sentinel: an inbox position holds it until its data arrives. It is
-// a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so
-// data never carries it.
-constexpr uint16_t kLamportEmpty = 0xffff;
-
-// STEPS: a block's step names its rounds, a round a tile: the next after the
-// last (0 is none). LL writes it in every line and waits for it; Lamport takes
-// its bank from it; the Simple protocols post it to their counters. It is the
-// protocol's memory, kept between calls and launches: a slot a block and wave,
-// kStepWaves a block, each written by its wave alone (a store need not land
-// before its wave goes on, so two waves storing one slot could leave the
-// older step last). send reads its wave's slot; recv reads it, advances it
-// and writes it back, and wave 0 writes the same step to the slots of the
-// waves the launch's block does not have, so every slot of a block holds the
-// block's step when a launch ends, whatever the next launch's block size. The
-// Simple protocols' step is a phase's, held in a register (ProtocolBuffers'
-// step): each wave reads its slot at the launch's first primitive,
-// and each wait advances the register and has wave 0 write the block's step
-// to all of the block's slots, a lane a slot (one writer, so no older step
-// lands last). A leaf takes the step as a Connection (types.cuh), its first
-// word.
-// LL alternates two banks; Lamport three, so a bank it re-armed is written
-// again only after this rank's sends two tiles later, and the next tile's recv
-// polls before those: a poll that returns has the wave's earlier stores, the
-// re-arm, behind it (recv_lamport), so nothing waits for the re-arm. The wrap
-// skips 0 and keeps consecutive steps in different banks of two and of three
-// (0xfffffffe, then 3).
-constexpr int kConnectionWords = 4;
-constexpr int kStepWaves = 16;
-constexpr int kLlBanks = 2;
-constexpr int kLamportBanks = 3;
-constexpr int kSimpleBanks = 2;
-constexpr uint32_t kLastStep = 0xfffffffeu;
-
-#ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
-  #define HIP_CUSTOM_COMMUNICATOR_DEBUG 0
-#endif
-
-constexpr int kInt4Group = 32;
-constexpr int kInt4Lowest = -8;
-constexpr int kInt4Highest = 7;
-constexpr int kInt4WordBytes = 4;
-constexpr int kInt4ScaleBytes = 2;
-constexpr uint32_t kInt4ZeroWord = 0x88888888u;
-
-constexpr int kInt4GroupPacks = kInt4Group / (2 * kInt4WordBytes);
-
-// Whether an INT4 two-shot sums a tile in one lane group's registers, every
-// rank's part of it in each thread, quantized once and sent to every rank
-// (true), or a lane group a rank, reduced across them (false). Measured on
-// gfx950 against release: the register sum is 1 to 6 us faster at TP 4 and
-// 3.5 to 5 us slower at TP 8, where each thread holds 8 ranks' parts.
-template <int WORLD>
-inline constexpr bool kInt4SumInRegisters = WORLD <= 4;
-
-constexpr int64_t kInt4ScalesAlign = 256;
-constexpr int kLineBytes = 16;
-constexpr int kLinePayloadBytes = kLineBytes / 2;
-
-// THE TYPES host and device both read.
-
-template <typename DTYPE, int VEC_SIZE>
-struct __align__(sizeof(DTYPE) * VEC_SIZE) vec {
-  DTYPE d[VEC_SIZE];
-};
-
-template <typename DTYPE, int PACK_BYTES>
-struct traits {
-  static constexpr int N = PACK_BYTES / sizeof(DTYPE);
-};
-
-typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
-typedef __attribute__((address_space(1))) u32x4 global_u32x4;
-typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
-
-// A pack's raw bytes, moved in one access.
-template <int BYTES>
-using raw_t = std::conditional_t<
-    BYTES == 16, u32x4,
-    std::conditional_t<BYTES == 8, u32x2,
-                       std::conditional_t<BYTES == 4, uint32_t, uint16_t>>>;
-
-// A block's connection: its step, then what a protocol keeps with it (STEPS,
-// constants.cuh).
-using Connection = int32_t[1][1][kConnectionWords];
-
-enum class Where : uint32_t {
-  start = 1,
-  peer_barrier,
-};
-
-enum class FlagState : uint32_t {
-  clear = 0,
-  arrived = 1,
-};
-
-enum class FaultState : uint32_t {
-  none = 0,
-  writing = 1,
-  written = 2,
-};
-
-enum class StatusField : int {
-  abort,
-  state,
-  where,
-  rank,
-  block,
-  peer,
-  count,
-  want,
-  elapsed_low,
-
-  elapsed_high,
-};
-
-constexpr int kStatusFields = static_cast<int>(StatusField::elapsed_high) + 1;
-
-typedef float f32x2 __attribute__((ext_vector_type(2)));
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-
-template <typename U>
-constexpr bool kBf16 = sizeof(U) == 2 && std::numeric_limits<U>::digits == 8;
-
-typedef __attribute__((address_space(1))) uint32_t global_u32;
-typedef __attribute__((address_space(1))) __fp16 global_f16;
-
-// How a receiver knows a peer's data has arrived. ll: a flag in every line,
-// half the line payload. lamport: the data, its sentinel gone. simple_push:
-// the data in the receiver's inbox, then a counter (COUNTERS). simple_pull:
-// the data in the sender's own inbox, then a counter; the receiver loads it.
-enum class Protocol { ll, lamport, simple_push, simple_pull };
-
-// The elements a thread packs per access in the one-shot's tile. An LL line is
-// half data, so exact LL packs no wider than a line's payload; Lamport's is all
-// data.
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
-constexpr int kTilePackElems =
-    QUANTIZE_INT4 || PROTOCOL != Protocol::ll
-        ? traits<DTYPE, PACK_BYTES>::N
-        : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
-              static_cast<int>(sizeof(DTYPE));
-
-// COUNTERS: a Simple protocol's head and tail, a pair a block and peer, in
-// each rank's buffer of that protocol after its inbox, polled where they live.
-// A block's tail[peer] is the last round peer sent it; its head[peer] the last
-// round peer read from it. A round is a tile, named by the block's step.
-// simple_push and simple_pull each have their own; no protocol touches
-// another's.
-enum class Counter : int { tail, head };
-
-// THE INT4 PAYLOAD'S SIZES, which host and device both compute.
-
-__host__ __device__ constexpr int64_t int4_groups(int64_t n) {
-  return (n + kInt4Group - 1) / kInt4Group;
-}
-
-__host__ __device__ constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
-  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
-         kInt4ScalesAlign;
-}
-
-__host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
-  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
-}
 
 // THIS FILE'S OWN copies of what every primitive needs (nothing is shared
 // with another file): a checked build's failed check, a pointer table's
@@ -1005,8 +827,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
 // w.
 template <int TILE_K, bool CHUNKED, typename DTYPE, int WORLD, int TILE_N,
           int ROW_TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4,
-          typename BUFFERS>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4>
 DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
     int size_m, int size_n, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
@@ -1018,8 +839,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m,
     int64_t prefix_output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    int num_blocks, float eps, float output_eps, BUFFERS& protocol_buffers,
-    int offset, int count) {
+    int num_blocks, float eps, float output_eps,
+    ProtocolBuffers& protocol_buffers, int offset, int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -1318,8 +1139,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
 // the output at slice w's place. A lane group a writer, w.
 template <int TILE_K, bool CHUNKED, typename DTYPE, int WORLD, int TILE_N,
           int ROW_TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4,
-          typename BUFFERS>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4>
 DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
     int size_m, int size_n, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
@@ -1331,8 +1151,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m,
     int64_t prefix_output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    int num_blocks, float eps, float output_eps, BUFFERS& protocol_buffers,
-    int offset, int count) {
+    int num_blocks, float eps, float output_eps,
+    ProtocolBuffers& protocol_buffers, int offset, int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -1630,17 +1450,15 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   (void)block_output_stride_n;
 }
 
-}  // namespace recv_add_attn_res_rms_norm_copy
-
 }  // namespace internal
 
 // TILE_N: the elements a group of threads moves a trip (a piece of a part).
 // ROW_TILE_N: the elements of a row the block's registers hold, the op's
 // step's span.
-template <auto PROTOCOL, int TILE_K, bool CHUNKED, bool QUANTIZE_INT4,
+template <Protocol PROTOCOL, int TILE_K, bool CHUNKED, bool QUANTIZE_INT4,
           typename DTYPE, int WORLD, int TILE_N, int ROW_TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS,
-          bool TAIL, typename BUFFERS>
+          bool TAIL>
 DINLINE void recv_add_attn_res_rms_norm_copy(
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
     int size_m, int size_n, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
@@ -1652,9 +1470,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m,
     int64_t prefix_output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    int num_blocks, float eps, float output_eps, BUFFERS& protocol_buffers,
-    int offset, int count) {
-  using Protocol = decltype(PROTOCOL);
+    int num_blocks, float eps, float output_eps,
+    ProtocolBuffers& protocol_buffers, int offset, int count) {
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused AttnRes is simple_push's or simple_pull's");
