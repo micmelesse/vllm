@@ -144,4 +144,8 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         inputs_buffer, chunk_size_m);
 }
 
+// The instances the build compiles, each in its build's own file (builds.py):
+// declared, so that no file that names one instantiates it.
+#include "hip_custom_communicator_all_reduce_instances.inc"
+
 }  // namespace hip_custom_communicator::kernels::all_reduce

@@ -9,11 +9,13 @@
 #include "../ops.h"
 #include "types.cuh"
 #include "common.h"
+#include "constants.cuh"
 #include "close.cuh"
 
 namespace hip_custom_communicator::open {
 
 using namespace types;
+using namespace constants;
 
 OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
               int64_t max_cols, int64_t simple_blocks, int64_t chunk_bytes,

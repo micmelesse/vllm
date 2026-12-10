@@ -120,17 +120,6 @@ using AllReduceAddAttnResRmsNormKernel =
                      Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
                      false, false>);
 
-}  // namespace hip_custom_communicator::types
-
-// Every kernel instance is declared where its template's namespace is enclosed.
-namespace hip_custom_communicator {
-#include "hip_custom_communicator_instances.inc"
-}  // namespace hip_custom_communicator
-
-namespace hip_custom_communicator::types {
-
-#include "hip_custom_communicator_builds.inc"
-
 // The captured inputs' tables (register_graph): a slot a captured zero-copy
 // launch, every rank's address of that launch's input, which the kernel reads
 // at the address the capture recorded. A launch's input is known on its own

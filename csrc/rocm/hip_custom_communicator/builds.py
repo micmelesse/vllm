@@ -313,6 +313,16 @@ def emit(generated: list[Generated], out: Path) -> None:
     tables = [
         GENERATED,
         "// Each kernel's instance table, a row for every compiled instance.",
+        (
+            f"static_assert(types::kPackBytes == {PACK_BYTES}, "
+            "\"builds.py's widest pack is not the host's\");"
+        ),
+        "static_assert(types::kWorlds == std::array<int, 3>{"
+        + ", ".join(map(str, WORLDS))
+        + "}, \"builds.py's worlds are not the host's\");",
+        "static_assert(types::kDtypes == std::array<at::ScalarType, 2>{"
+        + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
+        + "}, \"builds.py's dtypes are not the host's\");",
         "",
     ]
     # A kernel the table builds nothing of still has its (empty) table, for
@@ -357,22 +367,9 @@ def emit(generated: list[Generated], out: Path) -> None:
         tables += ["};", ""]
     write(out, "\n".join(tables))
 
-    declared = [
-        GENERATED,
-        "// Every kernel instance, compiled in its build's own file; declared here so",
-        "// the host instantiates none.",
-        (
-            f"static_assert(types::kPackBytes == {PACK_BYTES}, "
-            "\"builds.py's widest pack is not the host's\");"
-        ),
-        "static_assert(types::kWorlds == std::array<int, 3>{"
-        + ", ".join(map(str, WORLDS))
-        + "}, \"builds.py's worlds are not the host's\");",
-        "static_assert(types::kDtypes == std::array<at::ScalarType, 2>{"
-        + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
-        + "}, \"builds.py's dtypes are not the host's\");",
-        "",
-    ]
+    # Every kernel instance, compiled in its build's own file, is declared in
+    # its kernel's file (its namespace), so no includer instantiates one.
+    declared: dict[str, list[str]] = {kernel: [GENERATED] for kernel in KERNELS}
     for build, compiled in files:
         body = [
             f"{GENERATED} {build}",
@@ -391,11 +388,15 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
         ]
         write(out_dir / build.file_name(), "\n".join(body))
-        declared += [
+        declared[build.kernel] += [
             f"extern template __global__ decltype({i.template()}) {i.template()};"
             for i in compiled
         ]
-    write(out_dir / "hip_custom_communicator_instances.inc", "\n".join(declared) + "\n")
+    for kernel, lines in declared.items():
+        write(
+            out_dir / f"hip_custom_communicator_{kernel}_instances.inc",
+            "\n".join(lines) + "\n",
+        )
     write(
         out_dir / "hip_custom_communicator_instances.txt",
         "".join(build.file_name() + "\n" for build, _ in files),

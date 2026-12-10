@@ -5,11 +5,13 @@
 #include "../ops.h"
 #include "types.cuh"
 #include "common.h"
+#include "constants.cuh"
 #include "kernels/all_reduce.cuh"
 
 namespace hip_custom_communicator::all_reduce {
 
 using namespace types;
+using namespace constants;
 
 ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
                      const std::string& algorithm_name,

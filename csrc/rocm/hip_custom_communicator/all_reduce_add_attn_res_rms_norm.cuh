@@ -6,12 +6,14 @@
 #include "../ops.h"
 #include "types.cuh"
 #include "common.h"
+#include "constants.cuh"
 #include "kernels/all_reduce.cuh"
 #include "kernels/all_reduce_add_attn_res_rms_norm.cuh"
 
 namespace hip_custom_communicator::all_reduce_add_attn_res_rms_norm {
 
 using namespace types;
+using namespace constants;
 
 ErrorCode all_reduce_add_attn_res_rms_norm(
     int64_t state, torch::Tensor& input,
