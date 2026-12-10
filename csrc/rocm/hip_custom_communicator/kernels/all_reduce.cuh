@@ -2,8 +2,7 @@
 
 // All-reduce kernels, one function per algorithm.
 
-#include "common/common.cuh"
-#include "common/types.cuh"
+#include "types.cuh"
 #include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"

@@ -5,12 +5,95 @@
 // of its protocol: the wait, where the chunk's pieces are, the pieces moved,
 // the post. The public function only picks the protocol's.
 
-#include "../common/common.cuh"
-#include "../common/types.cuh"
+#include "../types.cuh"
 
 namespace hip_custom_communicator {
 
 namespace internal {
+
+// THIS FILE'S OWN copies of what every primitive needs (nothing is shared
+// with another file): a checked build's failed check, a pointer table's
+// entry, a wait given up, an INT4 group to and from an inbox.
+
+// A checked build's failed check: it says where, from the wave's first active
+// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// says nothing); this way the launch finishes, a peer waiting on this rank
+// gives up the same way (give_up), and the results the wave did not write
+// fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void
+recv_reduce_copy_check_failed(const char* file = __builtin_FILE(),
+                              int line = __builtin_LINE()) {
+  const uint64_t active = __builtin_amdgcn_read_exec();
+  const uint32_t lane =
+      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
+  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
+    printf(
+        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
+        "%u)\n",
+        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
+  __builtin_amdgcn_endpgm();
+}
+
+template <typename U = void, typename T>
+DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
+recv_reduce_copy_ptr_array_at(T* const* x_ptr_array, int x_ptr_array_size,
+                              int r) {
+  r = __builtin_amdgcn_readfirstlane(r);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (r < 0 || r >= x_ptr_array_size))
+    recv_reduce_copy_check_failed();
+  typedef T* Entry;
+  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
+      ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
+}
+
+DINLINE void recv_reduce_copy_give_up(uint32_t* status_ptr,
+                                      int64_t status_stride_field,
+                                      int status_size_field, Where where,
+                                      int rank, uint32_t peer, uint32_t count,
+                                      uint32_t want, uint64_t waited) {
+  const auto word = [&](StatusField f) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int64_t>(f) < 0 ||
+         static_cast<int64_t>(f) >= status_size_field))
+      recv_reduce_copy_check_failed();
+    return status_ptr + static_cast<int64_t>(f) * status_stride_field;
+  };
+  uint32_t none = static_cast<uint32_t>(FaultState::none);
+  if (__scoped_atomic_compare_exchange_n(
+          word(StatusField::state), &none,
+          static_cast<uint32_t>(FaultState::writing), false, __ATOMIC_RELAXED,
+          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+    *word(StatusField::where) = static_cast<uint32_t>(where);
+    *word(StatusField::rank) = static_cast<uint32_t>(rank);
+    *word(StatusField::block) = blockIdx.x;
+    *word(StatusField::peer) = peer;
+    *word(StatusField::count) = count;
+    *word(StatusField::want) = want;
+    *word(StatusField::elapsed_low) = static_cast<uint32_t>(waited);
+    *word(StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
+    __scoped_atomic_store_n(word(StatusField::state),
+                            static_cast<uint32_t>(FaultState::written),
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+  }
+  // A checked build says what it waited for, a line a wave, before it stops:
+  // the trap alone says only that something did.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
+    printf(
+        "hip_custom_communicator give_up: where %u rank %d block %u thread "
+        "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
+        static_cast<uint32_t>(where), rank, blockIdx.x, threadIdx.x,
+        threadIdx.y, peer, count, want,
+        static_cast<unsigned long long>(waited));
+  // A checked build's launch finishes (check_failed); a normal build stops.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
+  __builtin_trap();
+}
+
+// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
+// element 4 bits, then a scale a group. A row's group g: its words at
+// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
+// its scale at scales_offset + (at / kInt4Group + g) scales.
 
 // An LL one-shot recv_reduce_copy: the phase's tile (a block's one, `first`),
 // every rank's copy of it in this rank's inbox, at the block's own row, in
@@ -54,7 +137,7 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
             __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
         if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
             ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-          internal::check_failed();
+          recv_reduce_copy_check_failed();
         static_assert(P == 8, "a word is 8 values");
         static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                       "fp32 terms or a 16-bit dtype");
@@ -143,7 +226,7 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -172,14 +255,15 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
   const int writer = y * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox_size_slot)
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   const int self = protocol_buffers.rank;
   const void* const inbox =
       __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
               protocol_buffers.inbox_ptr_array_size == 1
           ? protocol_buffers.inbox_ptr_array[0]
-          : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                         protocol_buffers.inbox_ptr_array_size, self);
+          : recv_reduce_copy_ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                          protocol_buffers.inbox_ptr_array_size,
+                                          self);
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot;
   const int inbox_m = protocol_buffers.inbox_size_m;
   const char* const from =
@@ -205,7 +289,7 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
           (row < 0 || row >= inbox_m || flags[i] == 0))
-        internal::check_failed();
+        recv_reduce_copy_check_failed();
       const int n = tid % kThreadsN + p * kThreadsN;
       const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
       line_at[i][p] = static_cast<uint32_t>(row) * half * kLineScale +
@@ -277,9 +361,9 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
                 seen = got[c][i][p][h][1];
                 want = flags[i];
               }
-      give_up(status_ptr, status_stride_field,
-              protocol_buffers.status_size_field, Where::start, self, peer,
-              seen, want, waited);
+      recv_reduce_copy_give_up(status_ptr, status_stride_field,
+                               protocol_buffers.status_size_field, Where::start,
+                               self, peer, seen, want, waited);
     }
     __builtin_amdgcn_endpgm();
   }
@@ -438,7 +522,7 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -467,14 +551,15 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
   const int writer = y * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox_size_slot)
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   const int self = protocol_buffers.rank;
   const void* const inbox =
       __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
               protocol_buffers.inbox_ptr_array_size == 1
           ? protocol_buffers.inbox_ptr_array[0]
-          : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                         protocol_buffers.inbox_ptr_array_size, self);
+          : recv_reduce_copy_ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                          protocol_buffers.inbox_ptr_array_size,
+                                          self);
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot;
   const int inbox_m = protocol_buffers.inbox_size_m;
   char* const from = const_cast<char*>(reinterpret_cast<const char*>(inbox)) +
@@ -499,7 +584,7 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
           row_in + static_cast<int>(flags[i] % kLamportBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
           (row < 0 || row >= inbox_m || flags[i] == 0))
-        internal::check_failed();
+        recv_reduce_copy_check_failed();
       const int n = tid % kThreadsN + p * kThreadsN;
       const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
       at[i][p] = static_cast<uint32_t>(row) * row_bytes +
@@ -564,9 +649,9 @@ DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
 #pragma unroll
           for (int p = 0; p < kPacks; ++p)
             if (waits[i][p] && empty[c][i][p]) peer = writer + c;
-      give_up(status_ptr, status_stride_field,
-              protocol_buffers.status_size_field, Where::start, self, peer,
-              kLamportEmpty, flags[0], waited);
+      recv_reduce_copy_give_up(status_ptr, status_stride_field,
+                               protocol_buffers.status_size_field, Where::start,
+                               self, peer, kLamportEmpty, flags[0], waited);
     }
     __builtin_amdgcn_endpgm();
   }
@@ -698,13 +783,13 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -724,7 +809,7 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -744,11 +829,12 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
+      recv_reduce_copy_check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        ptr_array_at(protocol_buffers.counters_ptr_array,
-                     protocol_buffers.counters_ptr_array_size, self) +
+        recv_reduce_copy_ptr_array_at(protocol_buffers.counters_ptr_array,
+                                      protocol_buffers.counters_ptr_array_size,
+                                      self) +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -762,7 +848,7 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        internal::check_failed();
+        recv_reduce_copy_check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -775,9 +861,10 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
           waited <= protocol_buffers.timeout_ticks)
         continue;
       if (!aborted && !here)
-        give_up(status_ptr, status_stride_field,
-                protocol_buffers.status_size_field, Where::peer_barrier, self,
-                static_cast<uint32_t>(tid), seen, next, waited);
+        recv_reduce_copy_give_up(
+            status_ptr, status_stride_field, protocol_buffers.status_size_field,
+            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
+            waited);
       __builtin_amdgcn_endpgm();
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -797,8 +884,9 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
           __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
                   protocol_buffers.inbox_ptr_array_size == 1
               ? protocol_buffers.inbox_ptr_array[0]
-              : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, self)) +
+              : recv_reduce_copy_ptr_array_at(
+                    protocol_buffers.inbox_ptr_array,
+                    protocol_buffers.inbox_ptr_array_size, self)) +
       region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const uint32_t slot_bytes = static_cast<uint32_t>(
@@ -809,7 +897,7 @@ DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      internal::check_failed();
+      recv_reduce_copy_check_failed();
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
@@ -892,13 +980,13 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -918,7 +1006,7 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_copy_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -938,11 +1026,12 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
+      recv_reduce_copy_check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        ptr_array_at(protocol_buffers.counters_ptr_array,
-                     protocol_buffers.counters_ptr_array_size, self) +
+        recv_reduce_copy_ptr_array_at(protocol_buffers.counters_ptr_array,
+                                      protocol_buffers.counters_ptr_array_size,
+                                      self) +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -956,7 +1045,7 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        internal::check_failed();
+        recv_reduce_copy_check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -969,9 +1058,10 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
           waited <= protocol_buffers.timeout_ticks)
         continue;
       if (!aborted && !here)
-        give_up(status_ptr, status_stride_field,
-                protocol_buffers.status_size_field, Where::peer_barrier, self,
-                static_cast<uint32_t>(tid), seen, next, waited);
+        recv_reduce_copy_give_up(
+            status_ptr, status_stride_field, protocol_buffers.status_size_field,
+            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
+            waited);
       __builtin_amdgcn_endpgm();
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -994,16 +1084,16 @@ DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      internal::check_failed();
+      recv_reduce_copy_check_failed();
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
       // Writer c's copy, in its own inbox, at this rank's slot.
-      const char* const from =
-          ptr_array_at(protocol_buffers.inbox_ptr_array,
-                       protocol_buffers.inbox_ptr_array_size, c) +
-          region + static_cast<int64_t>(self) * slot_bytes;
+      const char* const from = recv_reduce_copy_ptr_array_at(
+                                   protocol_buffers.inbox_ptr_array,
+                                   protocol_buffers.inbox_ptr_array_size, c) +
+                               region + static_cast<int64_t>(self) * slot_bytes;
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         // A pack past the tile reads the tile's last: it goes nowhere.

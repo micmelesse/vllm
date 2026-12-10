@@ -2,8 +2,7 @@
 
 // All-reduce fused with AttnRes and its RMSNorm.
 
-#include "common/common.cuh"
-#include "common/types.cuh"
+#include "types.cuh"
 #include "primitives/recv_add_attn_res_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_add_attn_res_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"

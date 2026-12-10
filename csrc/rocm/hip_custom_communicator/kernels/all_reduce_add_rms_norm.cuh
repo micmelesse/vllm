@@ -2,8 +2,7 @@
 
 // All-reduce fused with RMSNorm, with or without a residual add.
 
-#include "common/common.cuh"
-#include "common/types.cuh"
+#include "types.cuh"
 #include "primitives/recv_add_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_add_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"

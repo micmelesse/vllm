@@ -1,7 +1,7 @@
 #pragma once
 
 // Opens the communicator: allocates its buffers and maps every peer's over IPC.
-// The Simple inboxes' regions (REGIONS, kernels/common/types.cuh) are the
+// The Simple inboxes' regions (REGIONS, kernels/types.cuh) are the
 // caller's: simple_blocks blocks', chunk_bytes a writer in each bank.
 
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>

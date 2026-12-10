@@ -5,12 +5,102 @@
 // wait, where the chunk's pieces are, the pieces moved, the post. The public
 // function only picks the protocol's.
 
-#include "../common/common.cuh"
-#include "../common/types.cuh"
+#include "../types.cuh"
 
 namespace hip_custom_communicator {
 
 namespace internal {
+
+// THIS FILE'S OWN copies of what every primitive needs (nothing is shared
+// with another file): a checked build's failed check, a pointer table's
+// entry, a wait given up, an INT4 group to and from an inbox.
+
+// A checked build's failed check: it says where, from the wave's first active
+// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// says nothing); this way the launch finishes, a peer waiting on this rank
+// gives up the same way (give_up), and the results the wave did not write
+// fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void send_check_failed(
+    const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
+  const uint64_t active = __builtin_amdgcn_read_exec();
+  const uint32_t lane =
+      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
+  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
+    printf(
+        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
+        "%u)\n",
+        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
+  __builtin_amdgcn_endpgm();
+}
+
+template <typename U = void, typename T>
+DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_ptr_array_at(
+    T* const* x_ptr_array, int x_ptr_array_size, int r) {
+  r = __builtin_amdgcn_readfirstlane(r);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (r < 0 || r >= x_ptr_array_size))
+    send_check_failed();
+  typedef T* Entry;
+  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
+      ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
+}
+
+template <typename U, int WORLD, typename T>
+DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_lane_ptr_array_at(
+    T* const* x_ptr_array, int x_ptr_array_size, int r) {
+  static_assert(WORLD >= 1, "a world has a rank");
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
+    send_check_failed();
+  const auto scalar = [](T* p) {
+    const auto u = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return (uint64_t{hi} << 32) | lo;
+  };
+  uint64_t at = scalar(send_ptr_array_at(x_ptr_array, x_ptr_array_size, 0));
+#pragma unroll
+  for (int k = 1; k < WORLD; ++k) {
+    const uint64_t p =
+        scalar(send_ptr_array_at(x_ptr_array, x_ptr_array_size, k));
+    at = r == k ? p : at;
+  }
+  auto* const global =
+      reinterpret_cast<__attribute__((address_space(1))) char*>(at);
+  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
+      (char*)global);
+}
+
+// Group g of the row at `at` stored, of `cols` elements there (TAIL: a last
+// group cut short stores its words alone).
+template <bool TAIL>
+DINLINE void send_int4_put(char* region, int64_t at, int64_t scales_offset,
+                           int g, int cols,
+                           const uint32_t (&encoded)[kInt4GroupPacks][2]) {
+  if (g >= (TAIL ? static_cast<int>(int4_groups(cols)) : cols / kInt4Group))
+    return;
+  uint8_t* const values = reinterpret_cast<uint8_t*>(region) + at / 2;
+  char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(g) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int words_in =
+      cols / (kInt4Group / kInt4GroupPacks) - g * kInt4GroupPacks;
+  if (!TAIL || words_in >= kInt4GroupPacks) {
+    *(global_u32x4*)(values + value_at) =
+        u32x4{encoded[0][0], encoded[1][0], encoded[2][0], encoded[3][0]};
+  } else {
+#pragma unroll
+    for (int k = 0; k < kInt4GroupPacks; ++k)
+      if (k < words_in)
+        *(global_u32*)(values + value_at + k * kInt4WordBytes) = encoded[k][0];
+  }
+  *(global_f16*)(scales + scale_at) =
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[0][1]));
+}
 
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
 // tiles, loaded from the input at slice w's place, into receiver w's inbox at
@@ -143,7 +233,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    internal::check_failed();
+    send_check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // Rank w's share of the slices is slice long, the last one cut at the end.
@@ -153,8 +243,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    internal::check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) send_check_failed();
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -167,7 +256,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    send_check_failed();
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
         protocol_buffers.steps_ptr +
@@ -191,9 +280,10 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   char* const output =
       static_cast<char*>(
           __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, first_rank)
-              : lane_ptr_array_at<void, WORLD>(
+              ? send_ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                  protocol_buffers.inbox_ptr_array_size,
+                                  first_rank)
+              : send_lane_ptr_array_at<void, WORLD>(
                     protocol_buffers.inbox_ptr_array,
                     protocol_buffers.inbox_ptr_array_size, w)) +
       region;
@@ -219,7 +309,7 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     // The phase's tiles.
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_w = min(share_w, lo + kTileN);
@@ -282,8 +372,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
         quantize_group(part[0], encoded[0]);
-        int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_w - lo, 0), encoded[0]);
+        send_int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
+                            tid % kLanes, max(end_w - lo, 0), encoded[0]);
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
         if (end_w > lo) {
@@ -349,8 +439,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
-    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
+      send_check_failed();
+    uint32_t* const theirs = send_lane_ptr_array_at<uint32_t, WORLD>(
         protocol_buffers.counters_ptr_array,
         protocol_buffers.counters_ptr_array_size, tid);
     (void)__scoped_atomic_fetch_add(
@@ -501,7 +591,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     using W = raw_t<sizeof(V)>;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (self < 0 || self >= protocol_buffers.inbox_size_slot))
-      internal::check_failed();
+      send_check_failed();
     const int w = (self + tid / kLanes) % WORLD;
     // Rank w's share of the slices is slice long, the last one cut at the end.
     const int64_t total = count;
@@ -510,8 +600,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     const int per_phase = protocol_buffers.inbox_size_m;
     // The part's pieces: kTileN elements a trip, each an inbox row.
     const int tiles = (slice + kTileN - 1) / kTileN;
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-      internal::check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) send_check_failed();
 
     // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
     // the wave's slot once a launch, then the waits'.
@@ -520,7 +609,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
          protocol_buffers.steps_size_wave != kStepWaves))
-      internal::check_failed();
+      send_check_failed();
     if (protocol_buffers.step == 0)
       protocol_buffers.step = __scoped_atomic_load_n(
           protocol_buffers.steps_ptr +
@@ -540,7 +629,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                   stride_n = protocol_buffers.inbox_stride_n;
 
     // This rank's own inbox: its address is scalar; at receiver w's slot.
-    char* const output = static_cast<char*>(ptr_array_at(
+    char* const output = static_cast<char*>(send_ptr_array_at(
                              protocol_buffers.inbox_ptr_array,
                              protocol_buffers.inbox_ptr_array_size, self)) +
                          region;
@@ -555,7 +644,7 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     // The phase's tiles.
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_w = min(share_w, lo + kTileN);
@@ -618,8 +707,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
         quantize_group(part[0], encoded[0]);
-        int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_w - lo, 0), encoded[0]);
+        send_int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
+                            tid % kLanes, max(end_w - lo, 0), encoded[0]);
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
         if (end_w > lo) {
@@ -687,8 +776,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self < 0 || self >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
-    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
+      send_check_failed();
+    uint32_t* const theirs = send_lane_ptr_array_at<uint32_t, WORLD>(
         protocol_buffers.counters_ptr_array,
         protocol_buffers.counters_ptr_array_size, tid);
     (void)__scoped_atomic_fetch_add(

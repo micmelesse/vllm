@@ -5,12 +5,184 @@
 // its protocol: the wait, where the chunk's pieces are, the pieces moved, the
 // post. The public function only picks the protocol's.
 
-#include "../common/common.cuh"
-#include "../common/types.cuh"
+#include "../types.cuh"
 
 namespace hip_custom_communicator {
 
 namespace internal {
+
+// THIS FILE'S OWN copies of what every primitive needs (nothing is shared
+// with another file): a checked build's failed check, a pointer table's
+// entry, a wait given up, an INT4 group to and from an inbox.
+
+// A checked build's failed check: it says where, from the wave's first active
+// lane, then ends the wave. A trap halts the GPU on some machines (a hang that
+// says nothing); this way the launch finishes, a peer waiting on this rank
+// gives up the same way (give_up), and the results the wave did not write
+// fail the caller's test.
+[[noreturn]] inline __device__ __attribute__((noinline)) void
+recv_reduce_send_check_failed(const char* file = __builtin_FILE(),
+                              int line = __builtin_LINE()) {
+  const uint64_t active = __builtin_amdgcn_read_exec();
+  const uint32_t lane =
+      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
+  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
+    printf(
+        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
+        "%u)\n",
+        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
+  __builtin_amdgcn_endpgm();
+}
+
+template <typename U = void, typename T>
+DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
+recv_reduce_send_ptr_array_at(T* const* x_ptr_array, int x_ptr_array_size,
+                              int r) {
+  r = __builtin_amdgcn_readfirstlane(r);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (r < 0 || r >= x_ptr_array_size))
+    recv_reduce_send_check_failed();
+  typedef T* Entry;
+  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
+      ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
+}
+
+template <typename U, int WORLD, typename T>
+DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
+recv_reduce_send_lane_ptr_array_at(T* const* x_ptr_array, int x_ptr_array_size,
+                                   int r) {
+  static_assert(WORLD >= 1, "a world has a rank");
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
+    recv_reduce_send_check_failed();
+  const auto scalar = [](T* p) {
+    const auto u = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return (uint64_t{hi} << 32) | lo;
+  };
+  uint64_t at =
+      scalar(recv_reduce_send_ptr_array_at(x_ptr_array, x_ptr_array_size, 0));
+#pragma unroll
+  for (int k = 1; k < WORLD; ++k) {
+    const uint64_t p =
+        scalar(recv_reduce_send_ptr_array_at(x_ptr_array, x_ptr_array_size, k));
+    at = r == k ? p : at;
+  }
+  auto* const global =
+      reinterpret_cast<__attribute__((address_space(1))) char*>(at);
+  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
+      (char*)global);
+}
+
+DINLINE void recv_reduce_send_give_up(uint32_t* status_ptr,
+                                      int64_t status_stride_field,
+                                      int status_size_field, Where where,
+                                      int rank, uint32_t peer, uint32_t count,
+                                      uint32_t want, uint64_t waited) {
+  const auto word = [&](StatusField f) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int64_t>(f) < 0 ||
+         static_cast<int64_t>(f) >= status_size_field))
+      recv_reduce_send_check_failed();
+    return status_ptr + static_cast<int64_t>(f) * status_stride_field;
+  };
+  uint32_t none = static_cast<uint32_t>(FaultState::none);
+  if (__scoped_atomic_compare_exchange_n(
+          word(StatusField::state), &none,
+          static_cast<uint32_t>(FaultState::writing), false, __ATOMIC_RELAXED,
+          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+    *word(StatusField::where) = static_cast<uint32_t>(where);
+    *word(StatusField::rank) = static_cast<uint32_t>(rank);
+    *word(StatusField::block) = blockIdx.x;
+    *word(StatusField::peer) = peer;
+    *word(StatusField::count) = count;
+    *word(StatusField::want) = want;
+    *word(StatusField::elapsed_low) = static_cast<uint32_t>(waited);
+    *word(StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
+    __scoped_atomic_store_n(word(StatusField::state),
+                            static_cast<uint32_t>(FaultState::written),
+                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+  }
+  // A checked build says what it waited for, a line a wave, before it stops:
+  // the trap alone says only that something did.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
+    printf(
+        "hip_custom_communicator give_up: where %u rank %d block %u thread "
+        "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
+        static_cast<uint32_t>(where), rank, blockIdx.x, threadIdx.x,
+        threadIdx.y, peer, count, want,
+        static_cast<unsigned long long>(waited));
+  // A checked build's launch finishes (check_failed); a normal build stops.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
+  __builtin_trap();
+}
+
+// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
+// element 4 bits, then a scale a group. A row's group g: its words at
+// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
+// its scale at scales_offset + (at / kInt4Group + g) scales.
+
+// Group g of the row at `at` stored, of `cols` elements there (TAIL: a last
+// group cut short stores its words alone).
+template <bool TAIL>
+DINLINE void recv_reduce_send_int4_put(
+    char* region, int64_t at, int64_t scales_offset, int g, int cols,
+    const uint32_t (&encoded)[kInt4GroupPacks][2]) {
+  if (g >= (TAIL ? static_cast<int>(int4_groups(cols)) : cols / kInt4Group))
+    return;
+  uint8_t* const values = reinterpret_cast<uint8_t*>(region) + at / 2;
+  char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(g) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(g) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int words_in =
+      cols / (kInt4Group / kInt4GroupPacks) - g * kInt4GroupPacks;
+  if (!TAIL || words_in >= kInt4GroupPacks) {
+    *(global_u32x4*)(values + value_at) =
+        u32x4{encoded[0][0], encoded[1][0], encoded[2][0], encoded[3][0]};
+  } else {
+#pragma unroll
+    for (int k = 0; k < kInt4GroupPacks; ++k)
+      if (k < words_in)
+        *(global_u32*)(values + value_at + k * kInt4WordBytes) = encoded[k][0];
+  }
+  *(global_f16*)(scales + scale_at) =
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[0][1]));
+}
+
+// Group g of the row at `at` of an INT4 payload in an inbox region (int4_put),
+// of `cols` elements there (at least a group): its words, each with the scale.
+// A group past them reads the last; a last group's words past them are zeros.
+template <bool TAIL>
+DINLINE void recv_reduce_send_int4_get(const char* region, int64_t at,
+                                       int64_t scales_offset, int g, int cols,
+                                       uint32_t (&got)[kInt4GroupPacks][2]) {
+  const int a = TAIL ? min(g, static_cast<int>(int4_groups(cols)) - 1)
+                     : min(g, cols / kInt4Group - 1);
+  const uint8_t* const values =
+      reinterpret_cast<const uint8_t*>(region) + at / 2;
+  const char* const scales =
+      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
+  uint32_t value_at = static_cast<uint32_t>(a) * 16;
+  uint32_t scale_at = static_cast<uint32_t>(a) * kInt4ScaleBytes;
+  asm volatile("" : "+v"(value_at));
+  asm volatile("" : "+v"(scale_at));
+  const int last =
+      cols / (kInt4Group / kInt4GroupPacks) - 1 - a * kInt4GroupPacks;
+  const u32x4 words = *(const global_u32x4*)(values + value_at);
+  const uint32_t scale =
+      __builtin_bit_cast(uint16_t, *(const global_f16*)(scales + scale_at));
+#pragma unroll
+  for (int k = 0; k < kInt4GroupPacks; ++k) {
+    got[k][0] = TAIL && k > last ? kInt4ZeroWord : words[k];
+    got[k][1] = scale;
+  }
+}
 
 // A simple_push two-shot recv_reduce_send: the phase's wait, then each of the
 // phase's tiles of this rank's slice, every writer's part of it read from
@@ -52,7 +224,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
             __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
         if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
             ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-          internal::check_failed();
+          recv_reduce_send_check_failed();
         static_assert(P == 8, "a word is 8 values");
         static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                       "fp32 terms or a 16-bit dtype");
@@ -271,7 +443,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    internal::check_failed();
+    recv_reduce_send_check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -282,7 +454,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    internal::check_failed();
+    recv_reduce_send_check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -302,7 +474,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_send_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -322,11 +494,12 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
+      recv_reduce_send_check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        ptr_array_at(protocol_buffers.counters_ptr_array,
-                     protocol_buffers.counters_ptr_array_size, self) +
+        recv_reduce_send_ptr_array_at(protocol_buffers.counters_ptr_array,
+                                      protocol_buffers.counters_ptr_array_size,
+                                      self) +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -340,7 +513,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -353,9 +526,10 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
           waited <= protocol_buffers.timeout_ticks)
         continue;
       if (!aborted && !here)
-        give_up(status_ptr, status_stride_field,
-                protocol_buffers.status_size_field, Where::peer_barrier, self,
-                static_cast<uint32_t>(tid), seen, next, waited);
+        recv_reduce_send_give_up(
+            status_ptr, status_stride_field, protocol_buffers.status_size_field,
+            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
+            waited);
       __builtin_amdgcn_endpgm();
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -386,20 +560,22 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
           __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
                   protocol_buffers.inbox_ptr_array_size == 1
               ? protocol_buffers.inbox_ptr_array[0]
-              : ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, self)) +
+              : recv_reduce_send_ptr_array_at(
+                    protocol_buffers.inbox_ptr_array,
+                    protocol_buffers.inbox_ptr_array_size, self)) +
       from_region;
 
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
   char* const output =
-      static_cast<char*>(
-          __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                             protocol_buffers.inbox_ptr_array_size, first_rank)
-              : lane_ptr_array_at<void, WORLD>(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, w)) +
+      static_cast<char*>(__builtin_amdgcn_ballot_w64(w != first_rank) == 0
+                             ? recv_reduce_send_ptr_array_at(
+                                   protocol_buffers.inbox_ptr_array,
+                                   protocol_buffers.inbox_ptr_array_size,
+                                   first_rank)
+                             : recv_reduce_send_lane_ptr_array_at<void, WORLD>(
+                                   protocol_buffers.inbox_ptr_array,
+                                   protocol_buffers.inbox_ptr_array_size, w)) +
       to_region;
   // ZERO_COPY: writer w's part is read from its registered input, where it
   // is, a writer a lane group.
@@ -413,9 +589,9 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
          (CONTIGUOUS && protocol_buffers.inputs_stride_m !=
                             int64_t{protocol_buffers.inputs_size_n} *
                                 protocol_buffers.inputs_stride_n)))
-      internal::check_failed();
+      recv_reduce_send_check_failed();
     // Writer w's input, a writer a lane group.
-    source = lane_ptr_array_at<const DTYPE, WORLD>(
+    source = recv_reduce_send_lane_ptr_array_at<const DTYPE, WORLD>(
         protocol_buffers.inputs_ptr_array,
         protocol_buffers.inputs_ptr_array_size, w);
   }
@@ -441,7 +617,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -451,7 +627,7 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       uint32_t got[WORLD][1][kInt4GroupPacks][2];
 #pragma unroll
       for (int i = 0; i < WORLD; ++i)
-        int4_get<TAIL>(
+        recv_reduce_send_int4_get<TAIL>(
             inbox,
             int64_t{(self + i) % WORLD} * stride_slot + int64_t{k} * stride_m,
             scales_offset, tid % kLanes, read_me, got[i][0]);
@@ -461,17 +637,18 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
       quantize_group(sum[0], payload[0]);
 #pragma unroll
       for (int i = 0; i < WORLD; ++i)
-        int4_put<TAIL>(ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                    protocol_buffers.inbox_ptr_array_size,
-                                    (self + i) % WORLD) +
-                           to_region,
-                       to_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_me - lo, 0), payload[0]);
+        recv_reduce_send_int4_put<TAIL>(
+            recv_reduce_send_ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                          protocol_buffers.inbox_ptr_array_size,
+                                          (self + i) % WORLD) +
+                to_region,
+            to_slot + int64_t{k} * stride_m, scales_offset, tid % kLanes,
+            max(end_me - lo, 0), payload[0]);
     }
   } else {
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -480,8 +657,9 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
         uint32_t got[kInt4GroupPacks][2];
-        int4_get<TAIL>(inbox, from_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_me - lo, kInt4Group), got);
+        recv_reduce_send_int4_get<TAIL>(
+            inbox, from_slot + int64_t{k} * stride_m, scales_offset,
+            tid % kLanes, max(end_me - lo, kInt4Group), got);
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
@@ -519,8 +697,9 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
         }
         uint32_t payload[1][kInt4GroupPacks][2];
         quantize_group(sum[0], payload[0]);
-        int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_me - lo, 0), payload[0]);
+        recv_reduce_send_int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m,
+                                        scales_offset, tid % kLanes,
+                                        max(end_me - lo, 0), payload[0]);
       } else {
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
@@ -643,10 +822,11 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
-    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
-        protocol_buffers.counters_ptr_array,
-        protocol_buffers.counters_ptr_array_size, tid);
+      recv_reduce_send_check_failed();
+    uint32_t* const theirs =
+        recv_reduce_send_lane_ptr_array_at<uint32_t, WORLD>(
+            protocol_buffers.counters_ptr_array,
+            protocol_buffers.counters_ptr_array_size, tid);
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *
@@ -700,7 +880,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
             __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
         if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
             ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-          internal::check_failed();
+          recv_reduce_send_check_failed();
         static_assert(P == 8, "a word is 8 values");
         static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                       "fp32 terms or a 16-bit dtype");
@@ -919,7 +1099,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    internal::check_failed();
+    recv_reduce_send_check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -930,7 +1110,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    internal::check_failed();
+    recv_reduce_send_check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -950,7 +1130,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    internal::check_failed();
+    recv_reduce_send_check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -970,11 +1150,12 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
+      recv_reduce_send_check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        ptr_array_at(protocol_buffers.counters_ptr_array,
-                     protocol_buffers.counters_ptr_array_size, self) +
+        recv_reduce_send_ptr_array_at(protocol_buffers.counters_ptr_array,
+                                      protocol_buffers.counters_ptr_array_size,
+                                      self) +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -988,7 +1169,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -1001,9 +1182,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
           waited <= protocol_buffers.timeout_ticks)
         continue;
       if (!aborted && !here)
-        give_up(status_ptr, status_stride_field,
-                protocol_buffers.status_size_field, Where::peer_barrier, self,
-                static_cast<uint32_t>(tid), seen, next, waited);
+        recv_reduce_send_give_up(
+            status_ptr, status_stride_field, protocol_buffers.status_size_field,
+            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
+            waited);
       __builtin_amdgcn_endpgm();
     }
     // ZERO_COPY: the reads that follow are of data written before the
@@ -1031,10 +1213,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                 stride_n = protocol_buffers.inbox_stride_n;
 
   // This rank's own inbox, where the sum is stored: its address is scalar.
-  char* const output =
-      ptr_array_at(protocol_buffers.inbox_ptr_array,
-                   protocol_buffers.inbox_ptr_array_size, self) +
-      to_region;
+  char* const output = recv_reduce_send_ptr_array_at(
+                           protocol_buffers.inbox_ptr_array,
+                           protocol_buffers.inbox_ptr_array_size, self) +
+                       to_region;
   // Read at this rank's slot; the sum stored at its own too.
   const int64_t from_slot = int64_t{self} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -1049,9 +1231,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
          (CONTIGUOUS && protocol_buffers.inputs_stride_m !=
                             int64_t{protocol_buffers.inputs_size_n} *
                                 protocol_buffers.inputs_stride_n)))
-      internal::check_failed();
+      recv_reduce_send_check_failed();
     // Writer w's input, a writer a lane group.
-    source = lane_ptr_array_at<const DTYPE, WORLD>(
+    source = recv_reduce_send_lane_ptr_array_at<const DTYPE, WORLD>(
         protocol_buffers.inputs_ptr_array,
         protocol_buffers.inputs_ptr_array_size, w);
   } else {
@@ -1062,10 +1244,10 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                         protocol_buffers.inbox_ptr_array_size == 1
                     ? protocol_buffers.inbox_ptr_array[0]
                 : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-                    ? ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                   protocol_buffers.inbox_ptr_array_size,
-                                   first_rank)
-                    : lane_ptr_array_at<void, WORLD>(
+                    ? recv_reduce_send_ptr_array_at(
+                          protocol_buffers.inbox_ptr_array,
+                          protocol_buffers.inbox_ptr_array_size, first_rank)
+                    : recv_reduce_send_lane_ptr_array_at<void, WORLD>(
                           protocol_buffers.inbox_ptr_array,
                           protocol_buffers.inbox_ptr_array_size, w)) +
             from_region;
@@ -1089,7 +1271,7 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       const int k = k0 + q, tile = k;
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -1099,25 +1281,27 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
       uint32_t got[WORLD][1][kInt4GroupPacks][2];
 #pragma unroll
       for (int i = 0; i < WORLD; ++i)
-        int4_get<TAIL>(ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                    protocol_buffers.inbox_ptr_array_size,
-                                    (self + i) % WORLD) +
-                           from_region,
-                       from_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, read_me, got[i][0]);
+        recv_reduce_send_int4_get<TAIL>(
+            recv_reduce_send_ptr_array_at(protocol_buffers.inbox_ptr_array,
+                                          protocol_buffers.inbox_ptr_array_size,
+                                          (self + i) % WORLD) +
+                from_region,
+            from_slot + int64_t{k} * stride_m, scales_offset, tid % kLanes,
+            read_me, got[i][0]);
       float sum[1][kInt4GroupPacks][kPackElems];
       dequantize_sum(got, sum);
       uint32_t payload[1][kInt4GroupPacks][2];
       quantize_group(sum[0], payload[0]);
       // Stored once, at this rank's own slot (BROADCAST): every rank reads it
       // there.
-      int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
-                     tid % kLanes, max(end_me - lo, 0), payload[0]);
+      recv_reduce_send_int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m,
+                                      scales_offset, tid % kLanes,
+                                      max(end_me - lo, 0), payload[0]);
     }
   } else {
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-        internal::check_failed();
+        recv_reduce_send_check_failed();
       [[maybe_unused]] const int row = 0;
       const int lo = tile * kTileN;
       const int end_me = min(share_me, lo + kTileN);
@@ -1126,9 +1310,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
         uint32_t got[kInt4GroupPacks][2];
-        int4_get<TAIL>(static_cast<const char*>(inbox),
-                       from_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, max(end_me - lo, kInt4Group), got);
+        recv_reduce_send_int4_get<TAIL>(
+            static_cast<const char*>(inbox), from_slot + int64_t{k} * stride_m,
+            scales_offset, tid % kLanes, max(end_me - lo, kInt4Group), got);
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
         for (int p = 0; p < kInt4GroupPacks; ++p)
@@ -1167,9 +1351,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
         uint32_t payload[1][kInt4GroupPacks][2];
         quantize_group(sum[0], payload[0]);
         // Stored once, by the lanes whose w is this rank (BROADCAST).
-        int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
-                       tid % kLanes, w == self ? max(end_me - lo, 0) : 0,
-                       payload[0]);
+        recv_reduce_send_int4_put<TAIL>(
+            output, to_slot + int64_t{k} * stride_m, scales_offset,
+            tid % kLanes, w == self ? max(end_me - lo, 0) : 0, payload[0]);
       } else {
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
@@ -1292,10 +1476,11 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      internal::check_failed();
-    uint32_t* const theirs = lane_ptr_array_at<uint32_t, WORLD>(
-        protocol_buffers.counters_ptr_array,
-        protocol_buffers.counters_ptr_array_size, tid);
+      recv_reduce_send_check_failed();
+    uint32_t* const theirs =
+        recv_reduce_send_lane_ptr_array_at<uint32_t, WORLD>(
+            protocol_buffers.counters_ptr_array,
+            protocol_buffers.counters_ptr_array_size, tid);
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *

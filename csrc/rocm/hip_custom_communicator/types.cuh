@@ -24,8 +24,7 @@
 #include "kernels/all_reduce.cuh"
 #include "kernels/all_reduce_add_attn_res_rms_norm.cuh"
 #include "kernels/all_reduce_add_rms_norm.cuh"
-#include "kernels/common/common.cuh"
-#include "kernels/common/types.cuh"
+#include "kernels/types.cuh"
 
 namespace hip_custom_communicator {
 
@@ -155,7 +154,7 @@ struct InputTables {
 struct SymmetricMemory {
   int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0,
           lamport_blocks = 0;
-  // A Simple inbox's regions (REGIONS, kernels/common/types.cuh): a block's
+  // A Simple inbox's regions (REGIONS, kernels/types.cuh): a block's
   // own for simple_blocks blocks, chunk_bytes a writer in each bank.
   int64_t simple_blocks = 0, chunk_bytes = 0;
 
@@ -168,7 +167,7 @@ struct SymmetricMemory {
   char* lamport = nullptr;
   // simple_push's buffer and simple_pull's, one each: its inbox (REGIONS,
   // inbox_bytes) then its counters (COUNTERS,
-  // kernels/common/types.cuh; [tail, head][block][peer], counters_bytes).
+  // kernels/types.cuh; [tail, head][block][peer], counters_bytes).
   // A protocol owns its buffer and its steps and touches no other
   // protocol's, so any order of calls across protocols is safe.
   char* simple_push = nullptr;
@@ -205,7 +204,7 @@ struct CommsState {
   DeviceProperties device;
   SymmetricMemory symmetric;
 
-  // The protocols' steps (STEPS, kernels/common/constants.cuh): a region a
+  // The protocols' steps (STEPS, kernels/types.cuh): a region a
   // protocol, at its Protocol value (LL, Lamport, simple_push, simple_pull),
   // step_blocks blocks of kStepWaves waves each.
   uint32_t* steps = nullptr;
