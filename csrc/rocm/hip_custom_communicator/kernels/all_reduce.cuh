@@ -55,6 +55,20 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
+    if constexpr (PROTOCOL == Protocol::lamport) {
+      const uint32_t step_read =
+          primitives::send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                        PACK_BYTES>(
+              input_ptr, input_stride_m, input_stride_n, input_size_m,
+              input_size_n, protocol_buffers.lamport, offset, count);
+      primitives::recv_reduce_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                            TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                            PACK_BYTES>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, protocol_buffers.lamport, offset, count, &step_read);
+      continue;
+    }
     send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
              BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,

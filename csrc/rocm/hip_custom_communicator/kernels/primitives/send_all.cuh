@@ -254,9 +254,10 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
 // nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
-                     int64_t input_stride_n, int size_m, int size_n,
-                     LamportBuffers& protocol_buffers, int offset, int count) {
+DINLINE uint32_t lamport(const DTYPE* input_ptr, int64_t input_stride_m,
+                         int64_t input_stride_n, int size_m, int size_n,
+                         LamportBuffers& protocol_buffers, int offset,
+                         int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
                 "the sentinel is a 2-byte NaN");
@@ -330,6 +331,15 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       protocol_buffers.steps.ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
       int64_t{wave} * protocol_buffers.steps.stride_wave;
+  // Every receiver's inbox address, asked for before the step is waited on.
+  char* slots[WORLD];
+#pragma unroll
+  for (int r = 0; r < WORLD; ++r) {
+    slots[r] = ((InboxTable)protocol_buffers.inbox
+                    .ptr_array)[__builtin_amdgcn_readfirstlane(r)] +
+               slot_bytes;
+    asm volatile("" : "+s"(slots[r]));
+  }
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
@@ -356,10 +366,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
         continue;
     // One peer for the wave: its memory's address is scalar.
-    const int owner = __builtin_amdgcn_readfirstlane(r);
-    char* const slot = ((InboxTable)protocol_buffers.inbox
-                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
-                       slot_bytes;
+    char* const slot = slots[r];
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =
@@ -388,6 +395,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       }
     }
   }
+  return last;
 }
 
 // A simple_push one-shot send_all: each of the phase's tiles, loaded from the

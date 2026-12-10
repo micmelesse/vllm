@@ -502,7 +502,8 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
                      int64_t output_stride_n, int size_m, int size_n,
-                     LamportBuffers& protocol_buffers, int offset, int count) {
+                     LamportBuffers& protocol_buffers, int offset, int count,
+                     const uint32_t* step_read = nullptr) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -547,8 +548,12 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps.stride_wave;
-  const uint32_t last =
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The step the send read, where it hands it: a load here is behind the
+  // sends' stores and waits for every one of them.
+  const uint32_t last = step_read
+                            ? *step_read
+                            : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                     __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
