@@ -6,11 +6,6 @@
 // function only picks the protocol's.
 
 #include "../common/common.cuh"
-#include "../common/dequantize.cuh"
-#include "../common/load.cuh"
-#include "../common/quantize.cuh"
-#include "../common/reduce.cuh"
-#include "../common/store.cuh"
 #include "../common/types.cuh"
 
 namespace hip_custom_communicator {
@@ -44,6 +39,96 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  // INT4 encode, this leaf's own (a group a thread): each pack to a word of 8
+  // values and the group's fp16 scale.
+  [[maybe_unused]] const auto quantize_group =
+      [](const auto& input, uint32_t (&encoded)[kInt4GroupPacks][2])
+          __attribute__((always_inline)) {
+            constexpr int PACKS = kInt4GroupPacks;
+            constexpr int THREAD_PACKS = PACKS;
+            constexpr int P = kPackElems;
+            constexpr int LOWEST = kInt4Lowest;
+            constexpr int HIGHEST = kInt4Highest;
+            uint32_t words[PACKS];
+            float scale;
+            static_assert(P * 4 == 32, "a pack is one word of 8 values");
+            static_assert(
+                THREAD_PACKS == 1 || THREAD_PACKS == kInt4GroupPacks,
+                "a pack a thread (its quad's group) or a group a thread");
+
+            float x[THREAD_PACKS][P];
+            uint32_t key = 0;
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j) {
+                x[k][j] = static_cast<float>(input[k][j]);
+                const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
+                key = max(key, (bits << 1) | (bits >> 31));
+              }
+            if constexpr (THREAD_PACKS == 1) {
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
+            }
+            const float extreme =
+                __builtin_bit_cast(float, (key >> 1) | (key << 31));
+
+            // The group's signed extreme lands on the lowest level, so it is
+            // never clipped.
+            scale = static_cast<float>(static_cast<__fp16>(
+                fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
+            const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+
+            const auto word = [](const float (&v)[P], float inverse) {
+              constexpr float kLowest = 12582912.0f;
+              constexpr float kBias = -LOWEST;
+              constexpr float kLevels = HIGHEST - LOWEST;
+              uint32_t q[P];
+#pragma unroll
+              for (int p = 0; p < P / 2; ++p) {
+#pragma clang fp contract(off)
+                const f32x2 y =
+                    f32x2{v[2 * p], v[2 * p + 1]} * f32x2{inverse, inverse} +
+                    f32x2{kLowest + kBias, kLowest + kBias};
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+                  q[2 * p + e] = __builtin_bit_cast(
+                      uint32_t, __builtin_amdgcn_fmed3f(y[e], kLowest,
+                                                        kLowest + kLevels));
+              }
+
+              const auto nibbles = [](uint32_t high, uint32_t low) {
+                uint32_t byte;
+
+                asm("v_lshl_or_b32 %0, %1, 4, %2"
+                    : "=v"(byte)
+                    : "v"(high), "v"(low));
+                return byte;
+              };
+              const uint32_t even_low = nibbles(q[2], q[0]),
+                             even_high = nibbles(q[6], q[4]);
+              const uint32_t odd_low = nibbles(q[3], q[1]),
+                             odd_high = nibbles(q[7], q[5]);
+              return __builtin_amdgcn_perm(
+                  __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+                  __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u),
+                  0x05040100u);
+            };
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k) words[k] = word(x[k], inv);
+
+            const uint32_t bits =
+                __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
+#pragma unroll
+            for (int k = 0; k < PACKS; ++k) {
+              encoded[k][0] = words[k];
+              encoded[k][1] = bits;
+            }
+          };
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
@@ -51,11 +136,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr Layout kGroupTensor =
-      CONTIGUOUS ? Layout::group_run : Layout::group_flat;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-  constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -143,24 +225,102 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
-              end_w, part, row, lo, 1);
+        if (end_w > lo) {
+          // This thread's group of the piece (kInt4GroupPacks packs), read
+          // where part w lies in the tensor, row-major. A group past the part's
+          // end reads the part's last; TAIL: a pack past the end reads the last
+          // pack and is zero.
+          static_assert(sizeof(V) == sizeof(u32x4),
+                        "a pack is one 16-byte load");
+          const int64_t first = int64_t{offset} + int64_t{w} * slice;
+          const int g = lo / kInt4Group + tid % kLanes;
+          const int groups =
+              TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+          const int at_group = min(g, groups - 1);
+          const int last =
+              TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
+                   : kInt4GroupPacks - 1;
+          [[maybe_unused]] uint32_t byte =
+              static_cast<uint32_t>(at_group) * (kInt4Group * sizeof(DTYPE));
+          asm volatile("" : "+v"(byte));
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            const int pp = p < last ? p : last;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = reinterpret_cast<const DTYPE*>(
+                       reinterpret_cast<const char*>(input_ptr +
+                                                     first * input_stride_n) +
+                       byte) +
+                   pp * kPackElems;
+            } else {
+              const int64_t e = first + int64_t{at_group} * kInt4Group +
+                                int64_t{pp} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            const u32x4 raw = *(const global_u32x4*)(at);
+            __builtin_memcpy(part[0][p], &raw, sizeof(raw));
+          }
+          if constexpr (TAIL) {
+#pragma unroll
+            for (int p = 0; p < kInt4GroupPacks; ++p)
+              if (p > last)
+#pragma unroll
+                for (int j = 0; j < kPackElems; ++j)
+                  part[0][p][j] = static_cast<DTYPE>(0.0f);
+          }
+        }
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
-        quantize(part, encoded);
+        quantize_group(part[0], encoded[0]);
         int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
                        tid % kLanes, max(end_w - lo, 0), encoded[0]);
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
-              end_w, part, row, lo, 1);
+        if (end_w > lo) {
+          // This thread's packs of the piece, read where part w lies in the
+          // tensor, row-major. A pack past the part's end reads the part's
+          // last: it goes nowhere.
+          const int64_t first = int64_t{offset} + int64_t{w} * slice;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
+            const int col = n < end_w / kPackElems ? n : end_w / kPackElems - 1;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+              asm volatile("" : "+v"(byte));
+              at = reinterpret_cast<const DTYPE*>(
+                  reinterpret_cast<const char*>(input_ptr +
+                                                first * input_stride_n) +
+                  byte);
+            } else {
+              const int64_t e = first + int64_t{col} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            const W raw = *(const __attribute__((address_space(1))) W*)(at);
+            __builtin_memcpy(part[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
         const int cols = max(end_w - lo, 0);
         DTYPE* const to =
             reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -238,6 +398,96 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   const int tid = static_cast<int>(threadIdx.x);
   if constexpr (!ZERO_COPY) {
     constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+    // INT4 encode, this leaf's own (a group a thread): each pack to a word of 8
+    // values and the group's fp16 scale.
+    [[maybe_unused]] const auto quantize_group =
+        [](const auto& input, uint32_t (&encoded)[kInt4GroupPacks][2])
+            __attribute__((always_inline)) {
+              constexpr int PACKS = kInt4GroupPacks;
+              constexpr int THREAD_PACKS = PACKS;
+              constexpr int P = kPackElems;
+              constexpr int LOWEST = kInt4Lowest;
+              constexpr int HIGHEST = kInt4Highest;
+              uint32_t words[PACKS];
+              float scale;
+              static_assert(P * 4 == 32, "a pack is one word of 8 values");
+              static_assert(
+                  THREAD_PACKS == 1 || THREAD_PACKS == kInt4GroupPacks,
+                  "a pack a thread (its quad's group) or a group a thread");
+
+              float x[THREAD_PACKS][P];
+              uint32_t key = 0;
+#pragma unroll
+              for (int k = 0; k < THREAD_PACKS; ++k)
+#pragma unroll
+                for (int j = 0; j < P; ++j) {
+                  x[k][j] = static_cast<float>(input[k][j]);
+                  const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
+                  key = max(key, (bits << 1) | (bits >> 31));
+                }
+              if constexpr (THREAD_PACKS == 1) {
+                key = max(key,
+                          static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                              static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
+                key = max(key,
+                          static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                              static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
+              }
+              const float extreme =
+                  __builtin_bit_cast(float, (key >> 1) | (key << 31));
+
+              // The group's signed extreme lands on the lowest level, so it is
+              // never clipped.
+              scale = static_cast<float>(static_cast<__fp16>(fminf(
+                  fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
+              const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+
+              const auto word = [](const float (&v)[P], float inverse) {
+                constexpr float kLowest = 12582912.0f;
+                constexpr float kBias = -LOWEST;
+                constexpr float kLevels = HIGHEST - LOWEST;
+                uint32_t q[P];
+#pragma unroll
+                for (int p = 0; p < P / 2; ++p) {
+#pragma clang fp contract(off)
+                  const f32x2 y =
+                      f32x2{v[2 * p], v[2 * p + 1]} * f32x2{inverse, inverse} +
+                      f32x2{kLowest + kBias, kLowest + kBias};
+#pragma unroll
+                  for (int e = 0; e < 2; ++e)
+                    q[2 * p + e] = __builtin_bit_cast(
+                        uint32_t, __builtin_amdgcn_fmed3f(y[e], kLowest,
+                                                          kLowest + kLevels));
+                }
+
+                const auto nibbles = [](uint32_t high, uint32_t low) {
+                  uint32_t byte;
+
+                  asm("v_lshl_or_b32 %0, %1, 4, %2"
+                      : "=v"(byte)
+                      : "v"(high), "v"(low));
+                  return byte;
+                };
+                const uint32_t even_low = nibbles(q[2], q[0]),
+                               even_high = nibbles(q[6], q[4]);
+                const uint32_t odd_low = nibbles(q[3], q[1]),
+                               odd_high = nibbles(q[7], q[5]);
+                return __builtin_amdgcn_perm(
+                    __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+                    __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u),
+                    0x05040100u);
+              };
+#pragma unroll
+              for (int k = 0; k < THREAD_PACKS; ++k) words[k] = word(x[k], inv);
+
+              const uint32_t bits =
+                  __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
+#pragma unroll
+              for (int k = 0; k < PACKS; ++k) {
+                encoded[k][0] = words[k];
+                encoded[k][1] = bits;
+              }
+            };
     constexpr int kLanes = BLOCK_X / WORLD;
     static_assert(kLanes * WORLD == BLOCK_X,
                   "a block is a group of threads a rank");
@@ -245,11 +495,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     constexpr int kTileN =
         QUANTIZE_INT4 ? kLanes * kInt4Group
                       : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-    constexpr Layout kGroupTensor =
-        CONTIGUOUS ? Layout::group_run : Layout::group_flat;
     constexpr int kPacks =
         (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-    constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
     using V = vec<DTYPE, kPackElems>;
     using W = raw_t<sizeof(V)>;
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
@@ -314,24 +561,102 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       const int end_w = min(share_w, lo + kTileN);
       if constexpr (QUANTIZE_INT4) {
         DTYPE part[1][kInt4GroupPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
-              end_w, part, row, lo, 1);
+        if (end_w > lo) {
+          // This thread's group of the piece (kInt4GroupPacks packs), read
+          // where part w lies in the tensor, row-major. A group past the part's
+          // end reads the part's last; TAIL: a pack past the end reads the last
+          // pack and is zero.
+          static_assert(sizeof(V) == sizeof(u32x4),
+                        "a pack is one 16-byte load");
+          const int64_t first = int64_t{offset} + int64_t{w} * slice;
+          const int g = lo / kInt4Group + tid % kLanes;
+          const int groups =
+              TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+          const int at_group = min(g, groups - 1);
+          const int last =
+              TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
+                   : kInt4GroupPacks - 1;
+          [[maybe_unused]] uint32_t byte =
+              static_cast<uint32_t>(at_group) * (kInt4Group * sizeof(DTYPE));
+          asm volatile("" : "+v"(byte));
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            const int pp = p < last ? p : last;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = reinterpret_cast<const DTYPE*>(
+                       reinterpret_cast<const char*>(input_ptr +
+                                                     first * input_stride_n) +
+                       byte) +
+                   pp * kPackElems;
+            } else {
+              const int64_t e = first + int64_t{at_group} * kInt4Group +
+                                int64_t{pp} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            const u32x4 raw = *(const global_u32x4*)(at);
+            __builtin_memcpy(part[0][p], &raw, sizeof(raw));
+          }
+          if constexpr (TAIL) {
+#pragma unroll
+            for (int p = 0; p < kInt4GroupPacks; ++p)
+              if (p > last)
+#pragma unroll
+                for (int j = 0; j < kPackElems; ++j)
+                  part[0][p][j] = static_cast<DTYPE>(0.0f);
+          }
+        }
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
-        quantize(part, encoded);
+        quantize_group(part[0], encoded[0]);
         int4_put<TAIL>(output, slot + int64_t{k} * stride_m, scales_offset,
                        tid % kLanes, max(end_w - lo, 0), encoded[0]);
       } else {
         DTYPE part[1][kPacks][kPackElems] = {};
-        if (end_w > lo)
-          load<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-              input_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-              input_stride_m, input_stride_n, WORLD, size_m, size_n, size_m,
-              end_w, part, row, lo, 1);
+        if (end_w > lo) {
+          // This thread's packs of the piece, read where part w lies in the
+          // tensor, row-major. A pack past the part's end reads the part's
+          // last: it goes nowhere.
+          const int64_t first = int64_t{offset} + int64_t{w} * slice;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
+            const int col = n < end_w / kPackElems ? n : end_w / kPackElems - 1;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+              asm volatile("" : "+v"(byte));
+              at = reinterpret_cast<const DTYPE*>(
+                  reinterpret_cast<const char*>(input_ptr +
+                                                first * input_stride_n) +
+                  byte);
+            } else {
+              const int64_t e = first + int64_t{col} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            const W raw = *(const __attribute__((address_space(1))) W*)(at);
+            __builtin_memcpy(part[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
         const int cols = max(end_w - lo, 0);
         DTYPE* const to =
             reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;

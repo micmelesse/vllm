@@ -8,7 +8,6 @@
 // the protocol's.
 
 #include "../common/common.cuh"
-#include "../common/load.cuh"
 #include "../common/types.cuh"
 #include "../rms_normalize.cuh"
 
@@ -216,9 +215,30 @@ DINLINE void recv_reduce_add_rms_norm_copy_simple_push(
     }
     // The norm's weight, this thread's packs of it (the shared load).
     WEIGHT_DTYPE weight[1][kPacks][kPackElems];
-    load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-        weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, size_n, 1, size_n, weight,
-        0, 0, 1);
+    {
+      // The norm's weight, this thread's packs of it: one row, contiguous. A
+      // pack past the row reads the row's last.
+      (void)weight_stride_n;
+      using WeightPack = vec<WEIGHT_DTYPE, kPackElems>;
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+        int64_t pack = n < size_n / kPackElems ? n : size_n / kPackElems - 1;
+        asm volatile("" : "+v"(pack));
+        const WeightPack* const from =
+            reinterpret_cast<const WeightPack*>(weight_ptr) + pack;
+        WeightPack v;
+        if constexpr (sizeof(WeightPack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(from);
+          __builtin_memcpy(&v, &raw, 16);
+        } else {
+          v = *from;
+        }
+        __builtin_memcpy(weight[0][p], &v, sizeof(v));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
     float s[1][kPacks][kPackElems];
@@ -471,9 +491,30 @@ DINLINE void recv_reduce_add_rms_norm_copy_simple_pull(
     }
     // The norm's weight, this thread's packs of it (the shared load).
     WEIGHT_DTYPE weight[1][kPacks][kPackElems];
-    load<1, 1, BLOCK_X, WAVE_SIZE, false, Layout::tile>(
-        weight_ptr, 0, 0, 0, weight_stride_n, 1, 1, size_n, 1, size_n, weight,
-        0, 0, 1);
+    {
+      // The norm's weight, this thread's packs of it: one row, contiguous. A
+      // pack past the row reads the row's last.
+      (void)weight_stride_n;
+      using WeightPack = vec<WEIGHT_DTYPE, kPackElems>;
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+        int64_t pack = n < size_n / kPackElems ? n : size_n / kPackElems - 1;
+        asm volatile("" : "+v"(pack));
+        const WeightPack* const from =
+            reinterpret_cast<const WeightPack*>(weight_ptr) + pack;
+        WeightPack v;
+        if constexpr (sizeof(WeightPack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(from);
+          __builtin_memcpy(&v, &raw, 16);
+        } else {
+          v = *from;
+        }
+        __builtin_memcpy(weight[0][p], &v, sizeof(v));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
     float s[1][kPacks][kPackElems];

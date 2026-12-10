@@ -6,11 +6,6 @@
 // post. The public function only picks the protocol's.
 
 #include "../common/common.cuh"
-#include "../common/dequantize.cuh"
-#include "../common/load.cuh"
-#include "../common/quantize.cuh"
-#include "../common/reduce.cuh"
-#include "../common/store.cuh"
 #include "../common/types.cuh"
 
 namespace hip_custom_communicator {
@@ -43,6 +38,225 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  // INT4 decode, this leaf's own: a word of 8 values and its group's fp16
+  // scale to a pack.
+  [[maybe_unused]] const auto dequantize_pack =
+      [](const uint32_t (&encoded)[2],
+         auto& output) __attribute__((always_inline)) {
+        constexpr int P = kPackElems;
+        constexpr int LOWEST = kInt4Lowest;
+        using U =
+            std::remove_extent_t<std::remove_reference_t<decltype(output)>>;
+        const uint32_t word = encoded[0];
+        const float scale = static_cast<float>(
+            __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+            ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+          internal::check_failed();
+        static_assert(P == 8, "a word is 8 values");
+        static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
+                      "fp32 terms or a 16-bit dtype");
+        const float scale16 = scale * 0.0625f;
+
+        const float bias = scale * -(1024.0f - LOWEST);
+        const float bias16 = scale * -(64.0f - LOWEST);
+        float term[P];
+        uint32_t p0, p1, p2, p3;
+        // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q
+        // exactly.
+        asm volatile(
+            "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
+            "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
+            "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
+            "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
+            "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
+            "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]"
+            : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+              [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
+              [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
+              [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
+            : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
+              [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
+              [s16] "v"(scale16), [b16] "v"(bias16));
+        if constexpr (std::is_same_v<U, float>) {
+#pragma unroll
+          for (int j = 0; j < P; ++j) output[j] = term[j];
+        } else {
+          u32x4 packed;
+#pragma unroll
+          for (int w = 0; w < P / 2; ++w) {
+            const float a = term[2 * w], b = term[2 * w + 1];
+            if constexpr (kBf16<U>)
+              packed[w] = __builtin_bit_cast(
+                  uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
+            else
+              packed[w] = static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
+                          static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(b)))
+                              << 16;
+          }
+          __builtin_memcpy(output, &packed, sizeof(packed));
+        }
+      };
+  // Every writer's group decoded and summed in float, this leaf's own.
+  [[maybe_unused]] const auto dequantize_sum =
+      [&](const uint32_t (&encoded)[WORLD][1][kInt4GroupPacks][2],
+          float (&sum)[1][kInt4GroupPacks][kPackElems])
+          __attribute__((always_inline)) {
+            constexpr int SLOTS = WORLD;
+            constexpr int K = kInt4GroupPacks;
+            constexpr int P = kPackElems;
+            const auto& words = encoded;
+
+            const auto scale_of = [&](int w, int k) {
+              if constexpr (K == kInt4GroupPacks)
+                return words[w][0][0][1];
+              else
+                return words[w][0][k / kInt4GroupPacks * kInt4GroupPacks][1];
+            };
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+#pragma unroll
+              for (int j = 0; j < P; ++j) sum[0][k][j] = 0.0f;
+              int w = 0;
+              if constexpr (kBf16<DTYPE>) {
+                const bf16x2 ones = __builtin_bit_cast(bf16x2, 0x3f803f80u);
+#pragma unroll
+                for (; w + 1 < SLOTS; w += 2) {
+                  float a[P], b[P];
+                  const uint32_t pack_a[2] = {words[w][0][k][0],
+                                              scale_of(w, k)};
+                  dequantize_pack(pack_a, a);
+                  const uint32_t pack_b[2] = {words[w + 1][0][k][0],
+                                              scale_of(w + 1, k)};
+                  dequantize_pack(pack_b, b);
+#pragma unroll
+                  for (int j = 0; j < P; ++j)
+                    sum[0][k][j] = __builtin_amdgcn_fdot2_f32_bf16(
+                        __builtin_convertvector(f32x2{a[j], b[j]}, bf16x2),
+                        ones, sum[0][k][j], false);
+
+#pragma unroll
+                  for (int j = 0; j < P; ++j)
+                    asm volatile("" ::"v"(sum[0][k][j]));
+                }
+              }
+#pragma unroll
+              for (; w < SLOTS; ++w) {
+                float a[P];
+                const uint32_t pack_a[2] = {words[w][0][k][0], scale_of(w, k)};
+                dequantize_pack(pack_a, a);
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  sum[0][k][j] += static_cast<float>(static_cast<DTYPE>(a[j]));
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  asm volatile("" ::"v"(sum[0][k][j]));
+              }
+            }
+          };
+  // INT4 encode, this leaf's own (a group a thread): each pack to a word of 8
+  // values and the group's fp16 scale.
+  [[maybe_unused]] const auto quantize_group =
+      [](const auto& input, uint32_t (&encoded)[kInt4GroupPacks][2])
+          __attribute__((always_inline)) {
+            constexpr int PACKS = kInt4GroupPacks;
+            constexpr int THREAD_PACKS = PACKS;
+            constexpr int P = kPackElems;
+            constexpr int LOWEST = kInt4Lowest;
+            constexpr int HIGHEST = kInt4Highest;
+            uint32_t words[PACKS];
+            float scale;
+            static_assert(P * 4 == 32, "a pack is one word of 8 values");
+            static_assert(
+                THREAD_PACKS == 1 || THREAD_PACKS == kInt4GroupPacks,
+                "a pack a thread (its quad's group) or a group a thread");
+
+            float x[THREAD_PACKS][P];
+            uint32_t key = 0;
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j) {
+                x[k][j] = static_cast<float>(input[k][j]);
+                const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
+                key = max(key, (bits << 1) | (bits >> 31));
+              }
+            if constexpr (THREAD_PACKS == 1) {
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
+            }
+            const float extreme =
+                __builtin_bit_cast(float, (key >> 1) | (key << 31));
+
+            // The group's signed extreme lands on the lowest level, so it is
+            // never clipped.
+            scale = static_cast<float>(static_cast<__fp16>(
+                fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
+            const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+
+            const auto word = [](const float (&v)[P], float inverse) {
+              constexpr float kLowest = 12582912.0f;
+              constexpr float kBias = -LOWEST;
+              constexpr float kLevels = HIGHEST - LOWEST;
+              uint32_t q[P];
+#pragma unroll
+              for (int p = 0; p < P / 2; ++p) {
+#pragma clang fp contract(off)
+                const f32x2 y =
+                    f32x2{v[2 * p], v[2 * p + 1]} * f32x2{inverse, inverse} +
+                    f32x2{kLowest + kBias, kLowest + kBias};
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+                  q[2 * p + e] = __builtin_bit_cast(
+                      uint32_t, __builtin_amdgcn_fmed3f(y[e], kLowest,
+                                                        kLowest + kLevels));
+              }
+
+              const auto nibbles = [](uint32_t high, uint32_t low) {
+                uint32_t byte;
+
+                asm("v_lshl_or_b32 %0, %1, 4, %2"
+                    : "=v"(byte)
+                    : "v"(high), "v"(low));
+                return byte;
+              };
+              const uint32_t even_low = nibbles(q[2], q[0]),
+                             even_high = nibbles(q[6], q[4]);
+              const uint32_t odd_low = nibbles(q[3], q[1]),
+                             odd_high = nibbles(q[7], q[5]);
+              return __builtin_amdgcn_perm(
+                  __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+                  __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u),
+                  0x05040100u);
+            };
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k) words[k] = word(x[k], inv);
+
+            const uint32_t bits =
+                __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
+#pragma unroll
+            for (int k = 0; k < PACKS; ++k) {
+              encoded[k][0] = words[k];
+              encoded[k][1] = bits;
+            }
+          };
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
@@ -242,9 +456,9 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
             int64_t{(self + i) % WORLD} * stride_slot + int64_t{k} * stride_m,
             scales_offset, tid % kLanes, read_me, got[i][0]);
       float sum[1][kInt4GroupPacks][kPackElems];
-      dequantize<DTYPE>(got, sum);
+      dequantize_sum(got, sum);
       uint32_t payload[1][kInt4GroupPacks][2];
-      quantize(sum, payload);
+      quantize_group(sum[0], payload[0]);
 #pragma unroll
       for (int i = 0; i < WORLD; ++i)
         int4_put<TAIL>(ptr_array_at(protocol_buffers.inbox_ptr_array,
@@ -270,11 +484,41 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                        tid % kLanes, max(end_me - lo, kInt4Group), got);
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize_pack(got[p], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+        {
+          // The writers' parts summed across the lane groups, through the
+          // block's shared memory: every thread gets its lane's sum.
+          __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p)
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], parts[p],
+                             sizeof(V));
+          __syncthreads();
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            float x[kPackElems];
+            V v = across[0][p][tid % kLanes];
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+            for (int r = 1; r < WORLD; ++r) {
+              v = across[r][p][tid % kLanes];
+#pragma unroll
+              for (int j = 0; j < kPackElems; ++j)
+                x[j] = x[j] + static_cast<float>(
+                                  reinterpret_cast<const DTYPE*>(&v)[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              sum[0][p][j] = static_cast<float>(x[j]);
+          }
+          __syncthreads();
+        }
         uint32_t payload[1][kInt4GroupPacks][2];
-        quantize(sum, payload);
+        quantize_group(sum[0], payload[0]);
         int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
                        tid % kLanes, max(end_me - lo, 0), payload[0]);
       } else {
@@ -338,7 +582,36 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
           __builtin_amdgcn_sched_barrier(0);
         }
         DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+        {
+          // The writers' parts summed across the lane groups, through the
+          // block's shared memory: every thread gets its lane's sum.
+          __shared__ V across[WORLD][kPacks][kLanes];
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p)
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], got[0][p],
+                             sizeof(V));
+          __syncthreads();
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            float x[kPackElems];
+            V v = across[0][p][tid % kLanes];
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+            for (int r = 1; r < WORLD; ++r) {
+              v = across[r][p][tid % kLanes];
+#pragma unroll
+              for (int j = 0; j < kPackElems; ++j)
+                x[j] = x[j] + static_cast<float>(
+                                  reinterpret_cast<const DTYPE*>(&v)[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              sum[0][p][j] = static_cast<DTYPE>(x[j]);
+          }
+          __syncthreads();
+        }
         // The same sum from every lane group.
         const int cols = max(end_me - lo, 0);
         DTYPE* const to =
@@ -413,6 +686,225 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  // INT4 decode, this leaf's own: a word of 8 values and its group's fp16
+  // scale to a pack.
+  [[maybe_unused]] const auto dequantize_pack =
+      [](const uint32_t (&encoded)[2],
+         auto& output) __attribute__((always_inline)) {
+        constexpr int P = kPackElems;
+        constexpr int LOWEST = kInt4Lowest;
+        using U =
+            std::remove_extent_t<std::remove_reference_t<decltype(output)>>;
+        const uint32_t word = encoded[0];
+        const float scale = static_cast<float>(
+            __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+            ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+          internal::check_failed();
+        static_assert(P == 8, "a word is 8 values");
+        static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
+                      "fp32 terms or a 16-bit dtype");
+        const float scale16 = scale * 0.0625f;
+
+        const float bias = scale * -(1024.0f - LOWEST);
+        const float bias16 = scale * -(64.0f - LOWEST);
+        float term[P];
+        uint32_t p0, p1, p2, p3;
+        // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q
+        // exactly.
+        asm volatile(
+            "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
+            "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
+            "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
+            "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
+            "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
+            "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]"
+            : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+              [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
+              [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
+              [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
+            : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
+              [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
+              [s16] "v"(scale16), [b16] "v"(bias16));
+        if constexpr (std::is_same_v<U, float>) {
+#pragma unroll
+          for (int j = 0; j < P; ++j) output[j] = term[j];
+        } else {
+          u32x4 packed;
+#pragma unroll
+          for (int w = 0; w < P / 2; ++w) {
+            const float a = term[2 * w], b = term[2 * w + 1];
+            if constexpr (kBf16<U>)
+              packed[w] = __builtin_bit_cast(
+                  uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
+            else
+              packed[w] = static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
+                          static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(b)))
+                              << 16;
+          }
+          __builtin_memcpy(output, &packed, sizeof(packed));
+        }
+      };
+  // Every writer's group decoded and summed in float, this leaf's own.
+  [[maybe_unused]] const auto dequantize_sum =
+      [&](const uint32_t (&encoded)[WORLD][1][kInt4GroupPacks][2],
+          float (&sum)[1][kInt4GroupPacks][kPackElems])
+          __attribute__((always_inline)) {
+            constexpr int SLOTS = WORLD;
+            constexpr int K = kInt4GroupPacks;
+            constexpr int P = kPackElems;
+            const auto& words = encoded;
+
+            const auto scale_of = [&](int w, int k) {
+              if constexpr (K == kInt4GroupPacks)
+                return words[w][0][0][1];
+              else
+                return words[w][0][k / kInt4GroupPacks * kInt4GroupPacks][1];
+            };
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+#pragma unroll
+              for (int j = 0; j < P; ++j) sum[0][k][j] = 0.0f;
+              int w = 0;
+              if constexpr (kBf16<DTYPE>) {
+                const bf16x2 ones = __builtin_bit_cast(bf16x2, 0x3f803f80u);
+#pragma unroll
+                for (; w + 1 < SLOTS; w += 2) {
+                  float a[P], b[P];
+                  const uint32_t pack_a[2] = {words[w][0][k][0],
+                                              scale_of(w, k)};
+                  dequantize_pack(pack_a, a);
+                  const uint32_t pack_b[2] = {words[w + 1][0][k][0],
+                                              scale_of(w + 1, k)};
+                  dequantize_pack(pack_b, b);
+#pragma unroll
+                  for (int j = 0; j < P; ++j)
+                    sum[0][k][j] = __builtin_amdgcn_fdot2_f32_bf16(
+                        __builtin_convertvector(f32x2{a[j], b[j]}, bf16x2),
+                        ones, sum[0][k][j], false);
+
+#pragma unroll
+                  for (int j = 0; j < P; ++j)
+                    asm volatile("" ::"v"(sum[0][k][j]));
+                }
+              }
+#pragma unroll
+              for (; w < SLOTS; ++w) {
+                float a[P];
+                const uint32_t pack_a[2] = {words[w][0][k][0], scale_of(w, k)};
+                dequantize_pack(pack_a, a);
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  sum[0][k][j] += static_cast<float>(static_cast<DTYPE>(a[j]));
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  asm volatile("" ::"v"(sum[0][k][j]));
+              }
+            }
+          };
+  // INT4 encode, this leaf's own (a group a thread): each pack to a word of 8
+  // values and the group's fp16 scale.
+  [[maybe_unused]] const auto quantize_group =
+      [](const auto& input, uint32_t (&encoded)[kInt4GroupPacks][2])
+          __attribute__((always_inline)) {
+            constexpr int PACKS = kInt4GroupPacks;
+            constexpr int THREAD_PACKS = PACKS;
+            constexpr int P = kPackElems;
+            constexpr int LOWEST = kInt4Lowest;
+            constexpr int HIGHEST = kInt4Highest;
+            uint32_t words[PACKS];
+            float scale;
+            static_assert(P * 4 == 32, "a pack is one word of 8 values");
+            static_assert(
+                THREAD_PACKS == 1 || THREAD_PACKS == kInt4GroupPacks,
+                "a pack a thread (its quad's group) or a group a thread");
+
+            float x[THREAD_PACKS][P];
+            uint32_t key = 0;
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j) {
+                x[k][j] = static_cast<float>(input[k][j]);
+                const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
+                key = max(key, (bits << 1) | (bits >> 31));
+              }
+            if constexpr (THREAD_PACKS == 1) {
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
+              key =
+                  max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                               static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
+            }
+            const float extreme =
+                __builtin_bit_cast(float, (key >> 1) | (key << 31));
+
+            // The group's signed extreme lands on the lowest level, so it is
+            // never clipped.
+            scale = static_cast<float>(static_cast<__fp16>(
+                fminf(fmaxf(extreme * (1.0f / LOWEST), -65504.0f), 65504.0f)));
+            const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+
+            const auto word = [](const float (&v)[P], float inverse) {
+              constexpr float kLowest = 12582912.0f;
+              constexpr float kBias = -LOWEST;
+              constexpr float kLevels = HIGHEST - LOWEST;
+              uint32_t q[P];
+#pragma unroll
+              for (int p = 0; p < P / 2; ++p) {
+#pragma clang fp contract(off)
+                const f32x2 y =
+                    f32x2{v[2 * p], v[2 * p + 1]} * f32x2{inverse, inverse} +
+                    f32x2{kLowest + kBias, kLowest + kBias};
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+                  q[2 * p + e] = __builtin_bit_cast(
+                      uint32_t, __builtin_amdgcn_fmed3f(y[e], kLowest,
+                                                        kLowest + kLevels));
+              }
+
+              const auto nibbles = [](uint32_t high, uint32_t low) {
+                uint32_t byte;
+
+                asm("v_lshl_or_b32 %0, %1, 4, %2"
+                    : "=v"(byte)
+                    : "v"(high), "v"(low));
+                return byte;
+              };
+              const uint32_t even_low = nibbles(q[2], q[0]),
+                             even_high = nibbles(q[6], q[4]);
+              const uint32_t odd_low = nibbles(q[3], q[1]),
+                             odd_high = nibbles(q[7], q[5]);
+              return __builtin_amdgcn_perm(
+                  __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+                  __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u),
+                  0x05040100u);
+            };
+#pragma unroll
+            for (int k = 0; k < THREAD_PACKS; ++k) words[k] = word(x[k], inv);
+
+            const uint32_t bits =
+                __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
+#pragma unroll
+            for (int k = 0; k < PACKS; ++k) {
+              encoded[k][0] = words[k];
+              encoded[k][1] = bits;
+            }
+          };
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
@@ -614,9 +1106,9 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                        from_slot + int64_t{k} * stride_m, scales_offset,
                        tid % kLanes, read_me, got[i][0]);
       float sum[1][kInt4GroupPacks][kPackElems];
-      dequantize<DTYPE>(got, sum);
+      dequantize_sum(got, sum);
       uint32_t payload[1][kInt4GroupPacks][2];
-      quantize(sum, payload);
+      quantize_group(sum[0], payload[0]);
       // Stored once, at this rank's own slot (BROADCAST): every rank reads it
       // there.
       int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
@@ -639,11 +1131,41 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
                        tid % kLanes, max(end_me - lo, kInt4Group), got);
         DTYPE parts[kInt4GroupPacks][kPackElems];
 #pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(got[p], parts[p]);
+        for (int p = 0; p < kInt4GroupPacks; ++p)
+          dequantize_pack(got[p], parts[p]);
         float sum[1][kInt4GroupPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(parts, sum[0]);
+        {
+          // The writers' parts summed across the lane groups, through the
+          // block's shared memory: every thread gets its lane's sum.
+          __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p)
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], parts[p],
+                             sizeof(V));
+          __syncthreads();
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            float x[kPackElems];
+            V v = across[0][p][tid % kLanes];
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+            for (int r = 1; r < WORLD; ++r) {
+              v = across[r][p][tid % kLanes];
+#pragma unroll
+              for (int j = 0; j < kPackElems; ++j)
+                x[j] = x[j] + static_cast<float>(
+                                  reinterpret_cast<const DTYPE*>(&v)[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              sum[0][p][j] = static_cast<float>(x[j]);
+          }
+          __syncthreads();
+        }
         uint32_t payload[1][kInt4GroupPacks][2];
-        quantize(sum, payload);
+        quantize_group(sum[0], payload[0]);
         // Stored once, by the lanes whose w is this rank (BROADCAST).
         int4_put<TAIL>(output, to_slot + int64_t{k} * stride_m, scales_offset,
                        tid % kLanes, w == self ? max(end_me - lo, 0) : 0,
@@ -709,7 +1231,36 @@ DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
           __builtin_amdgcn_sched_barrier(0);
         }
         DTYPE sum[1][kPacks][kPackElems];
-        reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
+        {
+          // The writers' parts summed across the lane groups, through the
+          // block's shared memory: every thread gets its lane's sum.
+          __shared__ V across[WORLD][kPacks][kLanes];
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p)
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], got[0][p],
+                             sizeof(V));
+          __syncthreads();
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            float x[kPackElems];
+            V v = across[0][p][tid % kLanes];
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              x[j] = static_cast<float>(reinterpret_cast<const DTYPE*>(&v)[j]);
+#pragma unroll
+            for (int r = 1; r < WORLD; ++r) {
+              v = across[r][p][tid % kLanes];
+#pragma unroll
+              for (int j = 0; j < kPackElems; ++j)
+                x[j] = x[j] + static_cast<float>(
+                                  reinterpret_cast<const DTYPE*>(&v)[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < kPackElems; ++j)
+              sum[0][p][j] = static_cast<DTYPE>(x[j]);
+          }
+          __syncthreads();
+        }
         // The same sum from every lane group.
         const int cols = max(end_me - lo, 0);
         DTYPE* const to =

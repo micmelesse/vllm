@@ -6,11 +6,6 @@
 // The public function only picks the protocol's.
 
 #include "../common/common.cuh"
-#include "../common/dequantize.cuh"
-#include "../common/load.cuh"
-#include "../common/quantize.cuh"
-#include "../common/reduce.cuh"
-#include "../common/store.cuh"
 #include "../common/types.cuh"
 
 namespace hip_custom_communicator {
@@ -44,6 +39,78 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  // INT4 decode, this leaf's own: a word of 8 values and its group's fp16
+  // scale to a pack.
+  [[maybe_unused]] const auto dequantize_pack =
+      [](const uint32_t (&encoded)[2],
+         auto& output) __attribute__((always_inline)) {
+        constexpr int P = kPackElems;
+        constexpr int LOWEST = kInt4Lowest;
+        using U =
+            std::remove_extent_t<std::remove_reference_t<decltype(output)>>;
+        const uint32_t word = encoded[0];
+        const float scale = static_cast<float>(
+            __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+            ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+          internal::check_failed();
+        static_assert(P == 8, "a word is 8 values");
+        static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
+                      "fp32 terms or a 16-bit dtype");
+        const float scale16 = scale * 0.0625f;
+
+        const float bias = scale * -(1024.0f - LOWEST);
+        const float bias16 = scale * -(64.0f - LOWEST);
+        float term[P];
+        uint32_t p0, p1, p2, p3;
+        // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q
+        // exactly.
+        asm volatile(
+            "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
+            "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
+            "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
+            "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
+            "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
+            "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]"
+            : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+              [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
+              [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
+              [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
+            : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
+              [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
+              [s16] "v"(scale16), [b16] "v"(bias16));
+        if constexpr (std::is_same_v<U, float>) {
+#pragma unroll
+          for (int j = 0; j < P; ++j) output[j] = term[j];
+        } else {
+          u32x4 packed;
+#pragma unroll
+          for (int w = 0; w < P / 2; ++w) {
+            const float a = term[2 * w], b = term[2 * w + 1];
+            if constexpr (kBf16<U>)
+              packed[w] = __builtin_bit_cast(
+                  uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
+            else
+              packed[w] = static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
+                          static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(b)))
+                              << 16;
+          }
+          __builtin_memcpy(output, &packed, sizeof(packed));
+        }
+      };
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
@@ -51,11 +118,8 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr Layout kGroupTensor =
-      CONTIGUOUS ? Layout::group_run : Layout::group_flat;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-  constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -195,11 +259,51 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                      tid % kLanes, max(end_w - lo, kInt4Group), words);
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
-      store<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-          out, output_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-          output_stride_m, output_stride_n, WORLD, size_m, size_n, 1, end_w,
-          row, lo, 1);
+      for (int p = 0; p < kInt4GroupPacks; ++p)
+        dequantize_pack(words[p], out[0][p]);
+      {
+        // This thread's group of the piece (kInt4GroupPacks packs), written
+        // where part w lies in the tensor, row-major. A group past the part's
+        // end is not written; TAIL: nor a pack past it.
+        static_assert(sizeof(V) == sizeof(u32x4),
+                      "a pack is one 16-byte store");
+        const int64_t first = int64_t{offset} + int64_t{w} * slice;
+        const int g = lo / kInt4Group + tid % kLanes;
+        const int groups =
+            TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+        if (g < groups) {
+          [[maybe_unused]] uint32_t byte =
+              static_cast<uint32_t>(g) * (kInt4Group * sizeof(DTYPE));
+          asm volatile("" : "+v"(byte));
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            if (TAIL && g * kInt4GroupPacks + p >= end_w / kPackElems) continue;
+            DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = reinterpret_cast<DTYPE*>(
+                       reinterpret_cast<char*>(output_ptr +
+                                               first * output_stride_n) +
+                       byte) +
+                   p * kPackElems;
+            } else {
+              const int64_t e =
+                  first + int64_t{g} * kInt4Group + int64_t{p} * kPackElems;
+              at = output_ptr + e * output_stride_n;
+              if (output_stride_m != int64_t{size_n} * output_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = output_ptr + r * output_stride_m +
+                     (e - r * size_n) * output_stride_n;
+              }
+            }
+            u32x4 raw;
+            __builtin_memcpy(&raw, out[0][p], sizeof(raw));
+            *(global_u32x4*)(at) = raw;
+          }
+        }
+      }
     } else {
       // A recv reads at least a pack, past the end when the share is empty
       // here: those values go nowhere.
@@ -221,10 +325,38 @@ DINLINE void recv_copy_simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
-      store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-          out, output_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-          output_stride_m, output_stride_n, WORLD, size_m, size_n, 1, end_w,
-          row, lo, 1);
+      {
+        // This thread's packs of the piece, written where part w lies in the
+        // tensor, row-major. A pack past the part's end is not written.
+        const int64_t first = int64_t{offset} + int64_t{w} * slice;
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p) {
+          const int c = lo / kPackElems + tid % kLanes + p * kLanes;
+          if (c >= end_w / kPackElems) continue;
+          DTYPE* at;
+          if constexpr (CONTIGUOUS) {
+            uint32_t byte = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(byte));
+            at = reinterpret_cast<DTYPE*>(
+                reinterpret_cast<char*>(output_ptr + first * output_stride_n) +
+                byte);
+          } else {
+            const int64_t e = first + int64_t{c} * kPackElems;
+            at = output_ptr + e * output_stride_n;
+            if (output_stride_m != int64_t{size_n} * output_stride_n) {
+              const int64_t r = e < (int64_t{1} << 31)
+                                    ? int64_t{static_cast<uint32_t>(e) /
+                                              static_cast<uint32_t>(size_n)}
+                                    : e / size_n;
+              at = output_ptr + r * output_stride_m +
+                   (e - r * size_n) * output_stride_n;
+            }
+          }
+          W raw;
+          __builtin_memcpy(&raw, out[0][p], sizeof(V));
+          *(__attribute__((address_space(1))) W*)(at) = raw;
+        }
+      }
     }
   }
 }
@@ -256,6 +388,78 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  // INT4 decode, this leaf's own: a word of 8 values and its group's fp16
+  // scale to a pack.
+  [[maybe_unused]] const auto dequantize_pack =
+      [](const uint32_t (&encoded)[2],
+         auto& output) __attribute__((always_inline)) {
+        constexpr int P = kPackElems;
+        constexpr int LOWEST = kInt4Lowest;
+        using U =
+            std::remove_extent_t<std::remove_reference_t<decltype(output)>>;
+        const uint32_t word = encoded[0];
+        const float scale = static_cast<float>(
+            __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+            ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+          internal::check_failed();
+        static_assert(P == 8, "a word is 8 values");
+        static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
+                      "fp32 terms or a 16-bit dtype");
+        const float scale16 = scale * 0.0625f;
+
+        const float bias = scale * -(1024.0f - LOWEST);
+        const float bias16 = scale * -(64.0f - LOWEST);
+        float term[P];
+        uint32_t p0, p1, p2, p3;
+        // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q
+        // exactly.
+        asm volatile(
+            "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
+            "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
+            "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
+            "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
+            "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
+            "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]"
+            : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+              [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
+              [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
+              [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
+            : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
+              [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
+              [s16] "v"(scale16), [b16] "v"(bias16));
+        if constexpr (std::is_same_v<U, float>) {
+#pragma unroll
+          for (int j = 0; j < P; ++j) output[j] = term[j];
+        } else {
+          u32x4 packed;
+#pragma unroll
+          for (int w = 0; w < P / 2; ++w) {
+            const float a = term[2 * w], b = term[2 * w + 1];
+            if constexpr (kBf16<U>)
+              packed[w] = __builtin_bit_cast(
+                  uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
+            else
+              packed[w] = static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
+                          static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(b)))
+                              << 16;
+          }
+          __builtin_memcpy(output, &packed, sizeof(packed));
+        }
+      };
   constexpr int kLanes = BLOCK_X / WORLD;
   static_assert(kLanes * WORLD == BLOCK_X,
                 "a block is a group of threads a rank");
@@ -263,11 +467,8 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kTileN =
       QUANTIZE_INT4 ? kLanes * kInt4Group
                     : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr Layout kGroupTensor =
-      CONTIGUOUS ? Layout::group_run : Layout::group_flat;
   constexpr int kPacks =
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-  constexpr Layout kTensor = CONTIGUOUS ? Layout::run : Layout::flat;
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -413,11 +614,51 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                      tid % kLanes, max(end_w - lo, kInt4Group), words);
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
-      store<WORLD, WORLD, BLOCK_X, WAVE_SIZE, false, kGroupTensor, TAIL>(
-          out, output_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-          output_stride_m, output_stride_n, WORLD, size_m, size_n, 1, end_w,
-          row, lo, 1);
+      for (int p = 0; p < kInt4GroupPacks; ++p)
+        dequantize_pack(words[p], out[0][p]);
+      {
+        // This thread's group of the piece (kInt4GroupPacks packs), written
+        // where part w lies in the tensor, row-major. A group past the part's
+        // end is not written; TAIL: nor a pack past it.
+        static_assert(sizeof(V) == sizeof(u32x4),
+                      "a pack is one 16-byte store");
+        const int64_t first = int64_t{offset} + int64_t{w} * slice;
+        const int g = lo / kInt4Group + tid % kLanes;
+        const int groups =
+            TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+        if (g < groups) {
+          [[maybe_unused]] uint32_t byte =
+              static_cast<uint32_t>(g) * (kInt4Group * sizeof(DTYPE));
+          asm volatile("" : "+v"(byte));
+#pragma unroll
+          for (int p = 0; p < kInt4GroupPacks; ++p) {
+            if (TAIL && g * kInt4GroupPacks + p >= end_w / kPackElems) continue;
+            DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = reinterpret_cast<DTYPE*>(
+                       reinterpret_cast<char*>(output_ptr +
+                                               first * output_stride_n) +
+                       byte) +
+                   p * kPackElems;
+            } else {
+              const int64_t e =
+                  first + int64_t{g} * kInt4Group + int64_t{p} * kPackElems;
+              at = output_ptr + e * output_stride_n;
+              if (output_stride_m != int64_t{size_n} * output_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = output_ptr + r * output_stride_m +
+                     (e - r * size_n) * output_stride_n;
+              }
+            }
+            u32x4 raw;
+            __builtin_memcpy(&raw, out[0][p], sizeof(raw));
+            *(global_u32x4*)(at) = raw;
+          }
+        }
+      }
     } else {
       // A recv reads at least a pack, past the end when the share is empty
       // here: those values go nowhere.
@@ -439,10 +680,38 @@ DINLINE void recv_copy_simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
-      store<WORLD, 1, BLOCK_X, WAVE_SIZE, false, kTensor, TAIL>(
-          out, output_ptr, 1, int64_t{offset} + int64_t{w} * slice,
-          output_stride_m, output_stride_n, WORLD, size_m, size_n, 1, end_w,
-          row, lo, 1);
+      {
+        // This thread's packs of the piece, written where part w lies in the
+        // tensor, row-major. A pack past the part's end is not written.
+        const int64_t first = int64_t{offset} + int64_t{w} * slice;
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p) {
+          const int c = lo / kPackElems + tid % kLanes + p * kLanes;
+          if (c >= end_w / kPackElems) continue;
+          DTYPE* at;
+          if constexpr (CONTIGUOUS) {
+            uint32_t byte = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(byte));
+            at = reinterpret_cast<DTYPE*>(
+                reinterpret_cast<char*>(output_ptr + first * output_stride_n) +
+                byte);
+          } else {
+            const int64_t e = first + int64_t{c} * kPackElems;
+            at = output_ptr + e * output_stride_n;
+            if (output_stride_m != int64_t{size_n} * output_stride_n) {
+              const int64_t r = e < (int64_t{1} << 31)
+                                    ? int64_t{static_cast<uint32_t>(e) /
+                                              static_cast<uint32_t>(size_n)}
+                                    : e / size_n;
+              at = output_ptr + r * output_stride_m +
+                   (e - r * size_n) * output_stride_n;
+            }
+          }
+          W raw;
+          __builtin_memcpy(&raw, out[0][p], sizeof(V));
+          *(__attribute__((address_space(1))) W*)(at) = raw;
+        }
+      }
     }
   }
 }

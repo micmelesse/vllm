@@ -6,11 +6,6 @@
 // the post. The public function only picks the protocol's.
 
 #include "../common/common.cuh"
-#include "../common/dequantize.cuh"
-#include "../common/load.cuh"
-#include "../common/quantize.cuh"
-#include "../common/reduce.cuh"
-#include "../common/store.cuh"
 #include "../common/types.cuh"
 
 namespace hip_custom_communicator {
@@ -45,6 +40,78 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems =
       kTilePackElems<Protocol::ll, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  // INT4 decode, this leaf's own: a word of 8 values and its group's fp16
+  // scale to a pack.
+  [[maybe_unused]] const auto dequantize_pack =
+      [](const uint32_t (&encoded)[2],
+         auto& output) __attribute__((always_inline)) {
+        constexpr int P = kPackElems;
+        constexpr int LOWEST = kInt4Lowest;
+        using U =
+            std::remove_extent_t<std::remove_reference_t<decltype(output)>>;
+        const uint32_t word = encoded[0];
+        const float scale = static_cast<float>(
+            __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+            ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+          internal::check_failed();
+        static_assert(P == 8, "a word is 8 values");
+        static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
+                      "fp32 terms or a 16-bit dtype");
+        const float scale16 = scale * 0.0625f;
+
+        const float bias = scale * -(1024.0f - LOWEST);
+        const float bias16 = scale * -(64.0f - LOWEST);
+        float term[P];
+        uint32_t p0, p1, p2, p3;
+        // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q
+        // exactly.
+        asm volatile(
+            "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
+            "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
+            "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
+            "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
+            "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
+            "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
+            "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
+            "op_sel_hi:[1,0,0]"
+            : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+              [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
+              [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
+              [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
+            : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
+              [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
+              [s16] "v"(scale16), [b16] "v"(bias16));
+        if constexpr (std::is_same_v<U, float>) {
+#pragma unroll
+          for (int j = 0; j < P; ++j) output[j] = term[j];
+        } else {
+          u32x4 packed;
+#pragma unroll
+          for (int w = 0; w < P / 2; ++w) {
+            const float a = term[2 * w], b = term[2 * w + 1];
+            if constexpr (kBf16<U>)
+              packed[w] = __builtin_bit_cast(
+                  uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
+            else
+              packed[w] = static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
+                          static_cast<uint32_t>(
+                              __builtin_bit_cast(uint16_t, static_cast<U>(b)))
+                              << 16;
+          }
+          __builtin_memcpy(output, &packed, sizeof(packed));
+        }
+      };
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
@@ -242,7 +309,7 @@ DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
           // decoded the wrong word.
           __builtin_memcpy(line, &got[c][i][p][0], sizeof(line));
           const uint32_t encoded[2] = {line[0], line[2]};
-          dequantize(encoded, into[c][i][p]);
+          dequantize_pack(encoded, into[c][i][p]);
         } else {
           uint32_t words[2 * kLines];
 #pragma unroll
