@@ -16,6 +16,18 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
+// This file's own: an INT4 payload's sizes, as the host lays it out.
+// The INT4 groups of n elements.
+constexpr int64_t send_int4_groups(int64_t n) {
+  return (n + kInt4Group - 1) / kInt4Group;
+}
+
+// Where an INT4 payload's scales start, after its values.
+constexpr int64_t send_int4_scales_offset(int64_t m, int64_t n) {
+  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
+         kInt4ScalesAlign;
+}
+
 // THIS FILE'S OWN copies of what every primitive needs (nothing is shared
 // with another file): a checked build's failed check, a pointer table's
 // entry, a wait given up, an INT4 group to and from an inbox.
@@ -83,7 +95,8 @@ template <bool TAIL>
 DINLINE void send_int4_put(char* region, int64_t at, int64_t scales_offset,
                            int g, int cols,
                            const uint32_t (&encoded)[kInt4GroupPacks][2]) {
-  if (g >= (TAIL ? static_cast<int>(int4_groups(cols)) : cols / kInt4Group))
+  if (g >=
+      (TAIL ? static_cast<int>(send_int4_groups(cols)) : cols / kInt4Group))
     return;
   uint8_t* const values = reinterpret_cast<uint8_t*>(region) + at / 2;
   char* const scales =
@@ -260,9 +273,9 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 
   [[maybe_unused]] const int64_t scales_offset =
       QUANTIZE_INT4
-          ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
-                                   protocol_buffers.inbox_size_m,
-                               protocol_buffers.inbox_size_n)
+          ? send_int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
+                                        protocol_buffers.inbox_size_m,
+                                    protocol_buffers.inbox_size_n)
           : 0;
   // ZERO_COPY: nothing is copied; the receivers read this rank's registered
   // input where it is, after the post below.
@@ -293,8 +306,8 @@ DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                         "a pack is one 16-byte load");
           const int64_t first = int64_t{offset} + int64_t{w} * slice;
           const int g = lo / kInt4Group + tid % kLanes;
-          const int groups =
-              TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+          const int groups = TAIL ? static_cast<int>(send_int4_groups(end_w))
+                                  : end_w / kInt4Group;
           const int at_group = min(g, groups - 1);
           const int last =
               TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
@@ -515,11 +528,11 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     const int64_t slot = int64_t{w} * stride_slot;
 
     [[maybe_unused]] const int64_t scales_offset =
-        QUANTIZE_INT4
-            ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
-                                     protocol_buffers.inbox_size_m,
-                                 protocol_buffers.inbox_size_n)
-            : 0;
+        QUANTIZE_INT4 ? send_int4_scales_offset(
+                            int64_t{protocol_buffers.inbox_size_slot} *
+                                protocol_buffers.inbox_size_m,
+                            protocol_buffers.inbox_size_n)
+                      : 0;
     // The phase's tiles.
     for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
@@ -538,8 +551,8 @@ DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                         "a pack is one 16-byte load");
           const int64_t first = int64_t{offset} + int64_t{w} * slice;
           const int g = lo / kInt4Group + tid % kLanes;
-          const int groups =
-              TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+          const int groups = TAIL ? static_cast<int>(send_int4_groups(end_w))
+                                  : end_w / kInt4Group;
           const int at_group = min(g, groups - 1);
           const int last =
               TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks

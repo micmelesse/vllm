@@ -1,7 +1,7 @@
 #pragma once
 
-// THE CONSTANTS host, kernels and primitives agree on: the layout's values,
-// and the INT4 payload's size formulas that host and device both compute.
+// THE CONSTANTS host, kernels and primitives agree on: the layout's values.
+// Values only: no function is defined here.
 
 #include <cstdint>
 #include <limits>
@@ -85,20 +85,5 @@ constexpr int kTilePackElems =
         ? traits<DTYPE, PACK_BYTES>::N
         : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
               static_cast<int>(sizeof(DTYPE));
-
-// THE INT4 PAYLOAD'S SIZES, which host and device both compute.
-
-__host__ __device__ constexpr int64_t int4_groups(int64_t n) {
-  return (n + kInt4Group - 1) / kInt4Group;
-}
-
-__host__ __device__ constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
-  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
-         kInt4ScalesAlign;
-}
-
-__host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
-  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
-}
 
 }  // namespace hip_custom_communicator

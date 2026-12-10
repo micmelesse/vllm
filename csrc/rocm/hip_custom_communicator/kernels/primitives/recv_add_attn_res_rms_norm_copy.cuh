@@ -19,6 +19,19 @@ namespace hip_custom_communicator {
 
 namespace internal {
 
+// This file's own: an INT4 payload's sizes, as the host lays it out.
+// The INT4 groups of n elements.
+constexpr int64_t recv_add_attn_res_rms_norm_copy_int4_groups(int64_t n) {
+  return (n + kInt4Group - 1) / kInt4Group;
+}
+
+// Where an INT4 payload's scales start, after its values.
+constexpr int64_t recv_add_attn_res_rms_norm_copy_int4_scales_offset(
+    int64_t m, int64_t n) {
+  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
+         kInt4ScalesAlign;
+}
+
 // THIS FILE'S OWN copies of what every primitive needs (nothing is shared
 // with another file): a checked build's failed check, a pointer table's
 // entry, a wait given up, an INT4 group to and from an inbox.
@@ -139,8 +152,11 @@ template <bool TAIL>
 DINLINE void recv_add_attn_res_rms_norm_copy_int4_get(
     const char* region, int64_t at, int64_t scales_offset, int g, int cols,
     uint32_t (&got)[kInt4GroupPacks][2]) {
-  const int a = TAIL ? min(g, static_cast<int>(int4_groups(cols)) - 1)
-                     : min(g, cols / kInt4Group - 1);
+  const int a =
+      TAIL ? min(g, static_cast<int>(
+                        recv_add_attn_res_rms_norm_copy_int4_groups(cols)) -
+                        1)
+           : min(g, cols / kInt4Group - 1);
   const uint8_t* const values =
       reinterpret_cast<const uint8_t*>(region) + at / 2;
   const char* const scales =
@@ -986,11 +1002,11 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   const int64_t slot = int64_t{w} * stride_slot;
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4
-          ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
-                                   protocol_buffers.inbox_size_m,
-                               protocol_buffers.inbox_size_n)
-          : 0;
+      QUANTIZE_INT4 ? recv_add_attn_res_rms_norm_copy_int4_scales_offset(
+                          int64_t{protocol_buffers.inbox_size_slot} *
+                              protocol_buffers.inbox_size_m,
+                          protocol_buffers.inbox_size_n)
+                    : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
@@ -1018,7 +1034,9 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
         const int64_t first = int64_t{offset} + int64_t{w} * slice;
         const int g = lo / kInt4Group + tid % kLanes;
         const int groups =
-            TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+            TAIL ? static_cast<int>(
+                       recv_add_attn_res_rms_norm_copy_int4_groups(end_w))
+                 : end_w / kInt4Group;
         if (g < groups) {
           [[maybe_unused]] uint32_t byte =
               static_cast<uint32_t>(g) * (kInt4Group * sizeof(DTYPE));
@@ -1304,11 +1322,11 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   const int64_t slot = int64_t{w} * stride_slot;
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4
-          ? int4_scales_offset(int64_t{protocol_buffers.inbox_size_slot} *
-                                   protocol_buffers.inbox_size_m,
-                               protocol_buffers.inbox_size_n)
-          : 0;
+      QUANTIZE_INT4 ? recv_add_attn_res_rms_norm_copy_int4_scales_offset(
+                          int64_t{protocol_buffers.inbox_size_slot} *
+                              protocol_buffers.inbox_size_m,
+                          protocol_buffers.inbox_size_n)
+                    : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
@@ -1336,7 +1354,9 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
         const int64_t first = int64_t{offset} + int64_t{w} * slice;
         const int g = lo / kInt4Group + tid % kLanes;
         const int groups =
-            TAIL ? static_cast<int>(int4_groups(end_w)) : end_w / kInt4Group;
+            TAIL ? static_cast<int>(
+                       recv_add_attn_res_rms_norm_copy_int4_groups(end_w))
+                 : end_w / kInt4Group;
         if (g < groups) {
           [[maybe_unused]] uint32_t byte =
               static_cast<uint32_t>(g) * (kInt4Group * sizeof(DTYPE));
