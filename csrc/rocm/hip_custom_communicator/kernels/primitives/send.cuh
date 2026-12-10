@@ -347,13 +347,13 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(
         (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
             address));
-    (void)__scoped_atomic_fetch_add(
+    __scoped_atomic_store_n(
         theirs +
             static_cast<int64_t>(Counter::tail) *
                 protocol_buffers.counters_stride_kind +
             int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
             int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        protocol_buffers.step + 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
 }
 
@@ -654,13 +654,13 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(
         (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
             address));
-    (void)__scoped_atomic_fetch_add(
+    __scoped_atomic_store_n(
         theirs +
             static_cast<int64_t>(Counter::tail) *
                 protocol_buffers.counters_stride_kind +
             int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
             int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        protocol_buffers.step + 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
 }
 
