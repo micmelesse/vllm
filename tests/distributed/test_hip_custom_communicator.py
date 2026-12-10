@@ -228,12 +228,14 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
-def test_one_shot_every_build(monkeypatch, tp_size, quantization):
-    """Every one-shot the table builds on LL, Lamport, simple_push and
-    simple_pull, picked or not (rows of threads too), at a grid where a block
-    pushes several tiles and one where it pushes one: right, the same bits as
-    every other build at the shape, and after each call the state kept from
-    launch to launch as every launch must leave it (_check_state)."""
+def test_all_reduce_every_build(monkeypatch, tp_size, quantization):
+    """Every all_reduce the table builds that no input need pick: the one-shot
+    on LL, Lamport, simple_push and simple_pull (rows of threads too) and the
+    two-shot on Lamport, at a grid where a block moves several tiles and one
+    where it moves one: right, the same bits as every other build at the
+    shape, and after each call the state kept from launch to launch as every
+    launch must leave it (_check_state). Left out: the Simple two-shots, which
+    the table's inputs pick (test_all_reduce_correctness)."""
 
     def body(comm, group, device, rank):
         world = comm.arguments.world
@@ -242,14 +244,25 @@ def test_one_shot_every_build(monkeypatch, tp_size, quantization):
         for c in comm.state.tuned_table.configs:
             if (
                 c.kernel == "all_reduce"
-                and c.algorithm == "one_shot"
+                and (
+                    c.algorithm == "one_shot"
+                    or (c.algorithm == "two_shot" and c.protocol == "lamport")
+                )
                 and c.protocol in ("ll", "lamport", "simple_push", "simple_pull")
                 and c.quantization == q
             ):
                 builds.setdefault(
-                    (c.protocol, c.block_x, c.block_y, c.tile_n, c.pack_bytes), c
+                    (
+                        c.algorithm,
+                        c.protocol,
+                        c.block_x,
+                        c.block_y,
+                        c.tile_n,
+                        c.pack_bytes,
+                    ),
+                    c,
                 )
-        assert builds, "the table builds no one-shot"
+        assert builds, "the table builds no all_reduce to force"
 
         for rows in [1, 4, 13]:
             for dtype in DTYPES:
