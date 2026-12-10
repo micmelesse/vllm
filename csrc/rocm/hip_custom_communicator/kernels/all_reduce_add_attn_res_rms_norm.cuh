@@ -4,8 +4,8 @@
 
 #include "common/common.cuh"
 #include "common/types.cuh"
-#include "primitives/recv_attn_res_copy.cuh"
-#include "primitives/recv_reduce_attn_res_copy.cuh"
+#include "primitives/recv_add_attn_res_rms_norm_copy.cuh"
+#include "primitives/recv_reduce_add_attn_res_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
 #include "primitives/send.cuh"
 #include "primitives/send_all.cuh"
@@ -46,15 +46,17 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
   // (the op's step is taken there), else as many elements as the block's
   // inbox slot holds. Each range to every rank (send_all), then every rank's
   // copy of it summed and the op's step taken on the rows that end in it
-  // (recv_reduce_attn_res_copy). The ranks meet only inside the two.
+  // (recv_reduce_add_attn_res_rms_norm_copy). The ranks meet only inside the
+  // two.
   const int range = CHUNKED ? protocol_buffers.inbox_size_m * kTileN : n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
              WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
                                     m, n, protocol_buffers, offset, count);
-    recv_reduce_attn_res_copy<PROTOCOL, TILE_K, CHUNKED, false, DTYPE, WORLD, 1,
-                              TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    recv_reduce_add_attn_res_rms_norm_copy<PROTOCOL, TILE_K, CHUNKED, false,
+                                           DTYPE, WORLD, 1, TILE_N, BLOCK_X,
+                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
         prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
         blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
@@ -109,8 +111,8 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   const int range = step >= n ? step / n * n : step;
   // Each range: every rank its part (send), the parts that came summed and
   // the sum to every rank (recv_reduce_send), the sums stored and the op's
-  // step taken on the rows that end in the range (recv_attn_res_copy).
-  // The ranks meet only inside the three.
+  // step taken on the rows that end in the range
+  // (recv_add_attn_res_rms_norm_copy). The ranks meet only inside the three.
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
@@ -120,9 +122,9 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         m, n, protocol_buffers, offset, count);
-    recv_attn_res_copy<PROTOCOL, TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD,
-                       kTileN, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                       false, TAIL>(
+    recv_add_attn_res_rms_norm_copy<
+        PROTOCOL, TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, kTileN, TILE_N,
+        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
         prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
         blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
