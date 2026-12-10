@@ -4,8 +4,8 @@
 // (InputTables).
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 
 // When a registered graph is gone: its slots go back to the tables, to be
 // taken by a later capture. The caller's promise is that the graph is never

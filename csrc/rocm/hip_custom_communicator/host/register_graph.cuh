@@ -3,8 +3,8 @@
 // Registers the inputs a CUDA graph captured with every peer (InputTables).
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 
 namespace hip_custom_communicator::internal {
 

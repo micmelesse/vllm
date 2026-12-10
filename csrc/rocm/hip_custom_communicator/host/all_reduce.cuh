@@ -3,8 +3,8 @@
 // Host side of the all-reduce: checks the call, then launches its kernel.
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 #include "../kernels/all_reduce.cuh"
 
 ErrorCode hip_custom_communicator_all_reduce(

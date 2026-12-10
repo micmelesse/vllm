@@ -3,8 +3,8 @@
 // Closes the communicator and frees its buffers.
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 
 ErrorCode hip_custom_communicator_close(int64_t state, bool alone) {
   using namespace hip_custom_communicator;

@@ -21,11 +21,11 @@
 #include <utility>
 #include <vector>
 
-#include "kernels/all_reduce.cuh"
-#include "kernels/all_reduce_add_attn_res_rms_norm.cuh"
-#include "kernels/all_reduce_add_rms_norm.cuh"
-#include "kernels/primitives/constants.cuh"
-#include "kernels/primitives/types.cuh"
+#include "../kernels/all_reduce.cuh"
+#include "../kernels/all_reduce_add_attn_res_rms_norm.cuh"
+#include "../kernels/all_reduce_add_rms_norm.cuh"
+#include "../kernels/primitives/constants.cuh"
+#include "../kernels/primitives/types.cuh"
 
 namespace hip_custom_communicator {
 

@@ -4,8 +4,8 @@
 // kernel.
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 #include "../kernels/all_reduce.cuh"
 #include "../kernels/all_reduce_add_rms_norm.cuh"
 

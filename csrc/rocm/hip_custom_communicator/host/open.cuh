@@ -7,8 +7,8 @@
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
 #include "../../ops.h"
-#include "../types.cuh"
-#include "../utils.h"
+#include "types.cuh"
+#include "common.h"
 
 OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
                                       int64_t max_rows, int64_t max_cols,
