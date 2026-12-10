@@ -838,23 +838,21 @@ DINLINE void recv_reduce_add_rms_norm_copy(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_rms_norm is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_reduce_add_rms_norm_copy::
-        recv_reduce_add_rms_norm_copy_simple_push<
-            RESIDUAL, WEIGHT_DTYPE, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD,
-            TILE_M, TILE_N, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-            output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-            residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-            weight_stride_n, residual_output_ptr, residual_output_stride_m,
-            residual_output_stride_n, eps, protocol_buffers, offset, count);
+    internal::recv_reduce_add_rms_norm_copy_simple_push<
+        RESIDUAL, WEIGHT_DTYPE, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+        TILE_N, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
+        weight_stride_n, residual_output_ptr, residual_output_stride_m,
+        residual_output_stride_n, eps, protocol_buffers, offset, count);
   else
-    internal::recv_reduce_add_rms_norm_copy::
-        recv_reduce_add_rms_norm_copy_simple_pull<
-            RESIDUAL, WEIGHT_DTYPE, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD,
-            TILE_M, TILE_N, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-            output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-            residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
-            weight_stride_n, residual_output_ptr, residual_output_stride_m,
-            residual_output_stride_n, eps, protocol_buffers, offset, count);
+    internal::recv_reduce_add_rms_norm_copy_simple_pull<
+        RESIDUAL, WEIGHT_DTYPE, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+        TILE_N, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
+        weight_stride_n, residual_output_ptr, residual_output_stride_m,
+        residual_output_stride_n, eps, protocol_buffers, offset, count);
 }
 
 }  // namespace hip_custom_communicator

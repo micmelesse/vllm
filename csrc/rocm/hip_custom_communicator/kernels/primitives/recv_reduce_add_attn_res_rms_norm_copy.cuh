@@ -1201,31 +1201,29 @@ DINLINE void recv_reduce_add_attn_res_rms_norm_copy(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused AttnRes is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_reduce_add_attn_res_rms_norm_copy::
-        recv_reduce_add_attn_res_rms_norm_copy_simple_push<
-            TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-            TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-            output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-            prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
-            blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
-            norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
-            output_norm_weight_ptr, output_norm_weight_stride_n,
-            prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
-            block_output_ptr, block_output_stride_m, block_output_stride_n,
-            num_blocks, eps, output_eps, protocol_buffers, offset, count);
+    internal::recv_reduce_add_attn_res_rms_norm_copy_simple_push<
+        TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_N,
+        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
+        blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
+        norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
+        output_norm_weight_ptr, output_norm_weight_stride_n, prefix_output_ptr,
+        prefix_output_stride_m, prefix_output_stride_n, block_output_ptr,
+        block_output_stride_m, block_output_stride_n, num_blocks, eps,
+        output_eps, protocol_buffers, offset, count);
   else
-    internal::recv_reduce_add_attn_res_rms_norm_copy::
-        recv_reduce_add_attn_res_rms_norm_copy_simple_pull<
-            TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-            TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-            output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-            prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
-            blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
-            norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
-            output_norm_weight_ptr, output_norm_weight_stride_n,
-            prefix_output_ptr, prefix_output_stride_m, prefix_output_stride_n,
-            block_output_ptr, block_output_stride_m, block_output_stride_n,
-            num_blocks, eps, output_eps, protocol_buffers, offset, count);
+    internal::recv_reduce_add_attn_res_rms_norm_copy_simple_pull<
+        TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_N,
+        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
+        prefix_ptr, prefix_stride_m, prefix_stride_n, blocks_ptr,
+        blocks_stride_m, blocks_stride_r, blocks_stride_n, norm_weight_ptr,
+        norm_weight_stride_n, qk_weight_ptr, qk_weight_stride_n,
+        output_norm_weight_ptr, output_norm_weight_stride_n, prefix_output_ptr,
+        prefix_output_stride_m, prefix_output_stride_n, block_output_ptr,
+        block_output_stride_m, block_output_stride_n, num_blocks, eps,
+        output_eps, protocol_buffers, offset, count);
 }
 
 }  // namespace hip_custom_communicator
