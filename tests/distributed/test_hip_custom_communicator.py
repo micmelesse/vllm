@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
 from typing import get_args
 
 import pytest
@@ -14,6 +13,7 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormConfig,
     AllReduceAddRmsNormConfig,
     AllReduceConfig,
+    Build,
     HipCustomCommunicator,
     Protocol,
 )
@@ -42,11 +42,6 @@ NUM_BLOCKS = 4
 INT4_RELATIVE_RMS = 0.02
 INT4_ROW_RELATIVE_RMS = 0.1
 TP_SIZES = [2, 4, 8]
-REFUSED_AT_SIZE = (
-    "unfenced_too_small",
-    "grid_not_resident",
-    "launch_out_of_range",
-)
 QUANTIZATIONS = ["exact", "int4"]
 
 
@@ -184,87 +179,25 @@ def _compare(got, want, config, where, exact=False):
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
-    def body(comm, group, device, rank):
-        for rows in NUM_TOKENS:
-            for dtype in DTYPES:
-                xs = [
-                    torch.randint(
-                        -8,
-                        8,
-                        (rows, HIDDEN),
-                        generator=torch.Generator(device=device).manual_seed(r),
-                        device=device,
-                    ).to(dtype)
-                    for r in range(comm.arguments.world)
-                ]
-                x = xs[rank]
-                summed = x.clone()
-                dist.all_reduce(summed, group=group.device_group)
-                assert comm.should_allreduce(x)
-
-                q = comm.arguments.quantization
-                forced = [
-                    comm.kernel_config("all_reduce", a, p, rows, HIDDEN, q)
-                    for a in AllReduceConfig.algorithms
-                    for p in get_args(Protocol)
-                ]
-                for config in [None, *(c for c in forced if c is not None)]:
-                    try:
-                        got = comm.all_reduce(x, config=config)
-                    except RuntimeError as e:
-                        if config is None or not str(e).startswith(REFUSED_AT_SIZE):
-                            raise
-                        continue
-                    used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
-                    if used.quantization == "int4":
-                        want = _int4_sum(xs, used).to(dtype)
-                    else:
-                        want = summed
-                    _check_state(comm, group, (rows, dtype, used))
-                    _compare(got, want, used, (rows, dtype), exact=True)
-
-    _on_ranks(monkeypatch, tp_size, quantization, body)
-
-
-@pytest.mark.parametrize("tp_size", TP_SIZES)
-@pytest.mark.parametrize("quantization", QUANTIZATIONS)
-def test_all_reduce_every_build(monkeypatch, tp_size, quantization):
-    """Every all_reduce the table builds that no input need pick: the one-shot
-    on LL, Lamport, simple_push and simple_pull (rows of threads too) and the
-    two-shot on Lamport, at a grid where a block moves several tiles and one
-    where it moves one: right, the same bits as every other build at the
-    shape, and after each call the state kept from launch to launch as every
-    launch must leave it (_check_state). Left out: the Simple two-shots, which
-    the table's inputs pick (test_all_reduce_correctness)."""
-
+    # The input space: the rows (NUM_TOKENS, a part whole and cut), the dtype
+    # (DTYPES), and the config: the table's pick for the shape, each algorithm
+    # and protocol's config nearest the shape, and every build of the table
+    # that no input picks, as the table holds it. The width is pinned at
+    # HIDDEN, the model's. Left out: a build whose block spans ranks at a world
+    # its rows do not divide, which is not built. Every case runs: a refusal
+    # fails the test.
     def body(comm, group, device, rank):
         world = comm.arguments.world
         q = comm.arguments.quantization
-        builds: dict[tuple, AllReduceConfig] = {}
+        builds: dict[Build, AllReduceConfig] = {}
         for c in comm.state.tuned_table.configs:
             if (
                 c.kernel == "all_reduce"
-                and (
-                    c.algorithm == "one_shot"
-                    or (c.algorithm == "two_shot" and c.protocol == "lamport")
-                )
-                and c.protocol in ("ll", "lamport", "simple_push", "simple_pull")
                 and c.quantization == q
+                and world % c.block_y == 0
             ):
-                builds.setdefault(
-                    (
-                        c.algorithm,
-                        c.protocol,
-                        c.block_x,
-                        c.block_y,
-                        c.tile_n,
-                        c.pack_bytes,
-                    ),
-                    c,
-                )
-        assert builds, "the table builds no all_reduce to force"
-
-        for rows in [1, 4, 13]:
+                builds.setdefault(Build.of(c), c)
+        for rows in NUM_TOKENS:
             for dtype in DTYPES:
                 xs = [
                     torch.randint(
@@ -279,30 +212,31 @@ def test_all_reduce_every_build(monkeypatch, tp_size, quantization):
                 x = xs[rank]
                 summed = x.clone()
                 dist.all_reduce(summed, group=group.device_group)
-                first = None
-                for build, c in sorted(builds.items()):
-                    for grid in [8, 64]:
-                        config = dataclasses.replace(c, grid_x=grid)
-                        where = (rows, dtype, build, grid)
-                        try:
-                            got = comm.all_reduce(x, config=config)
-                        except RuntimeError as e:
-                            # A split block is built for the worlds it divides.
-                            if str(e).startswith(REFUSED_AT_SIZE) or (
-                                world % c.block_y != 0
-                                and str(e).startswith("not_built")
-                            ):
-                                continue
-                            raise
-                        if q == "int4":
-                            want = _int4_sum(xs, config).to(dtype)
-                        else:
-                            want = summed
-                        _check_state(comm, group, where)
-                        _compare(got, want, config, where, exact=True)
-                        if first is None:
-                            first = got
-                        assert torch.equal(got, first), (where, "bits differ")
+                assert comm.should_allreduce(x)
+
+                nearest = [
+                    comm.kernel_config("all_reduce", a, p, rows, HIDDEN, q)
+                    for a in AllReduceConfig.algorithms
+                    for p in get_args(Protocol)
+                ]
+                forced = dict.fromkeys(
+                    [*(c for c in nearest if c is not None), *builds.values()]
+                )
+                first: dict[str, torch.Tensor] = {}
+                for config in [None, *forced]:
+                    got = comm.all_reduce(x, config=config)
+                    used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
+                    if used.quantization == "int4":
+                        want = _int4_sum(xs, used).to(dtype)
+                    else:
+                        want = summed
+                    _check_state(comm, group, (rows, dtype, used))
+                    _compare(got, want, used, (rows, dtype), exact=True)
+                    # A one-shot's bits are its build's alone: every one-shot
+                    # at the shape answers with the same.
+                    if used.algorithm == "one_shot":
+                        same = first.setdefault(used.quantization, got)
+                        assert torch.equal(got, same), (rows, dtype, used)
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
 
@@ -722,12 +656,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
                 used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
                 x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
                 y = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
-                try:
-                    comm.all_reduce(x.normal_(), config=config)
-                except RuntimeError as e:
-                    if not str(e).startswith(REFUSED_AT_SIZE):
-                        raise
-                    continue
+                comm.all_reduce(x.normal_(), config=config)
                 graph = torch.cuda.CUDAGraph()
                 with comm.capture(), torch.cuda.graph(graph):
                     out_x = comm.all_reduce(x, config=config)
@@ -925,48 +854,43 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                         for fill in [float("nan"), 1e4]:
                             poison = [torch.full_like(x, fill) for _ in range(4)]
                             del poison
-                            try:
-                                if variant == "all_reduce":
-                                    got = [comm.all_reduce(x, config=config)]
-                                elif variant == "rms_norm":
-                                    got = [
-                                        comm.all_reduce_add_rms_norm(
-                                            x, weight, EPS, config=config
-                                        )
-                                    ]
-                                elif variant == "add_rms_norm":
-                                    got = list(
-                                        comm.all_reduce_add_rms_norm(
-                                            x,
-                                            weight,
-                                            EPS,
-                                            residual=residual,
-                                            config=config,
-                                        )
+                            if variant == "all_reduce":
+                                got = [comm.all_reduce(x, config=config)]
+                            elif variant == "rms_norm":
+                                got = [
+                                    comm.all_reduce_add_rms_norm(
+                                        x, weight, EPS, config=config
                                     )
-                                else:
-                                    with_prefix = variant == "attn_res"
-                                    written = blocks.clone()
-                                    got = [
+                                ]
+                            elif variant == "add_rms_norm":
+                                got = list(
+                                    comm.all_reduce_add_rms_norm(
+                                        x,
+                                        weight,
+                                        EPS,
+                                        residual=residual,
+                                        config=config,
+                                    )
+                                )
+                            else:
+                                with_prefix = variant == "attn_res"
+                                written = blocks.clone()
+                                got = [
+                                    written,
+                                    *comm.all_reduce_add_attn_res_rms_norm(
+                                        x,
+                                        prefix if with_prefix else None,
                                         written,
-                                        *comm.all_reduce_add_attn_res_rms_norm(
-                                            x,
-                                            prefix if with_prefix else None,
-                                            written,
-                                            weight,
-                                            qk_weight,
-                                            weight,
-                                            NUM_BLOCKS,
-                                            -1 if with_prefix else NUM_BLOCKS,
-                                            ATTN_RES_EPS,
-                                            EPS,
-                                            config=config,
-                                        ),
-                                    ]
-                            except RuntimeError as e:
-                                if not str(e).startswith(REFUSED_AT_SIZE):
-                                    raise
-                                break
+                                        weight,
+                                        qk_weight,
+                                        weight,
+                                        NUM_BLOCKS,
+                                        -1 if with_prefix else NUM_BLOCKS,
+                                        ATTN_RES_EPS,
+                                        EPS,
+                                        config=config,
+                                    ),
+                                ]
                             answers.append([t.clone() for t in got])
                         torch.accelerator.synchronize()
                         where = (variant, config, rows, cols)
