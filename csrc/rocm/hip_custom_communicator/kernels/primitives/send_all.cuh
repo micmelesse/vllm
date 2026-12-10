@@ -17,6 +17,65 @@ namespace hip_custom_communicator {
 
 namespace internal::send_all {
 
+// INT4 encode, this file's own (a pack a thread, its group the packs of four
+// lanes): each pack to a word of 8 values, 4 bits a value, and the group's fp16
+// scale.
+template <typename T, int P>
+DINLINE void quantize_pack(const T (&input)[1][P], uint32_t (&encoded)[1][2]) {
+  static_assert(P * 4 == 32, "a pack is one word of 8 values");
+  float x[1][P];
+  // The group's value of greatest magnitude, sign kept.
+  uint32_t key = 0;
+#pragma unroll
+  for (int k = 0; k < 1; ++k)
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      x[k][j] = static_cast<float>(input[k][j]);
+      const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
+      key = max(key, (bits << 1) | (bits >> 31));
+    }
+  // The group's extreme is its four lanes'.
+  key = max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                     static_cast<int>(key), 0xb1, 0xf, 0xf, false)));
+  key = max(key, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                     static_cast<int>(key), 0x4e, 0xf, 0xf, false)));
+  const float extreme = __builtin_bit_cast(float, (key >> 1) | (key << 31));
+  // The signed extreme lands on the lowest level, so it is never clipped.
+  const float scale = static_cast<float>(static_cast<__fp16>(
+      fminf(fmaxf(extreme * (1.0f / kInt4Lowest), -65504.0f), 65504.0f)));
+  const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+  const uint32_t scale_bits =
+      __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
+  constexpr float kLowest = 12582912.0f;
+  constexpr float kBias = -kInt4Lowest;
+  constexpr float kLevels = kInt4Highest - kInt4Lowest;
+#pragma unroll
+  for (int k = 0; k < 1; ++k) {
+    uint32_t q[P];
+#pragma unroll
+    for (int p = 0; p < P / 2; ++p) {
+#pragma clang fp contract(off)
+      const f32x2 y = f32x2{x[k][2 * p], x[k][2 * p + 1]} * f32x2{inv, inv} +
+                      f32x2{kLowest + kBias, kLowest + kBias};
+#pragma unroll
+      for (int e = 0; e < 2; ++e)
+        q[2 * p + e] = __builtin_bit_cast(
+            uint32_t,
+            __builtin_amdgcn_fmed3f(y[e], kLowest, kLowest + kLevels));
+    }
+    // Two values a byte, then the bytes into the word.
+    uint32_t even_low, even_high, odd_low, odd_high;
+    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_low) : "v"(q[2]), "v"(q[0]));
+    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_high) : "v"(q[6]), "v"(q[4]));
+    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_low) : "v"(q[3]), "v"(q[1]));
+    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_high) : "v"(q[7]), "v"(q[5]));
+    encoded[k][0] = __builtin_amdgcn_perm(
+        __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+        __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u), 0x05040100u);
+    encoded[k][1] = scale_bits;
+  }
+}
+
 // An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
 // from the input (INT4: quantized once), to every rank, at this rank's slot of
 // its inbox, at the block's own row, in the bank of the tile's step: the next
@@ -40,16 +99,8 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
       kTilePackElems<Protocol::ll, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
-  // A THREAD'S PACKS OF THE TILE. Exact: its p-th is the tile's pack
-  // lane + p * BLOCK_X. INT4: a thread holds whole groups (a group is
-  // kInt4GroupPacks consecutive packs and one scale), so it encodes them
-  // itself; its p-th pack is pack p % kInt4GroupPacks of the tile's group
-  // lane + p / kInt4GroupPacks * BLOCK_X.
   constexpr int kPacks =
-      QUANTIZE_INT4
-          ? (kTileN + kInt4Group * kThreadsN - 1) / (kInt4Group * kThreadsN) *
-                kInt4GroupPacks
-          : (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
                              ? 1
@@ -72,11 +123,8 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-    const int lane = static_cast<int>(threadIdx.x) % BLOCK_X;
-    const int n = QUANTIZE_INT4 ? (lane + p / kInt4GroupPacks * BLOCK_X) *
-                                          kInt4GroupPacks +
-                                      p % kInt4GroupPacks
-                                : lane + p * BLOCK_X;
+    const int n =
+        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
     const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
     const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
     const DTYPE* at = input_ptr + e * input_stride_n;
@@ -95,11 +143,10 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
-      for (int g = 0; g < kPacks / kInt4GroupPacks; ++g)
-        quantize(reinterpret_cast<const DTYPE(&)[kInt4GroupPacks][kPackElems]>(
-                     mine[i][g * kInt4GroupPacks]),
-                 reinterpret_cast<uint32_t (&)[kInt4GroupPacks][2]>(
-                     payload[i][g * kInt4GroupPacks]));
+      for (int p = 0; p < kPacks; ++p)
+        quantize_pack(
+            reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
+            reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
   }
 
   // This rank's slot in each receiver's inbox.
@@ -172,12 +219,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
         report_error(__FILE__, __LINE__);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
-        const int lane = tid % kThreadsN;
-        const int col =
-            QUANTIZE_INT4
-                ? (lane + p / kInt4GroupPacks * kThreadsN) * kInt4GroupPacks +
-                      p % kInt4GroupPacks
-                : lane + p * kThreadsN;
+        const int col = tid % kThreadsN + p * kThreadsN;
         // A lane past the tile stores nothing: recv_reduce_copy waits on the
         // tile's lanes alone, and a lane clamped onto the last pack wrote that
         // line with its own wave's flag, so a wave a step behind tore a later
