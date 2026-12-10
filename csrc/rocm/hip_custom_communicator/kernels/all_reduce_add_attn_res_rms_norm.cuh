@@ -2,9 +2,10 @@
 
 // All-reduce fused with AttnRes and its RMSNorm.
 
+#include "add_attn_res_rms_norm.cuh"
 #include "primitives/constants.cuh"
 #include "primitives/types.cuh"
-#include "primitives/recv_add_attn_res_rms_norm_copy.cuh"
+#include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_add_attn_res_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
 #include "primitives/send.cuh"
@@ -117,6 +118,13 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // the sum to every rank (recv_reduce_send), the sums stored and the op's
   // step taken on the rows that end in the range
   // (recv_add_attn_res_rms_norm_copy). The ranks meet only inside the three.
+  (void)prefix_stride_n;
+  (void)blocks_stride_n;
+  (void)norm_weight_stride_n;
+  (void)qk_weight_stride_n;
+  (void)output_norm_weight_stride_n;
+  (void)prefix_output_stride_n;
+  (void)block_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
@@ -126,17 +134,18 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         m, n, protocol_buffers, offset, count);
-    recv_add_attn_res_rms_norm_copy<
-        PROTOCOL, TILE_K, CHUNKED, QUANTIZE_INT4, DTYPE, WORLD, kTileN, TILE_N,
-        BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
-        output_ptr, output_stride_m, output_stride_n, m, n, prefix_ptr,
-        prefix_stride_m, prefix_stride_n, blocks_ptr, blocks_stride_m,
-        blocks_stride_r, blocks_stride_n, norm_weight_ptr, norm_weight_stride_n,
-        qk_weight_ptr, qk_weight_stride_n, output_norm_weight_ptr,
-        output_norm_weight_stride_n, prefix_output_ptr, prefix_output_stride_m,
-        prefix_output_stride_n, block_output_ptr, block_output_stride_m,
-        block_output_stride_n, num_blocks, eps, output_eps, protocol_buffers,
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, false, TAIL>(
+        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
+    // THE OP, on the rows whose last element this chunk held.
+    add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X, WAVE_SIZE,
+                          PACK_BYTES>(
+        offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
+        blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
+        qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
+        prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
+        block_output_stride_m, m, n, num_blocks, eps, output_eps);
   }
 }
 

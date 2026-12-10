@@ -2,9 +2,10 @@
 
 // All-reduce fused with RMSNorm, with or without a residual add.
 
+#include "add_rms_norm.cuh"
 #include "primitives/constants.cuh"
 #include "primitives/types.cuh"
-#include "primitives/recv_add_rms_norm_copy.cuh"
+#include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_add_rms_norm_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
 #include "primitives/send.cuh"
@@ -101,6 +102,9 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   // the sum to every rank (recv_reduce_send), the sums stored and the op's
   // step taken on the rows that end in the range (recv_add_rms_norm_copy).
   // The ranks meet only inside the three.
+  (void)residual_stride_n;
+  (void)weight_stride_n;
+  (void)residual_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
@@ -110,13 +114,16 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         m, n, protocol_buffers, offset, count);
-    recv_add_rms_norm_copy<PROTOCOL, RESIDUAL, WEIGHT_DTYPE, CHUNKED,
-                           QUANTIZE_INT4, DTYPE, WORLD, kTileN, TILE_N, BLOCK_X,
-                           BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
-        output_ptr, output_stride_m, output_stride_n, m, n, residual_ptr,
-        residual_stride_m, residual_stride_n, weight_ptr, weight_stride_n,
-        residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
-        eps, protocol_buffers, offset, count);
+    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
+              WAVE_SIZE, PACK_BYTES, false, TAIL>(
+        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
+        offset, count);
+    // THE OP, on the rows whose last element this chunk held.
+    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
+                 WAVE_SIZE, PACK_BYTES>(
+        offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+        residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+        residual_output_stride_m, eps);
   }
 }
 
