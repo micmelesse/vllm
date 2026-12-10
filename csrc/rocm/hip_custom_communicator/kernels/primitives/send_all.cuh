@@ -16,6 +16,47 @@
 namespace hip_custom_communicator {
 
 namespace internal::send_all {
+// The phase posted: the block's waves meet, then one more to each peer's tail
+// (COUNTERS), a lane a peer. The caller's stores have landed before the call.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
+DINLINE void post(ProtocolBuffers& protocol_buffers) {
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  if constexpr (kWaves > 1) __syncthreads();
+  if (tid < WORLD) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
+         self >= protocol_buffers.counters_size_peer))
+      report_error(__FILE__, __LINE__);
+    // Rank tid's entry of the table, each lane its own: every entry is read as
+    // a scalar and a lane keeps its rank's.
+    uint64_t counters_of_lane = 0;
+#pragma unroll
+    for (int entry = 0; entry < WORLD; ++entry) {
+      const uint64_t address = reinterpret_cast<uint64_t>(
+          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
+      const uint64_t scalar =
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(address >> 32))))
+           << 32) |
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
+      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
+    }
+    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
+        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
+            counters_of_lane));
+    (void)__scoped_atomic_fetch_add(
+        theirs +
+            static_cast<int64_t>(Counter::tail) *
+                protocol_buffers.counters_stride_kind +
+            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
+            int64_t{self} * protocol_buffers.counters_stride_peer,
+        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
+}
 
 // The max of a value over each group of four lanes (lanes 4g to 4g + 3), in
 // each of them. Two rounds: each lane with the other of its pair (0 with 1, 2
@@ -472,39 +513,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   // more to each peer's tail, a lane a peer. The receivers' wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  if constexpr (kWaves > 1) __syncthreads();
-  if (tid < WORLD) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self >= protocol_buffers.counters_size_peer))
-      report_error(__FILE__, __LINE__);
-    // Rank tid's entry of the table, each lane its own: every entry is read as
-    // a scalar and a lane keeps its rank's.
-    uint64_t counters_of_lane = 0;
-#pragma unroll
-    for (int entry = 0; entry < WORLD; ++entry) {
-      const uint64_t address = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
-      const uint64_t scalar =
-          (static_cast<uint64_t>(
-               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
-                   static_cast<uint32_t>(address >> 32))))
-           << 32) |
-          static_cast<uint32_t>(
-              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
-      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
-    }
-    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
-        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
-            counters_of_lane));
-    (void)__scoped_atomic_fetch_add(
-        theirs +
-            static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A simple_pull one-shot send_all: each of the phase's tiles, loaded from the
@@ -628,39 +637,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   // The phase posted: the block's stores landed, then one more to each peer's
   // tail, a lane a peer. The readers' wait advances the step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  if constexpr (kWaves > 1) __syncthreads();
-  if (tid < WORLD) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self >= protocol_buffers.counters_size_peer))
-      report_error(__FILE__, __LINE__);
-    // Rank tid's entry of the table, each lane its own: every entry is read as
-    // a scalar and a lane keeps its rank's.
-    uint64_t counters_of_lane = 0;
-#pragma unroll
-    for (int entry = 0; entry < WORLD; ++entry) {
-      const uint64_t address = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
-      const uint64_t scalar =
-          (static_cast<uint64_t>(
-               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
-                   static_cast<uint32_t>(address >> 32))))
-           << 32) |
-          static_cast<uint32_t>(
-              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
-      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
-    }
-    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
-        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
-            counters_of_lane));
-    (void)__scoped_atomic_fetch_add(
-        theirs +
-            static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 }  // namespace internal::send_all
