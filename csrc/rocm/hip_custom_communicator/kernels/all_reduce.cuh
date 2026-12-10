@@ -101,14 +101,16 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
          WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         protocol_buffers, offset, count);
-    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                     ZERO_COPY>(input_size_m, input_size_n, protocol_buffers,
-                                offset, count);
-    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
-        output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, offset, count);
+    if (false)
+      recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+                       BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                       ZERO_COPY>(input_size_m, input_size_n, protocol_buffers,
+                                  offset, count);
+    if (false)
+      recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, protocol_buffers, offset, count);
   }
 }
 
