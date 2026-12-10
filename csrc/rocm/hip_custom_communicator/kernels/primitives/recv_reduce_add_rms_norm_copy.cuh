@@ -53,31 +53,55 @@ recv_reduce_add_rms_norm_copy_ptr_array_at(T* const* x_ptr_array,
       ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
 }
 
+// A field of the status region.
+DINLINE uint32_t* recv_reduce_add_rms_norm_copy_status_word(
+    uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
+    StatusField f) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int64_t>(f) < 0 ||
+       static_cast<int64_t>(f) >= status_size_field))
+    recv_reduce_add_rms_norm_copy_check_failed();
+  return status_ptr + static_cast<int64_t>(f) * status_stride_field;
+}
+
 DINLINE void recv_reduce_add_rms_norm_copy_give_up(
     uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
     Where where, int rank, uint32_t peer, uint32_t count, uint32_t want,
     uint64_t waited) {
-  const auto word = [&](StatusField f) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int64_t>(f) < 0 ||
-         static_cast<int64_t>(f) >= status_size_field))
-      recv_reduce_add_rms_norm_copy_check_failed();
-    return status_ptr + static_cast<int64_t>(f) * status_stride_field;
-  };
   uint32_t none = static_cast<uint32_t>(FaultState::none);
   if (__scoped_atomic_compare_exchange_n(
-          word(StatusField::state), &none,
-          static_cast<uint32_t>(FaultState::writing), false, __ATOMIC_RELAXED,
-          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-    *word(StatusField::where) = static_cast<uint32_t>(where);
-    *word(StatusField::rank) = static_cast<uint32_t>(rank);
-    *word(StatusField::block) = blockIdx.x;
-    *word(StatusField::peer) = peer;
-    *word(StatusField::count) = count;
-    *word(StatusField::want) = want;
-    *word(StatusField::elapsed_low) = static_cast<uint32_t>(waited);
-    *word(StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
-    __scoped_atomic_store_n(word(StatusField::state),
+          recv_reduce_add_rms_norm_copy_status_word(
+              status_ptr, status_stride_field, status_size_field,
+              StatusField::state),
+          &none, static_cast<uint32_t>(FaultState::writing), false,
+          __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::where) = static_cast<uint32_t>(where);
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::rank) =
+        static_cast<uint32_t>(rank);
+    *recv_reduce_add_rms_norm_copy_status_word(status_ptr, status_stride_field,
+                                               status_size_field,
+                                               StatusField::block) = blockIdx.x;
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::peer) =
+        peer;
+    *recv_reduce_add_rms_norm_copy_status_word(status_ptr, status_stride_field,
+                                               status_size_field,
+                                               StatusField::count) = count;
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::want) =
+        want;
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::elapsed_low) = static_cast<uint32_t>(waited);
+    *recv_reduce_add_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
+    __scoped_atomic_store_n(recv_reduce_add_rms_norm_copy_status_word(
+                                status_ptr, status_stride_field,
+                                status_size_field, StatusField::state),
                             static_cast<uint32_t>(FaultState::written),
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
   }

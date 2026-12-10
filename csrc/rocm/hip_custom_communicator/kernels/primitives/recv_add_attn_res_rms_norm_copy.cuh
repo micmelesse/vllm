@@ -67,6 +67,16 @@ recv_add_attn_res_rms_norm_copy_ptr_array_at(T* const* x_ptr_array,
       ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
 }
 
+// A pointer every lane holds alike, read from the first lane: a scalar.
+template <typename T>
+DINLINE uint64_t recv_add_attn_res_rms_norm_copy_first_lane(T* p) {
+  const auto u = reinterpret_cast<uint64_t>(p);
+  const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+  const uint32_t hi =
+      __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+  return (uint64_t{hi} << 32) | lo;
+}
+
 template <typename U, int WORLD, typename T>
 DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
 recv_add_attn_res_rms_norm_copy_lane_ptr_array_at(T* const* x_ptr_array,
@@ -75,20 +85,14 @@ recv_add_attn_res_rms_norm_copy_lane_ptr_array_at(T* const* x_ptr_array,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
     recv_add_attn_res_rms_norm_copy_check_failed();
-  const auto scalar = [](T* p) {
-    const auto u = reinterpret_cast<uint64_t>(p);
-    const uint32_t lo =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
-    const uint32_t hi =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
-    return (uint64_t{hi} << 32) | lo;
-  };
-  uint64_t at = scalar(recv_add_attn_res_rms_norm_copy_ptr_array_at(
-      x_ptr_array, x_ptr_array_size, 0));
+  uint64_t at = recv_add_attn_res_rms_norm_copy_first_lane(
+      recv_add_attn_res_rms_norm_copy_ptr_array_at(x_ptr_array,
+                                                   x_ptr_array_size, 0));
 #pragma unroll
   for (int k = 1; k < WORLD; ++k) {
-    const uint64_t p = scalar(recv_add_attn_res_rms_norm_copy_ptr_array_at(
-        x_ptr_array, x_ptr_array_size, k));
+    const uint64_t p = recv_add_attn_res_rms_norm_copy_first_lane(
+        recv_add_attn_res_rms_norm_copy_ptr_array_at(x_ptr_array,
+                                                     x_ptr_array_size, k));
     at = r == k ? p : at;
   }
   auto* const global =
@@ -97,31 +101,55 @@ recv_add_attn_res_rms_norm_copy_lane_ptr_array_at(T* const* x_ptr_array,
       (char*)global);
 }
 
+// A field of the status region.
+DINLINE uint32_t* recv_add_attn_res_rms_norm_copy_status_word(
+    uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
+    StatusField f) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int64_t>(f) < 0 ||
+       static_cast<int64_t>(f) >= status_size_field))
+    recv_add_attn_res_rms_norm_copy_check_failed();
+  return status_ptr + static_cast<int64_t>(f) * status_stride_field;
+}
+
 DINLINE void recv_add_attn_res_rms_norm_copy_give_up(
     uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
     Where where, int rank, uint32_t peer, uint32_t count, uint32_t want,
     uint64_t waited) {
-  const auto word = [&](StatusField f) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int64_t>(f) < 0 ||
-         static_cast<int64_t>(f) >= status_size_field))
-      recv_add_attn_res_rms_norm_copy_check_failed();
-    return status_ptr + static_cast<int64_t>(f) * status_stride_field;
-  };
   uint32_t none = static_cast<uint32_t>(FaultState::none);
   if (__scoped_atomic_compare_exchange_n(
-          word(StatusField::state), &none,
-          static_cast<uint32_t>(FaultState::writing), false, __ATOMIC_RELAXED,
-          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-    *word(StatusField::where) = static_cast<uint32_t>(where);
-    *word(StatusField::rank) = static_cast<uint32_t>(rank);
-    *word(StatusField::block) = blockIdx.x;
-    *word(StatusField::peer) = peer;
-    *word(StatusField::count) = count;
-    *word(StatusField::want) = want;
-    *word(StatusField::elapsed_low) = static_cast<uint32_t>(waited);
-    *word(StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
-    __scoped_atomic_store_n(word(StatusField::state),
+          recv_add_attn_res_rms_norm_copy_status_word(
+              status_ptr, status_stride_field, status_size_field,
+              StatusField::state),
+          &none, static_cast<uint32_t>(FaultState::writing), false,
+          __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::where) = static_cast<uint32_t>(where);
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::rank) =
+        static_cast<uint32_t>(rank);
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::block) = blockIdx.x;
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::peer) =
+        peer;
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::count) = count;
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field, StatusField::want) =
+        want;
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::elapsed_low) = static_cast<uint32_t>(waited);
+    *recv_add_attn_res_rms_norm_copy_status_word(
+        status_ptr, status_stride_field, status_size_field,
+        StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
+    __scoped_atomic_store_n(recv_add_attn_res_rms_norm_copy_status_word(
+                                status_ptr, status_stride_field,
+                                status_size_field, StatusField::state),
                             static_cast<uint32_t>(FaultState::written),
                             __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
   }

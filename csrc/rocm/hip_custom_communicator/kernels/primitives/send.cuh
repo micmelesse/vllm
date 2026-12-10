@@ -61,6 +61,16 @@ DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_ptr_array_at(
       ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
 }
 
+// A pointer every lane holds alike, read from the first lane: a scalar.
+template <typename T>
+DINLINE uint64_t send_first_lane(T* p) {
+  const auto u = reinterpret_cast<uint64_t>(p);
+  const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+  const uint32_t hi =
+      __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+  return (uint64_t{hi} << 32) | lo;
+}
+
 template <typename U, int WORLD, typename T>
 DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_lane_ptr_array_at(
     T* const* x_ptr_array, int x_ptr_array_size, int r) {
@@ -68,19 +78,12 @@ DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_lane_ptr_array_at(
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
     send_check_failed();
-  const auto scalar = [](T* p) {
-    const auto u = reinterpret_cast<uint64_t>(p);
-    const uint32_t lo =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
-    const uint32_t hi =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
-    return (uint64_t{hi} << 32) | lo;
-  };
-  uint64_t at = scalar(send_ptr_array_at(x_ptr_array, x_ptr_array_size, 0));
+  uint64_t at =
+      send_first_lane(send_ptr_array_at(x_ptr_array, x_ptr_array_size, 0));
 #pragma unroll
   for (int k = 1; k < WORLD; ++k) {
     const uint64_t p =
-        scalar(send_ptr_array_at(x_ptr_array, x_ptr_array_size, k));
+        send_first_lane(send_ptr_array_at(x_ptr_array, x_ptr_array_size, k));
     at = r == k ? p : at;
   }
   auto* const global =
