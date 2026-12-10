@@ -61,11 +61,12 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
                                             output_stride_n, m, n,
                                             protocol_buffers, offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
-                 WAVE_SIZE, PACK_BYTES>(
-        offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
-        residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
-        residual_output_stride_m, eps);
+    if (false)
+      add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
+                   WAVE_SIZE, PACK_BYTES>(
+          offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+          residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+          residual_output_stride_m, eps);
   }
 }
 
@@ -125,11 +126,12 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
-                 WAVE_SIZE, PACK_BYTES>(
-        offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
-        residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
-        residual_output_stride_m, eps);
+    if (false)
+      add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
+                   WAVE_SIZE, PACK_BYTES>(
+          offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+          residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+          residual_output_stride_m, eps);
   }
 }
 
