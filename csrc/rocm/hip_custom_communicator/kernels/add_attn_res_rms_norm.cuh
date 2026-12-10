@@ -22,117 +22,6 @@ namespace internal::add_attn_res_rms_norm {
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
 
-// This thread's packs of a row, into registers: pack k of the thread is the
-// row's pack offs_n / P + thread + k * BLOCK_X; one past the row reads the
-// row's last. The row's packs are contiguous.
-template <int BLOCK_X, typename T, int K, int P>
-DINLINE void load_row(const T* input, int64_t stride_m, int row, int offs_n,
-                      int size_n, T (&output)[1][K][P]) {
-  using Pack = vec<T, P>;
-  const Pack* const from = reinterpret_cast<const Pack*>(input);
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    const int n =
-        offs_n / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    const int pack = n < size_n / P ? n : size_n / P - 1;
-    int64_t at = int64_t{row} * (stride_m / P) + pack;
-    asm volatile("" : "+v"(at));
-    Pack v;
-    if constexpr (sizeof(Pack) == 16) {
-      const u32x4 raw = *(const global_u32x4*)(from + at);
-      __builtin_memcpy(&v, &raw, 16);
-    } else {
-      v = from[at];
-    }
-    __builtin_memcpy(output[0][k], &v, sizeof(v));
-  }
-  asm volatile("" ::: "memory");
-  __builtin_amdgcn_sched_barrier(0);
-}
-
-// This thread's packs of a row, from registers; a pack past the row is not
-// written.
-template <int BLOCK_X, typename T, int K, int P>
-DINLINE void store_row(const T (&input)[1][K][P], T* output, int64_t stride_m,
-                       int row, int offs_n, int size_n) {
-  using Pack = vec<T, P>;
-  Pack* const to_row =
-      reinterpret_cast<Pack*>(output) + int64_t{row} * (stride_m / P);
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    const int n =
-        offs_n / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    if (n >= size_n / P) continue;
-    uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
-    asm volatile("" : "+v"(byte));
-    Pack* const to =
-        reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
-    Pack v;
-    __builtin_memcpy(&v, input[0][k], sizeof(v));
-    if constexpr (sizeof(Pack) == 16) {
-      u32x4 raw;
-      __builtin_memcpy(&raw, &v, 16);
-      *(global_u32x4*)(to) = raw;
-    } else {
-      *to = v;
-    }
-  }
-}
-
-// Each of a thread's N values summed over the block's threads: within each
-// wave, then across the waves through the block's shared memory.
-template <int BLOCK_X, int WAVE_SIZE, int N>
-DINLINE void block_sum(float (&values)[1][N]) {
-  static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
-  constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
-  __shared__ float partial[N][kSumWaves];
-#pragma unroll
-  for (int n = 0; n < N; ++n) {
-    float x = values[0][n];
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0xb1,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x4e,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x141,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x140,
-                                            0xf, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
-                                               0x142, 0xa, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-            float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
-                                               0x143, 0xc, 0xf, false)) +
-        x;
-    x = __builtin_bit_cast(
-        float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), 63));
-    values[0][n] = x;
-  }
-  if (threadIdx.x % WAVE_SIZE == 0) {
-#pragma unroll
-    for (int n = 0; n < N; ++n)
-      partial[n][threadIdx.x / WAVE_SIZE] = values[0][n];
-  }
-  __syncthreads();
-#pragma unroll
-  for (int n = 0; n < N; ++n) {
-    float x = partial[n][0];
-#pragma unroll
-    for (int wave = 1; wave < kSumWaves; ++wave) x = x + partial[n][wave];
-    values[0][n] = x;
-  }
-  __syncthreads();
-}
-
 // Calls f with the integral_constant that equals value, of those below COUNT:
 // a run-time number picks the code built for it.
 template <int COUNT, typename F, int AT = 0>
@@ -162,15 +51,34 @@ DINLINE void row_in_registers(
   constexpr int offs_n = 0;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
   (void)input_size_m;
-  const auto pack_at = [&](int k) {
-    return static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-  };
-
+  const int lane = static_cast<int>(threadIdx.x) % BLOCK_X;
   DTYPE new_prefix[ROWS][K][P];
   if (prefix_ptr != nullptr) {
     DTYPE old_prefix[ROWS][K][P];
-    load_row<BLOCK_X>(prefix_ptr, prefix_stride_m, offs_m, offs_n, input_size_n,
-                      old_prefix);
+    {
+      // This thread's packs of the row's span, into registers (a pack past the
+      // row reads the row's last).
+      using Pack = vec<DTYPE, P>;
+      const Pack* const row_from = reinterpret_cast<const Pack*>(prefix_ptr);
+#pragma unroll
+      for (int q = 0; q < K; ++q) {
+        const int column = (offs_n) / P + lane + q * BLOCK_X;
+        const int at_pack =
+            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        int64_t at_elem = int64_t{offs_m} * ((prefix_stride_m) / P) + at_pack;
+        asm volatile("" : "+v"(at_elem));
+        Pack loaded;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+          __builtin_memcpy(&loaded, &raw, 16);
+        } else {
+          loaded = row_from[at_elem];
+        }
+        __builtin_memcpy((old_prefix)[0][q], &loaded, sizeof(loaded));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
 #pragma unroll
     for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -188,11 +96,56 @@ DINLINE void row_in_registers(
 #pragma unroll
         for (int j = 0; j < P; ++j) new_prefix[i][k][j] = sum[i][k][j];
   }
-  store_row<BLOCK_X>(new_prefix, prefix_output_ptr, prefix_output_stride_m,
-                     offs_m, offs_n, input_size_n);
-  if (block_output_ptr != nullptr)
-    store_row<BLOCK_X>(new_prefix, block_output_ptr, block_output_stride_m,
-                       offs_m, offs_n, input_size_n);
+  {
+    // This thread's packs of the row's span, from registers (a pack past the
+    // row is not written).
+    using Pack = vec<DTYPE, P>;
+    Pack* const row_to = reinterpret_cast<Pack*>(prefix_output_ptr) +
+                         int64_t{offs_m} * ((prefix_output_stride_m) / P);
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = (offs_n) / P + lane + q * BLOCK_X;
+      if (column >= (input_size_n) / P) continue;
+      uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+      asm volatile("" : "+v"(at_byte));
+      Pack* const to =
+          reinterpret_cast<Pack*>(reinterpret_cast<char*>(row_to) + at_byte);
+      Pack stored;
+      __builtin_memcpy(&stored, (new_prefix)[0][q], sizeof(stored));
+      if constexpr (sizeof(Pack) == 16) {
+        u32x4 raw;
+        __builtin_memcpy(&raw, &stored, 16);
+        *(global_u32x4*)(to) = raw;
+      } else {
+        *to = stored;
+      }
+    }
+  }
+  if (block_output_ptr != nullptr) {
+    // This thread's packs of the row's span, from registers (a pack past the
+    // row is not written).
+    using Pack = vec<DTYPE, P>;
+    Pack* const row_to = reinterpret_cast<Pack*>(block_output_ptr) +
+                         int64_t{offs_m} * ((block_output_stride_m) / P);
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = (offs_n) / P + lane + q * BLOCK_X;
+      if (column >= (input_size_n) / P) continue;
+      uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+      asm volatile("" : "+v"(at_byte));
+      Pack* const to =
+          reinterpret_cast<Pack*>(reinterpret_cast<char*>(row_to) + at_byte);
+      Pack stored;
+      __builtin_memcpy(&stored, (new_prefix)[0][q], sizeof(stored));
+      if constexpr (sizeof(Pack) == 16) {
+        u32x4 raw;
+        __builtin_memcpy(&raw, &stored, 16);
+        *(global_u32x4*)(to) = raw;
+      } else {
+        *to = stored;
+      }
+    }
+  }
 
   float acc[ROWS][K][P];
 #pragma unroll
@@ -204,8 +157,55 @@ DINLINE void row_in_registers(
         acc[i][k][j] = static_cast<float>(new_prefix[i][k][j]);
   if (num_blocks != 0) {
     DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-    load_row<BLOCK_X>(norm_weight_ptr, 0, 0, offs_n, input_size_n, norm_weight);
-    load_row<BLOCK_X>(qk_weight_ptr, 0, 0, offs_n, input_size_n, qk_weight);
+    {
+      // This thread's packs of the row's span, into registers (a pack past the
+      // row reads the row's last).
+      using Pack = vec<DTYPE, P>;
+      const Pack* const row_from =
+          reinterpret_cast<const Pack*>(norm_weight_ptr);
+#pragma unroll
+      for (int q = 0; q < K; ++q) {
+        const int column = (offs_n) / P + lane + q * BLOCK_X;
+        const int at_pack =
+            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+        asm volatile("" : "+v"(at_elem));
+        Pack loaded;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+          __builtin_memcpy(&loaded, &raw, 16);
+        } else {
+          loaded = row_from[at_elem];
+        }
+        __builtin_memcpy((norm_weight)[0][q], &loaded, sizeof(loaded));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    {
+      // This thread's packs of the row's span, into registers (a pack past the
+      // row reads the row's last).
+      using Pack = vec<DTYPE, P>;
+      const Pack* const row_from = reinterpret_cast<const Pack*>(qk_weight_ptr);
+#pragma unroll
+      for (int q = 0; q < K; ++q) {
+        const int column = (offs_n) / P + lane + q * BLOCK_X;
+        const int at_pack =
+            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+        asm volatile("" : "+v"(at_elem));
+        Pack loaded;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+          __builtin_memcpy(&loaded, &raw, 16);
+        } else {
+          loaded = row_from[at_elem];
+        }
+        __builtin_memcpy((qk_weight)[0][q], &loaded, sizeof(loaded));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
     float w[1][K][P];
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -238,9 +238,31 @@ DINLINE void row_in_registers(
       constexpr int N = BLOCKS + (decltype(prefix)::value ? 1 : 0);
       DTYPE v[N][ROWS][K][P];
 #pragma unroll
-      for (int s = 0; s < BLOCKS; ++s)
-        load_row<BLOCK_X>(blocks_ptr + int64_t{src0 + s} * (blocks_stride_r),
-                          blocks_stride_m, offs_m, offs_n, input_size_n, v[s]);
+      for (int s = 0; s < BLOCKS; ++s) {
+        // This thread's packs of the row's span, into registers (a pack past
+        // the row reads the row's last).
+        using Pack = vec<DTYPE, P>;
+        const Pack* const row_from = reinterpret_cast<const Pack*>(
+            blocks_ptr + int64_t{src0 + s} * (blocks_stride_r));
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+          const int column = (offs_n) / P + lane + q * BLOCK_X;
+          const int at_pack =
+              column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+          int64_t at_elem = int64_t{offs_m} * ((blocks_stride_m) / P) + at_pack;
+          asm volatile("" : "+v"(at_elem));
+          Pack loaded;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+            __builtin_memcpy(&loaded, &raw, 16);
+          } else {
+            loaded = row_from[at_elem];
+          }
+          __builtin_memcpy((v[s])[0][q], &loaded, sizeof(loaded));
+        }
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+      }
       if constexpr (decltype(prefix)::value) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i)
@@ -270,7 +292,7 @@ DINLINE void row_in_registers(
             // Packs past the row are loaded clamped and may hold data another
             // thread has not stored yet. Select, never multiply, so it cannot
             // reach the sums.
-            const bool in_row = pack_at(k) < input_size_n / P;
+            const bool in_row = (lane + k * BLOCK_X) < input_size_n / P;
             ss[m] += in_row ? ss_k : 0.0f;
             dw[m] += in_row ? dw_k : 0.0f;
           }
@@ -281,7 +303,63 @@ DINLINE void row_in_registers(
           sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
-      block_sum<BLOCK_X, WAVE_SIZE>(sums);
+      {
+        // THE BLOCK'S SUM of each of these values: within each wave (lane to
+        // lane, then the wave's last lane holds it), then across the waves
+        // through the block's shared memory.
+        constexpr int kValues = sizeof((sums)[0]) / sizeof(float);
+        constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+        __shared__ float partial[kValues][kSumWaves];
+#pragma unroll
+        for (int value = 0; value < kValues; ++value) {
+          float total = (sums)[0][value];
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0xb1, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x4e, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x141, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x140, 0xf, 0xf, false)) +
+                  total;
+          total =
+              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                            0, __builtin_bit_cast(int, total),
+                                            0x142, 0xa, 0xf, false)) +
+              total;
+          total =
+              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                            0, __builtin_bit_cast(int, total),
+                                            0x143, 0xc, 0xf, false)) +
+              total;
+          total = __builtin_bit_cast(
+              float,
+              __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+          (sums)[0][value] = total;
+        }
+        if (threadIdx.x % WAVE_SIZE == 0) {
+#pragma unroll
+          for (int value = 0; value < kValues; ++value)
+            partial[value][threadIdx.x / WAVE_SIZE] = (sums)[0][value];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int value = 0; value < kValues; ++value) {
+          float total = partial[value][0];
+#pragma unroll
+          for (int wave = 1; wave < kSumWaves; ++wave)
+            total = total + partial[value][wave];
+          (sums)[0][value] = total;
+        }
+        __syncthreads();
+      }
 #pragma unroll
       for (int m = 0; m < ROWS; ++m) {
         float logit[N];
@@ -334,8 +412,31 @@ DINLINE void row_in_registers(
   DTYPE result[ROWS][K][P];
   if (output_norm_weight_ptr != nullptr) {
     DTYPE output_norm_weight[1][K][P];
-    load_row<BLOCK_X>(output_norm_weight_ptr, 0, 0, offs_n, input_size_n,
-                      output_norm_weight);
+    {
+      // This thread's packs of the row's span, into registers (a pack past the
+      // row reads the row's last).
+      using Pack = vec<DTYPE, P>;
+      const Pack* const row_from =
+          reinterpret_cast<const Pack*>(output_norm_weight_ptr);
+#pragma unroll
+      for (int q = 0; q < K; ++q) {
+        const int column = (offs_n) / P + lane + q * BLOCK_X;
+        const int at_pack =
+            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+        asm volatile("" : "+v"(at_elem));
+        Pack loaded;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+          __builtin_memcpy(&loaded, &raw, 16);
+        } else {
+          loaded = row_from[at_elem];
+        }
+        __builtin_memcpy((output_norm_weight)[0][q], &loaded, sizeof(loaded));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
     // The output's norm: the row's sum of squares (a pack past the row is
     // selected out), every thread's summed, then the row scaled by its
     // inverse RMS times the weight.
@@ -345,9 +446,63 @@ DINLINE void row_in_registers(
       float ss_k = 0.0f;
 #pragma unroll
       for (int j = 0; j < P; ++j) ss_k = fmaf(acc[0][k][j], acc[0][k][j], ss_k);
-      ss[0][0] += pack_at(k) < input_size_n / P ? ss_k : 0.0f;
+      ss[0][0] += (lane + k * BLOCK_X) < input_size_n / P ? ss_k : 0.0f;
     }
-    block_sum<BLOCK_X, WAVE_SIZE>(ss);
+    {
+      // THE BLOCK'S SUM of each of these values: within each wave (lane to
+      // lane, then the wave's last lane holds it), then across the waves
+      // through the block's shared memory.
+      constexpr int kValues = sizeof((ss)[0]) / sizeof(float);
+      constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+      __shared__ float partial[kValues][kSumWaves];
+#pragma unroll
+      for (int value = 0; value < kValues; ++value) {
+        float total = (ss)[0][value];
+        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                              __builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                              __builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                              __builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                              __builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                              0, __builtin_bit_cast(int, total),
+                                              0x142, 0xa, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                              0, __builtin_bit_cast(int, total),
+                                              0x143, 0xc, 0xf, false)) +
+                total;
+        total = __builtin_bit_cast(
+            float,
+            __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+        (ss)[0][value] = total;
+      }
+      if (threadIdx.x % WAVE_SIZE == 0) {
+#pragma unroll
+        for (int value = 0; value < kValues; ++value)
+          partial[value][threadIdx.x / WAVE_SIZE] = (ss)[0][value];
+      }
+      __syncthreads();
+#pragma unroll
+      for (int value = 0; value < kValues; ++value) {
+        float total = partial[value][0];
+#pragma unroll
+        for (int wave = 1; wave < kSumWaves; ++wave)
+          total = total + partial[value][wave];
+        (ss)[0][value] = total;
+      }
+      __syncthreads();
+    }
     const float scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -365,8 +520,31 @@ DINLINE void row_in_registers(
         for (int j = 0; j < P; ++j)
           result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
   }
-  store_row<BLOCK_X>(result, output_ptr, output_stride_m, offs_m, offs_n,
-                     input_size_n);
+  {
+    // This thread's packs of the row's span, from registers (a pack past the
+    // row is not written).
+    using Pack = vec<DTYPE, P>;
+    Pack* const row_to = reinterpret_cast<Pack*>(output_ptr) +
+                         int64_t{offs_m} * ((output_stride_m) / P);
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = (offs_n) / P + lane + q * BLOCK_X;
+      if (column >= (input_size_n) / P) continue;
+      uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+      asm volatile("" : "+v"(at_byte));
+      Pack* const to =
+          reinterpret_cast<Pack*>(reinterpret_cast<char*>(row_to) + at_byte);
+      Pack stored;
+      __builtin_memcpy(&stored, (result)[0][q], sizeof(stored));
+      if constexpr (sizeof(Pack) == 16) {
+        u32x4 raw;
+        __builtin_memcpy(&raw, &stored, 16);
+        *(global_u32x4*)(to) = raw;
+      } else {
+        *to = stored;
+      }
+    }
+  }
 }
 
 // THE OP'S STEP on a row whose sums are stored in the output. A row the
@@ -384,24 +562,66 @@ DINLINE void row_stored(
     DTYPE* block_output_ptr, int64_t block_output_stride_m, int input_size_m,
     int input_size_n, int offs_m, int num_blocks, float eps, float output_eps) {
   constexpr int ROWS = 1;
+  const int lane = static_cast<int>(threadIdx.x) % BLOCK_X;
   constexpr int tile_n = K * P * BLOCK_X;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
   const DTYPE* const sum_ptr = output_ptr;
   const int64_t sum_stride_m = output_stride_m;
   if constexpr (CHUNKED) {
     const int n_all = input_size_n;
-    const auto pack_at = [&](int k, int c) {
-      return c / P + static_cast<int>(threadIdx.x) % BLOCK_X + k * BLOCK_X;
-    };
-
     for (int c = 0; c < n_all; c += tile_n) {
       DTYPE d[ROWS][K][P];
-      load_row<BLOCK_X>(sum_ptr, sum_stride_m, offs_m, c, n_all, d);
+      {
+        // This thread's packs of the row's span, into registers (a pack past
+        // the row reads the row's last).
+        using Pack = vec<DTYPE, P>;
+        const Pack* const row_from = reinterpret_cast<const Pack*>(sum_ptr);
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+          const int column = (c) / P + lane + q * BLOCK_X;
+          const int at_pack = column < (n_all) / P ? column : (n_all) / P - 1;
+          int64_t at_elem = int64_t{offs_m} * ((sum_stride_m) / P) + at_pack;
+          asm volatile("" : "+v"(at_elem));
+          Pack loaded;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+            __builtin_memcpy(&loaded, &raw, 16);
+          } else {
+            loaded = row_from[at_elem];
+          }
+          __builtin_memcpy((d)[0][q], &loaded, sizeof(loaded));
+        }
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+      }
       DTYPE new_prefix[ROWS][K][P];
       if (prefix_ptr != nullptr) {
         DTYPE old_prefix[ROWS][K][P];
-        load_row<BLOCK_X>(prefix_ptr, prefix_stride_m, offs_m, c, n_all,
-                          old_prefix);
+        {
+          // This thread's packs of the row's span, into registers (a pack past
+          // the row reads the row's last).
+          using Pack = vec<DTYPE, P>;
+          const Pack* const row_from =
+              reinterpret_cast<const Pack*>(prefix_ptr);
+#pragma unroll
+          for (int q = 0; q < K; ++q) {
+            const int column = (c) / P + lane + q * BLOCK_X;
+            const int at_pack = column < (n_all) / P ? column : (n_all) / P - 1;
+            int64_t at_elem =
+                int64_t{offs_m} * ((prefix_stride_m) / P) + at_pack;
+            asm volatile("" : "+v"(at_elem));
+            Pack loaded;
+            if constexpr (sizeof(Pack) == 16) {
+              const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+              __builtin_memcpy(&loaded, &raw, 16);
+            } else {
+              loaded = row_from[at_elem];
+            }
+            __builtin_memcpy((old_prefix)[0][q], &loaded, sizeof(loaded));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
 #pragma unroll
         for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -419,21 +639,60 @@ DINLINE void row_stored(
 #pragma unroll
             for (int j = 0; j < P; ++j) new_prefix[i][k][j] = d[i][k][j];
       }
-      store_row<BLOCK_X>(new_prefix, prefix_output_ptr, prefix_output_stride_m,
-                         offs_m, c, n_all);
-      if (block_output_ptr != nullptr)
-        store_row<BLOCK_X>(new_prefix, block_output_ptr, block_output_stride_m,
-                           offs_m, c, n_all);
+      {
+        // This thread's packs of the row's span, from registers (a pack past
+        // the row is not written).
+        using Pack = vec<DTYPE, P>;
+        Pack* const row_to = reinterpret_cast<Pack*>(prefix_output_ptr) +
+                             int64_t{offs_m} * ((prefix_output_stride_m) / P);
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+          const int column = (c) / P + lane + q * BLOCK_X;
+          if (column >= (n_all) / P) continue;
+          uint32_t at_byte =
+              static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+          asm volatile("" : "+v"(at_byte));
+          Pack* const to = reinterpret_cast<Pack*>(
+              reinterpret_cast<char*>(row_to) + at_byte);
+          Pack stored;
+          __builtin_memcpy(&stored, (new_prefix)[0][q], sizeof(stored));
+          if constexpr (sizeof(Pack) == 16) {
+            u32x4 raw;
+            __builtin_memcpy(&raw, &stored, 16);
+            *(global_u32x4*)(to) = raw;
+          } else {
+            *to = stored;
+          }
+        }
+      }
+      if (block_output_ptr != nullptr) {
+        // This thread's packs of the row's span, from registers (a pack past
+        // the row is not written).
+        using Pack = vec<DTYPE, P>;
+        Pack* const row_to = reinterpret_cast<Pack*>(block_output_ptr) +
+                             int64_t{offs_m} * ((block_output_stride_m) / P);
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+          const int column = (c) / P + lane + q * BLOCK_X;
+          if (column >= (n_all) / P) continue;
+          uint32_t at_byte =
+              static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+          asm volatile("" : "+v"(at_byte));
+          Pack* const to = reinterpret_cast<Pack*>(
+              reinterpret_cast<char*>(row_to) + at_byte);
+          Pack stored;
+          __builtin_memcpy(&stored, (new_prefix)[0][q], sizeof(stored));
+          if constexpr (sizeof(Pack) == 16) {
+            u32x4 raw;
+            __builtin_memcpy(&raw, &stored, 16);
+            *(global_u32x4*)(to) = raw;
+          } else {
+            *to = stored;
+          }
+        }
+      }
     }
 
-    const auto source = [&](int src, int c, DTYPE(&v)[ROWS][K][P]) {
-      const bool block = src < num_blocks;
-      const DTYPE* const source_ptr = block ? blocks_ptr : prefix_output_ptr;
-      load_row<BLOCK_X>(
-          source_ptr + int64_t{block ? src : 0} * (block ? blocks_stride_r : 0),
-          block ? blocks_stride_m : prefix_output_stride_m, offs_m, c, n_all,
-          v);
-    };
     extern __shared__ float wide_logits[];
     const int sources = num_blocks + 1;
     float softmax_max[ROWS], softmax_denominator[ROWS];
@@ -449,13 +708,97 @@ DINLINE void row_stored(
         for (int q = 0; q < ROWS * 2 * TILE_K; ++q) sums[0][q] = 0.0f;
         for (int c = 0; c < n_all; c += tile_n) {
           DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-          load_row<BLOCK_X>(norm_weight_ptr, 0, 0, c, n_all, norm_weight);
-          load_row<BLOCK_X>(qk_weight_ptr, 0, 0, c, n_all, qk_weight);
+          {
+            // This thread's packs of the row's span, into registers (a pack
+            // past the row reads the row's last).
+            using Pack = vec<DTYPE, P>;
+            const Pack* const row_from =
+                reinterpret_cast<const Pack*>(norm_weight_ptr);
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+              const int column = (c) / P + lane + q * BLOCK_X;
+              const int at_pack =
+                  column < (n_all) / P ? column : (n_all) / P - 1;
+              int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+              asm volatile("" : "+v"(at_elem));
+              Pack loaded;
+              if constexpr (sizeof(Pack) == 16) {
+                const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+                __builtin_memcpy(&loaded, &raw, 16);
+              } else {
+                loaded = row_from[at_elem];
+              }
+              __builtin_memcpy((norm_weight)[0][q], &loaded, sizeof(loaded));
+            }
+            asm volatile("" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+          }
+          {
+            // This thread's packs of the row's span, into registers (a pack
+            // past the row reads the row's last).
+            using Pack = vec<DTYPE, P>;
+            const Pack* const row_from =
+                reinterpret_cast<const Pack*>(qk_weight_ptr);
+#pragma unroll
+            for (int q = 0; q < K; ++q) {
+              const int column = (c) / P + lane + q * BLOCK_X;
+              const int at_pack =
+                  column < (n_all) / P ? column : (n_all) / P - 1;
+              int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+              asm volatile("" : "+v"(at_elem));
+              Pack loaded;
+              if constexpr (sizeof(Pack) == 16) {
+                const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+                __builtin_memcpy(&loaded, &raw, 16);
+              } else {
+                loaded = row_from[at_elem];
+              }
+              __builtin_memcpy((qk_weight)[0][q], &loaded, sizeof(loaded));
+            }
+            asm volatile("" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+          }
 #pragma unroll
           for (int s = 0; s < TILE_K; ++s) {
             const int src = src0 + s < sources ? src0 + s : num_blocks;
             DTYPE v[ROWS][K][P];
-            source(src, c, v);
+            {
+              // Source src of the mix: an earlier block's row, or (the last)
+              // the new prefix, read back from the prefix output.
+              const bool is_block = (src) < num_blocks;
+              const DTYPE* const source_ptr =
+                  is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
+                           : prefix_output_ptr;
+              const int64_t source_stride_m =
+                  is_block ? blocks_stride_m : prefix_output_stride_m;
+              {
+                // This thread's packs of the row's span, into registers (a pack
+                // past the row reads the row's last).
+                using Pack = vec<DTYPE, P>;
+                const Pack* const row_from =
+                    reinterpret_cast<const Pack*>(source_ptr);
+#pragma unroll
+                for (int q = 0; q < K; ++q) {
+                  const int column = (c) / P + lane + q * BLOCK_X;
+                  const int at_pack =
+                      column < (n_all) / P ? column : (n_all) / P - 1;
+                  int64_t at_elem =
+                      int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                  asm volatile("" : "+v"(at_elem));
+                  Pack loaded;
+                  if constexpr (sizeof(Pack) == 16) {
+                    const u32x4 raw =
+                        *(const global_u32x4*)(row_from + at_elem);
+                    __builtin_memcpy(&loaded, &raw, 16);
+                  } else {
+                    loaded = row_from[at_elem];
+                  }
+                  __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                }
+                asm volatile("" ::: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+              }
+            }
 #pragma unroll
             for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -470,13 +813,73 @@ DINLINE void row_stored(
                                   static_cast<float>(qk_weight[0][k][j]),
                               dw_k);
                 }
-                const bool in = pack_at(k, c) < n_all / P;
+                const bool in = ((c) / P + lane + k * BLOCK_X) < n_all / P;
                 sums[0][(m * TILE_K + s) * 2] += in ? ss_k : 0.0f;
                 sums[0][(m * TILE_K + s) * 2 + 1] += in ? dw_k : 0.0f;
               }
           }
         }
-        block_sum<BLOCK_X, WAVE_SIZE>(sums);
+        {
+          // THE BLOCK'S SUM of each of these values: within each wave (lane to
+          // lane, then the wave's last lane holds it), then across the waves
+          // through the block's shared memory.
+          constexpr int kValues = sizeof((sums)[0]) / sizeof(float);
+          constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+          __shared__ float partial[kValues][kSumWaves];
+#pragma unroll
+          for (int value = 0; value < kValues; ++value) {
+            float total = (sums)[0][value];
+            total = __builtin_bit_cast(
+                        float,
+                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                                 0xb1, 0xf, 0xf, false)) +
+                    total;
+            total = __builtin_bit_cast(
+                        float,
+                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                                 0x4e, 0xf, 0xf, false)) +
+                    total;
+            total = __builtin_bit_cast(
+                        float,
+                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                                 0x141, 0xf, 0xf, false)) +
+                    total;
+            total = __builtin_bit_cast(
+                        float,
+                        __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                                 0x140, 0xf, 0xf, false)) +
+                    total;
+            total =
+                __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                              0, __builtin_bit_cast(int, total),
+                                              0x142, 0xa, 0xf, false)) +
+                total;
+            total =
+                __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                              0, __builtin_bit_cast(int, total),
+                                              0x143, 0xc, 0xf, false)) +
+                total;
+            total = __builtin_bit_cast(
+                float,
+                __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+            (sums)[0][value] = total;
+          }
+          if (threadIdx.x % WAVE_SIZE == 0) {
+#pragma unroll
+            for (int value = 0; value < kValues; ++value)
+              partial[value][threadIdx.x / WAVE_SIZE] = (sums)[0][value];
+          }
+          __syncthreads();
+#pragma unroll
+          for (int value = 0; value < kValues; ++value) {
+            float total = partial[value][0];
+#pragma unroll
+            for (int wave = 1; wave < kSumWaves; ++wave)
+              total = total + partial[value][wave];
+            (sums)[0][value] = total;
+          }
+          __syncthreads();
+        }
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -496,43 +899,6 @@ DINLINE void row_stored(
       __syncthreads();
     }
 
-    const auto mix = [&](int c, float (&acc)[ROWS][K][P]) {
-      if (num_blocks == 0) {
-        DTYPE v[ROWS][K][P];
-        source(num_blocks, c, v);
-#pragma unroll
-        for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-          for (int k = 0; k < K; ++k)
-#pragma unroll
-            for (int j = 0; j < P; ++j)
-              acc[i][k][j] = static_cast<float>(v[i][k][j]);
-        return;
-      }
-#pragma unroll
-      for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-        for (int k = 0; k < K; ++k)
-#pragma unroll
-          for (int j = 0; j < P; ++j) acc[i][k][j] = 0.0f;
-      for (int src = 0; src < sources; ++src) {
-        DTYPE v[ROWS][K][P];
-        source(src, c, v);
-#pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-          const float p =
-              __expf(wide_logits[i * sources + src] - softmax_max[i]) /
-              softmax_denominator[i];
-#pragma unroll
-          for (int k = 0; k < K; ++k)
-#pragma unroll
-            for (int j = 0; j < P; ++j)
-              acc[i][k][j] =
-                  fmaf(static_cast<float>(v[i][k][j]), p, acc[i][k][j]);
-        }
-      }
-    };
-
     // The output's norm: the row's sum of squares over the spans (a pack past
     // the row is selected out), every thread's summed.
     float scale = 0.0f;
@@ -540,27 +906,309 @@ DINLINE void row_stored(
       float ss[1][1] = {{0.0f}};
       for (int c = 0; c < n_all; c += tile_n) {
         float acc[ROWS][K][P];
-        mix(c, acc);
+        {
+          // THE MIX of the span at c: the sources weighted by their softmax
+          // (their logits are in the block's shared memory); with no earlier
+          // block, the new prefix.
+          if (num_blocks == 0) {
+            DTYPE v[ROWS][K][P];
+            {
+              // Source num_blocks of the mix: an earlier block's row, or (the
+              // last) the new prefix, read back from the prefix output.
+              const bool is_block = (num_blocks) < num_blocks;
+              const DTYPE* const source_ptr =
+                  is_block ? blocks_ptr + int64_t{num_blocks} * blocks_stride_r
+                           : prefix_output_ptr;
+              const int64_t source_stride_m =
+                  is_block ? blocks_stride_m : prefix_output_stride_m;
+              {
+                // This thread's packs of the row's span, into registers (a pack
+                // past the row reads the row's last).
+                using Pack = vec<DTYPE, P>;
+                const Pack* const row_from =
+                    reinterpret_cast<const Pack*>(source_ptr);
+#pragma unroll
+                for (int q = 0; q < K; ++q) {
+                  const int column = (c) / P + lane + q * BLOCK_X;
+                  const int at_pack =
+                      column < (n_all) / P ? column : (n_all) / P - 1;
+                  int64_t at_elem =
+                      int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                  asm volatile("" : "+v"(at_elem));
+                  Pack loaded;
+                  if constexpr (sizeof(Pack) == 16) {
+                    const u32x4 raw =
+                        *(const global_u32x4*)(row_from + at_elem);
+                    __builtin_memcpy(&loaded, &raw, 16);
+                  } else {
+                    loaded = row_from[at_elem];
+                  }
+                  __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                }
+                asm volatile("" ::: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+              }
+            }
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j)
+                acc[0][k][j] = static_cast<float>(v[0][k][j]);
+          } else {
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
+            for (int src = 0; src < sources; ++src) {
+              DTYPE v[ROWS][K][P];
+              {
+                // Source src of the mix: an earlier block's row, or (the last)
+                // the new prefix, read back from the prefix output.
+                const bool is_block = (src) < num_blocks;
+                const DTYPE* const source_ptr =
+                    is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
+                             : prefix_output_ptr;
+                const int64_t source_stride_m =
+                    is_block ? blocks_stride_m : prefix_output_stride_m;
+                {
+                  // This thread's packs of the row's span, into registers (a
+                  // pack past the row reads the row's last).
+                  using Pack = vec<DTYPE, P>;
+                  const Pack* const row_from =
+                      reinterpret_cast<const Pack*>(source_ptr);
+#pragma unroll
+                  for (int q = 0; q < K; ++q) {
+                    const int column = (c) / P + lane + q * BLOCK_X;
+                    const int at_pack =
+                        column < (n_all) / P ? column : (n_all) / P - 1;
+                    int64_t at_elem =
+                        int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                    asm volatile("" : "+v"(at_elem));
+                    Pack loaded;
+                    if constexpr (sizeof(Pack) == 16) {
+                      const u32x4 raw =
+                          *(const global_u32x4*)(row_from + at_elem);
+                      __builtin_memcpy(&loaded, &raw, 16);
+                    } else {
+                      loaded = row_from[at_elem];
+                    }
+                    __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                  }
+                  asm volatile("" ::: "memory");
+                  __builtin_amdgcn_sched_barrier(0);
+                }
+              }
+              const float weight = __expf(wide_logits[src] - softmax_max[0]) /
+                                   softmax_denominator[0];
+#pragma unroll
+              for (int k = 0; k < K; ++k)
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  acc[0][k][j] = fmaf(static_cast<float>(v[0][k][j]), weight,
+                                      acc[0][k][j]);
+            }
+          }
+        }
 #pragma unroll
         for (int k = 0; k < K; ++k) {
           float ss_k = 0.0f;
 #pragma unroll
           for (int j = 0; j < P; ++j)
             ss_k = fmaf(acc[0][k][j], acc[0][k][j], ss_k);
-          ss[0][0] += pack_at(k, c) < n_all / P ? ss_k : 0.0f;
+          ss[0][0] += ((c) / P + lane + k * BLOCK_X) < n_all / P ? ss_k : 0.0f;
         }
       }
-      block_sum<BLOCK_X, WAVE_SIZE>(ss);
+      {
+        // THE BLOCK'S SUM of each of these values: within each wave (lane to
+        // lane, then the wave's last lane holds it), then across the waves
+        // through the block's shared memory.
+        constexpr int kValues = sizeof((ss)[0]) / sizeof(float);
+        constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+        __shared__ float partial[kValues][kSumWaves];
+#pragma unroll
+        for (int value = 0; value < kValues; ++value) {
+          float total = (ss)[0][value];
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0xb1, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x4e, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x141, 0xf, 0xf, false)) +
+                  total;
+          total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                                                __builtin_bit_cast(int, total),
+                                                0x140, 0xf, 0xf, false)) +
+                  total;
+          total =
+              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                            0, __builtin_bit_cast(int, total),
+                                            0x142, 0xa, 0xf, false)) +
+              total;
+          total =
+              __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                            0, __builtin_bit_cast(int, total),
+                                            0x143, 0xc, 0xf, false)) +
+              total;
+          total = __builtin_bit_cast(
+              float,
+              __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+          (ss)[0][value] = total;
+        }
+        if (threadIdx.x % WAVE_SIZE == 0) {
+#pragma unroll
+          for (int value = 0; value < kValues; ++value)
+            partial[value][threadIdx.x / WAVE_SIZE] = (ss)[0][value];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int value = 0; value < kValues; ++value) {
+          float total = partial[value][0];
+#pragma unroll
+          for (int wave = 1; wave < kSumWaves; ++wave)
+            total = total + partial[value][wave];
+          (ss)[0][value] = total;
+        }
+        __syncthreads();
+      }
       scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
     }
     for (int c = 0; c < n_all; c += tile_n) {
       float acc[ROWS][K][P];
-      mix(c, acc);
+      {
+        // THE MIX of the span at c: the sources weighted by their softmax
+        // (their logits are in the block's shared memory); with no earlier
+        // block, the new prefix.
+        if (num_blocks == 0) {
+          DTYPE v[ROWS][K][P];
+          {
+            // Source num_blocks of the mix: an earlier block's row, or (the
+            // last) the new prefix, read back from the prefix output.
+            const bool is_block = (num_blocks) < num_blocks;
+            const DTYPE* const source_ptr =
+                is_block ? blocks_ptr + int64_t{num_blocks} * blocks_stride_r
+                         : prefix_output_ptr;
+            const int64_t source_stride_m =
+                is_block ? blocks_stride_m : prefix_output_stride_m;
+            {
+              // This thread's packs of the row's span, into registers (a pack
+              // past the row reads the row's last).
+              using Pack = vec<DTYPE, P>;
+              const Pack* const row_from =
+                  reinterpret_cast<const Pack*>(source_ptr);
+#pragma unroll
+              for (int q = 0; q < K; ++q) {
+                const int column = (c) / P + lane + q * BLOCK_X;
+                const int at_pack =
+                    column < (n_all) / P ? column : (n_all) / P - 1;
+                int64_t at_elem =
+                    int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                asm volatile("" : "+v"(at_elem));
+                Pack loaded;
+                if constexpr (sizeof(Pack) == 16) {
+                  const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+                  __builtin_memcpy(&loaded, &raw, 16);
+                } else {
+                  loaded = row_from[at_elem];
+                }
+                __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+              }
+              asm volatile("" ::: "memory");
+              __builtin_amdgcn_sched_barrier(0);
+            }
+          }
+#pragma unroll
+          for (int k = 0; k < K; ++k)
+#pragma unroll
+            for (int j = 0; j < P; ++j)
+              acc[0][k][j] = static_cast<float>(v[0][k][j]);
+        } else {
+#pragma unroll
+          for (int k = 0; k < K; ++k)
+#pragma unroll
+            for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
+          for (int src = 0; src < sources; ++src) {
+            DTYPE v[ROWS][K][P];
+            {
+              // Source src of the mix: an earlier block's row, or (the last)
+              // the new prefix, read back from the prefix output.
+              const bool is_block = (src) < num_blocks;
+              const DTYPE* const source_ptr =
+                  is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
+                           : prefix_output_ptr;
+              const int64_t source_stride_m =
+                  is_block ? blocks_stride_m : prefix_output_stride_m;
+              {
+                // This thread's packs of the row's span, into registers (a pack
+                // past the row reads the row's last).
+                using Pack = vec<DTYPE, P>;
+                const Pack* const row_from =
+                    reinterpret_cast<const Pack*>(source_ptr);
+#pragma unroll
+                for (int q = 0; q < K; ++q) {
+                  const int column = (c) / P + lane + q * BLOCK_X;
+                  const int at_pack =
+                      column < (n_all) / P ? column : (n_all) / P - 1;
+                  int64_t at_elem =
+                      int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                  asm volatile("" : "+v"(at_elem));
+                  Pack loaded;
+                  if constexpr (sizeof(Pack) == 16) {
+                    const u32x4 raw =
+                        *(const global_u32x4*)(row_from + at_elem);
+                    __builtin_memcpy(&loaded, &raw, 16);
+                  } else {
+                    loaded = row_from[at_elem];
+                  }
+                  __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                }
+                asm volatile("" ::: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+              }
+            }
+            const float weight = __expf(wide_logits[src] - softmax_max[0]) /
+                                 softmax_denominator[0];
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+#pragma unroll
+              for (int j = 0; j < P; ++j)
+                acc[0][k][j] =
+                    fmaf(static_cast<float>(v[0][k][j]), weight, acc[0][k][j]);
+          }
+        }
+      }
       DTYPE result[ROWS][K][P];
       if (output_norm_weight_ptr != nullptr) {
         DTYPE output_norm_weight[1][K][P];
-        load_row<BLOCK_X>(output_norm_weight_ptr, 0, 0, c, n_all,
-                          output_norm_weight);
+        {
+          // This thread's packs of the row's span, into registers (a pack past
+          // the row reads the row's last).
+          using Pack = vec<DTYPE, P>;
+          const Pack* const row_from =
+              reinterpret_cast<const Pack*>(output_norm_weight_ptr);
+#pragma unroll
+          for (int q = 0; q < K; ++q) {
+            const int column = (c) / P + lane + q * BLOCK_X;
+            const int at_pack = column < (n_all) / P ? column : (n_all) / P - 1;
+            int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
+            asm volatile("" : "+v"(at_elem));
+            Pack loaded;
+            if constexpr (sizeof(Pack) == 16) {
+              const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+              __builtin_memcpy(&loaded, &raw, 16);
+            } else {
+              loaded = row_from[at_elem];
+            }
+            __builtin_memcpy((output_norm_weight)[0][q], &loaded,
+                             sizeof(loaded));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
 #pragma unroll
         for (int k = 0; k < K; ++k)
 #pragma unroll
@@ -577,13 +1225,61 @@ DINLINE void row_stored(
             for (int j = 0; j < P; ++j)
               result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
       }
-      store_row<BLOCK_X>(result, output_ptr, output_stride_m, offs_m, c, n_all);
+      {
+        // This thread's packs of the row's span, from registers (a pack past
+        // the row is not written).
+        using Pack = vec<DTYPE, P>;
+        Pack* const row_to = reinterpret_cast<Pack*>(output_ptr) +
+                             int64_t{offs_m} * ((output_stride_m) / P);
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+          const int column = (c) / P + lane + q * BLOCK_X;
+          if (column >= (n_all) / P) continue;
+          uint32_t at_byte =
+              static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
+          asm volatile("" : "+v"(at_byte));
+          Pack* const to = reinterpret_cast<Pack*>(
+              reinterpret_cast<char*>(row_to) + at_byte);
+          Pack stored;
+          __builtin_memcpy(&stored, (result)[0][q], sizeof(stored));
+          if constexpr (sizeof(Pack) == 16) {
+            u32x4 raw;
+            __builtin_memcpy(&raw, &stored, 16);
+            *(global_u32x4*)(to) = raw;
+          } else {
+            *to = stored;
+          }
+        }
+      }
     }
     __syncthreads();
 
   } else {
     DTYPE sum[1][K][P];
-    load_row<BLOCK_X>(sum_ptr, sum_stride_m, offs_m, 0, input_size_n, sum);
+    {
+      // This thread's packs of the row's span, into registers (a pack past the
+      // row reads the row's last).
+      using Pack = vec<DTYPE, P>;
+      const Pack* const row_from = reinterpret_cast<const Pack*>(sum_ptr);
+#pragma unroll
+      for (int q = 0; q < K; ++q) {
+        const int column = (0) / P + lane + q * BLOCK_X;
+        const int at_pack =
+            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        int64_t at_elem = int64_t{offs_m} * ((sum_stride_m) / P) + at_pack;
+        asm volatile("" : "+v"(at_elem));
+        Pack loaded;
+        if constexpr (sizeof(Pack) == 16) {
+          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+          __builtin_memcpy(&loaded, &raw, 16);
+        } else {
+          loaded = row_from[at_elem];
+        }
+        __builtin_memcpy((sum)[0][q], &loaded, sizeof(loaded));
+      }
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
+    }
     row_in_registers<TILE_K, BLOCK_X, WAVE_SIZE>(
         sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
         blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
