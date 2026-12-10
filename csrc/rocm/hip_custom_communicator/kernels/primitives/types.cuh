@@ -82,6 +82,16 @@ enum class Protocol { ll, lamport, simple_push, simple_pull };
 // another's.
 enum class Counter : int { tail, head };
 
+// A POINTER TABLE READ ON THE DEVICE: a rank's pointer an entry, in constant
+// memory (address space 4). A launch's tables are ProtocolBuffers' *_ptr_array;
+// a leaf reads an entry as ((InboxTable)inbox_ptr_array)[rank].
+typedef char* InboxPtr;
+typedef const void* InputsPtr;
+typedef uint32_t* CountersPtr;
+typedef const __attribute__((address_space(4))) InboxPtr* InboxTable;
+typedef const __attribute__((address_space(4))) InputsPtr* InputsTable;
+typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
+
 // REGIONS, a Simple inbox's layout, fixed at open: [block][bank][slot][chunk],
 // a chunk chunk_size bytes, the most a block moves to one peer in one phase.
 // Block b writes and reads only its own regions, b's in each bank, so its

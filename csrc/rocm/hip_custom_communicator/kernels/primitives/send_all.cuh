@@ -14,20 +14,15 @@
 
 namespace hip_custom_communicator {
 
-namespace internal {
-
-// THIS FILE'S OWN copies of what every primitive needs (nothing is shared
-// with another file): a checked build's failed check, a pointer table's
-// entry, a wait given up, an INT4 group to and from an inbox.
+namespace internal::send_all {
 
 // A checked build's failed check: it says where, from the wave's first active
 // lane, then ends the wave. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
 // gives up the same way (give_up), and the results the wave did not write
 // fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void
-send_all_check_failed(const char* file = __builtin_FILE(),
-                      int line = __builtin_LINE()) {
+[[noreturn]] inline __device__ __attribute__((noinline)) void check_failed(
+    const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
   const uint64_t active = __builtin_amdgcn_read_exec();
   const uint32_t lane =
       __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
@@ -39,54 +34,11 @@ send_all_check_failed(const char* file = __builtin_FILE(),
   __builtin_amdgcn_endpgm();
 }
 
-template <typename U = void, typename T>
-DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_all_ptr_array_at(
-    T* const* x_ptr_array, int x_ptr_array_size, int r) {
-  r = __builtin_amdgcn_readfirstlane(r);
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (r < 0 || r >= x_ptr_array_size))
-    send_all_check_failed();
-  typedef T* Entry;
-  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
-      ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
-}
-
-// A pointer every lane holds alike, read from the first lane: a scalar.
-template <typename T>
-DINLINE uint64_t send_all_first_lane(T* p) {
-  const auto u = reinterpret_cast<uint64_t>(p);
-  const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
-  const uint32_t hi =
-      __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
-  return (uint64_t{hi} << 32) | lo;
-}
-
-template <typename U, int WORLD, typename T>
-DINLINE std::conditional_t<std::is_void_v<U>, T, U>* send_all_lane_ptr_array_at(
-    T* const* x_ptr_array, int x_ptr_array_size, int r) {
-  static_assert(WORLD >= 1, "a world has a rank");
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
-    send_all_check_failed();
-  uint64_t at = send_all_first_lane(
-      send_all_ptr_array_at(x_ptr_array, x_ptr_array_size, 0));
-#pragma unroll
-  for (int k = 1; k < WORLD; ++k) {
-    const uint64_t p = send_all_first_lane(
-        send_all_ptr_array_at(x_ptr_array, x_ptr_array_size, k));
-    at = r == k ? p : at;
-  }
-  auto* const global =
-      reinterpret_cast<__attribute__((address_space(1))) char*>(at);
-  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
-      (char*)global);
-}
-
 // INT4 encode, this file's own (a pack a thread, its group the packs of four
 // lanes): each pack to a word of 8 values, 4 bits a value, and the group's fp16
 // scale.
 template <typename T, int P>
-DINLINE void send_all_quantize_pack(const T (&input)[1][P],
-                                    uint32_t (&encoded)[1][2]) {
+DINLINE void quantize(const T (&input)[1][P], uint32_t (&encoded)[1][2]) {
   static_assert(P * 4 == 32, "a pack is one word of 8 values");
   float x[1][P];
   // The group's value of greatest magnitude, sign kept.
@@ -149,10 +101,9 @@ DINLINE void send_all_quantize_pack(const T (&input)[1][P],
 // so nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
-                         int64_t input_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
-                         int count) {
+DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
+                int64_t input_stride_n, int size_m, int size_n,
+                ProtocolBuffers& protocol_buffers, int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
@@ -210,16 +161,15 @@ DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p)
-        send_all_quantize_pack(
-            reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
-            reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
+        quantize(reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
+                 reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
   }
 
   // This rank's slot in each receiver's inbox.
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    send_all_check_failed();
+    check_failed();
   const int inbox_m = protocol_buffers.inbox_size_m;
   const int bank_rows = inbox_m / kLlBanks;
   const uint32_t half =
@@ -238,7 +188,7 @@ DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    send_all_check_failed();
+    check_failed();
   uint32_t* const step_at =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
@@ -271,8 +221,8 @@ DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
     // One peer for the wave: its memory's address is scalar.
     const int owner = __builtin_amdgcn_readfirstlane(r);
     char* const slot =
-        send_all_ptr_array_at(protocol_buffers.inbox_ptr_array,
-                              protocol_buffers.inbox_ptr_array_size, owner) +
+        ((InboxTable)protocol_buffers
+             .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
         slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
@@ -282,7 +232,7 @@ DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
       const int row =
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
-        send_all_check_failed();
+        check_failed();
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
@@ -322,10 +272,9 @@ DINLINE void send_all_ll(const DTYPE* input_ptr, int64_t input_stride_m,
 // nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
-                              int64_t input_stride_n, int size_m, int size_n,
-                              ProtocolBuffers& protocol_buffers, int offset,
-                              int count) {
+DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
+                     int64_t input_stride_n, int size_m, int size_n,
+                     ProtocolBuffers& protocol_buffers, int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
                 "the sentinel is a 2-byte NaN");
@@ -375,7 +324,7 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    send_all_check_failed();
+    check_failed();
   const int inbox_m = protocol_buffers.inbox_size_m;
   const int bank_rows = inbox_m / kLamportBanks;
   const uint32_t row_bytes = static_cast<uint32_t>(
@@ -394,7 +343,7 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    send_all_check_failed();
+    check_failed();
   uint32_t* const step_at =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
@@ -427,8 +376,8 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
     // One peer for the wave: its memory's address is scalar.
     const int owner = __builtin_amdgcn_readfirstlane(r);
     char* const slot =
-        send_all_ptr_array_at(protocol_buffers.inbox_ptr_array,
-                              protocol_buffers.inbox_ptr_array_size, owner) +
+        ((InboxTable)protocol_buffers
+             .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
         slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
@@ -438,7 +387,7 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       const int row =
           row_in + static_cast<int>(flags[i] % kLamportBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
-        send_all_check_failed();
+        check_failed();
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
@@ -467,11 +416,10 @@ DINLINE void send_all_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // from this rank, COUNTERS), once, however many tiles the block had.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void send_all_simple_push(const DTYPE* input_ptr,
-                                  int64_t input_stride_m,
-                                  int64_t input_stride_n, int size_m,
-                                  int size_n, ProtocolBuffers& protocol_buffers,
-                                  int offset, int count) {
+DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
+                         int64_t input_stride_n, int size_m, int size_n,
+                         ProtocolBuffers& protocol_buffers, int offset,
+                         int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
@@ -491,13 +439,12 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    send_all_check_failed();
+    check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    send_all_check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -510,7 +457,7 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    send_all_check_failed();
+    check_failed();
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
         protocol_buffers.steps_ptr +
@@ -533,8 +480,7 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      send_all_check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
@@ -562,8 +508,8 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
     for (int r = 0; r < WORLD; ++r) {
       const int owner = __builtin_amdgcn_readfirstlane(r);
       char* const slot =
-          send_all_ptr_array_at(protocol_buffers.inbox_ptr_array,
-                                protocol_buffers.inbox_ptr_array_size, owner) +
+          ((InboxTable)protocol_buffers
+               .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
           slot_offset;
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
@@ -589,10 +535,24 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      send_all_check_failed();
-    uint32_t* const theirs = send_all_lane_ptr_array_at<uint32_t, WORLD>(
-        protocol_buffers.counters_ptr_array,
-        protocol_buffers.counters_ptr_array_size, tid);
+      check_failed();
+    // Rank tid's entry of the table, each lane its own: every entry is read as
+    // a scalar and a lane keeps its rank's.
+    uint64_t counters_of_lane = 0;
+#pragma unroll
+    for (int entry = 0; entry < WORLD; ++entry) {
+      const uint64_t address = reinterpret_cast<uint64_t>(
+          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
+      const uint64_t scalar =
+          (uint64_t{__builtin_amdgcn_readfirstlane(
+               static_cast<uint32_t>(address >> 32))}
+           << 32) |
+          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
+    }
+    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
+        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
+            counters_of_lane));
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *
@@ -609,11 +569,10 @@ DINLINE void send_all_simple_push(const DTYPE* input_ptr,
 // the phase, in the next step's bank; then the phase posted, once.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
-                                  int64_t input_stride_m,
-                                  int64_t input_stride_n, int size_m,
-                                  int size_n, ProtocolBuffers& protocol_buffers,
-                                  int offset, int count) {
+DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
+                         int64_t input_stride_n, int size_m, int size_n,
+                         ProtocolBuffers& protocol_buffers, int offset,
+                         int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
@@ -633,13 +592,12 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    send_all_check_failed();
+    check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
   const int per_phase = protocol_buffers.inbox_size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    send_all_check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
 
   // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
   // the wave's slot once a launch, then the waits'.
@@ -652,7 +610,7 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    send_all_check_failed();
+    check_failed();
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
         protocol_buffers.steps_ptr +
@@ -672,15 +630,15 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
   const uint32_t row_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
   // This rank's own inbox: its address is scalar.
-  char* const output = static_cast<char*>(send_all_ptr_array_at(
-                           protocol_buffers.inbox_ptr_array,
-                           protocol_buffers.inbox_ptr_array_size, self)) +
-                       region;
+  char* const output =
+      static_cast<char*>(
+          ((InboxTable)protocol_buffers
+               .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
+      region;
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      send_all_check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
@@ -729,10 +687,24 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          self >= protocol_buffers.counters_size_peer))
-      send_all_check_failed();
-    uint32_t* const theirs = send_all_lane_ptr_array_at<uint32_t, WORLD>(
-        protocol_buffers.counters_ptr_array,
-        protocol_buffers.counters_ptr_array_size, tid);
+      check_failed();
+    // Rank tid's entry of the table, each lane its own: every entry is read as
+    // a scalar and a lane keeps its rank's.
+    uint64_t counters_of_lane = 0;
+#pragma unroll
+    for (int entry = 0; entry < WORLD; ++entry) {
+      const uint64_t address = reinterpret_cast<uint64_t>(
+          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
+      const uint64_t scalar =
+          (uint64_t{__builtin_amdgcn_readfirstlane(
+               static_cast<uint32_t>(address >> 32))}
+           << 32) |
+          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
+    }
+    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
+        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
+            counters_of_lane));
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *
@@ -743,7 +715,7 @@ DINLINE void send_all_simple_pull(const DTYPE* input_ptr,
   }
 }
 
-}  // namespace internal
+}  // namespace internal::send_all
 
 // A one-shot's send_all, a phase of it: the block's tiles first, first +
 // grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n input, a
@@ -759,23 +731,23 @@ DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
                       ProtocolBuffers& protocol_buffers, int offset,
                       int count) {
   if constexpr (PROTOCOL == Protocol::ll)
-    internal::send_all_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-                          BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    internal::send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+                           BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
-    internal::send_all_lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                               BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    internal::send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::send_all_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    internal::send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                    BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
   else
-    internal::send_all_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    internal::send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                    BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers, offset, count);
 }

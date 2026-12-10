@@ -390,7 +390,6 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         WORLD > protocol_buffers.counters_ptr_array_size)
       check_failed();
-    typedef uint32_t* CountersEntry;
     uint64_t address = 0;
 #pragma unroll
     for (int r = 0; r < WORLD; ++r) {
@@ -688,7 +687,6 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         WORLD > protocol_buffers.counters_ptr_array_size)
       check_failed();
-    typedef uint32_t* CountersEntry;
     uint64_t address = 0;
 #pragma unroll
     for (int r = 0; r < WORLD; ++r) {

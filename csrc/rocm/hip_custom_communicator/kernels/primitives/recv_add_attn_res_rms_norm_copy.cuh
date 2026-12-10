@@ -17,32 +17,14 @@
 
 namespace hip_custom_communicator {
 
-namespace internal {
-
-// This file's own: an INT4 payload's sizes, as the host lays it out.
-// The INT4 groups of n elements.
-constexpr int64_t recv_add_attn_res_rms_norm_copy_int4_groups(int64_t n) {
-  return (n + kInt4Group - 1) / kInt4Group;
-}
-
-// Where an INT4 payload's scales start, after its values.
-constexpr int64_t recv_add_attn_res_rms_norm_copy_int4_scales_offset(
-    int64_t m, int64_t n) {
-  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
-         kInt4ScalesAlign;
-}
-
-// THIS FILE'S OWN copies of what every primitive needs (nothing is shared
-// with another file): a checked build's failed check, a pointer table's
-// entry, a wait given up, an INT4 group to and from an inbox.
+namespace internal::recv_add_attn_res_rms_norm_copy {
 
 // A checked build's failed check: it says where, from the wave's first active
 // lane, then ends the wave. A trap halts the GPU on some machines (a hang that
 // says nothing); this way the launch finishes, a peer waiting on this rank
 // gives up the same way (give_up), and the results the wave did not write
 // fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void
-recv_add_attn_res_rms_norm_copy_check_failed(
+[[noreturn]] inline __device__ __attribute__((noinline)) void check_failed(
     const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
   const uint64_t active = __builtin_amdgcn_read_exec();
   const uint32_t lane =
@@ -55,155 +37,11 @@ recv_add_attn_res_rms_norm_copy_check_failed(
   __builtin_amdgcn_endpgm();
 }
 
-template <typename U = void, typename T>
-DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
-recv_add_attn_res_rms_norm_copy_ptr_array_at(T* const* x_ptr_array,
-                                             int x_ptr_array_size, int r) {
-  r = __builtin_amdgcn_readfirstlane(r);
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (r < 0 || r >= x_ptr_array_size))
-    recv_add_attn_res_rms_norm_copy_check_failed();
-  typedef T* Entry;
-  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
-      ((const __attribute__((address_space(4))) Entry*)x_ptr_array)[r]);
-}
-
-// A pointer every lane holds alike, read from the first lane: a scalar.
-template <typename T>
-DINLINE uint64_t recv_add_attn_res_rms_norm_copy_first_lane(T* p) {
-  const auto u = reinterpret_cast<uint64_t>(p);
-  const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
-  const uint32_t hi =
-      __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
-  return (uint64_t{hi} << 32) | lo;
-}
-
-template <typename U, int WORLD, typename T>
-DINLINE std::conditional_t<std::is_void_v<U>, T, U>*
-recv_add_attn_res_rms_norm_copy_lane_ptr_array_at(T* const* x_ptr_array,
-                                                  int x_ptr_array_size, int r) {
-  static_assert(WORLD >= 1, "a world has a rank");
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (WORLD - 1 < 0 || WORLD - 1 >= x_ptr_array_size))
-    recv_add_attn_res_rms_norm_copy_check_failed();
-  uint64_t at = recv_add_attn_res_rms_norm_copy_first_lane(
-      recv_add_attn_res_rms_norm_copy_ptr_array_at(x_ptr_array,
-                                                   x_ptr_array_size, 0));
-#pragma unroll
-  for (int k = 1; k < WORLD; ++k) {
-    const uint64_t p = recv_add_attn_res_rms_norm_copy_first_lane(
-        recv_add_attn_res_rms_norm_copy_ptr_array_at(x_ptr_array,
-                                                     x_ptr_array_size, k));
-    at = r == k ? p : at;
-  }
-  auto* const global =
-      reinterpret_cast<__attribute__((address_space(1))) char*>(at);
-  return reinterpret_cast<std::conditional_t<std::is_void_v<U>, T, U>*>(
-      (char*)global);
-}
-
-// A field of the status region.
-DINLINE uint32_t* recv_add_attn_res_rms_norm_copy_status_word(
-    uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
-    StatusField f) {
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int64_t>(f) < 0 ||
-       static_cast<int64_t>(f) >= status_size_field))
-    recv_add_attn_res_rms_norm_copy_check_failed();
-  return status_ptr + static_cast<int64_t>(f) * status_stride_field;
-}
-
-DINLINE void recv_add_attn_res_rms_norm_copy_give_up(
-    uint32_t* status_ptr, int64_t status_stride_field, int status_size_field,
-    Where where, int rank, uint32_t peer, uint32_t count, uint32_t want,
-    uint64_t waited) {
-  uint32_t none = static_cast<uint32_t>(FaultState::none);
-  if (__scoped_atomic_compare_exchange_n(
-          recv_add_attn_res_rms_norm_copy_status_word(
-              status_ptr, status_stride_field, status_size_field,
-              StatusField::state),
-          &none, static_cast<uint32_t>(FaultState::writing), false,
-          __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field,
-        StatusField::where) = static_cast<uint32_t>(where);
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field, StatusField::rank) =
-        static_cast<uint32_t>(rank);
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field,
-        StatusField::block) = blockIdx.x;
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field, StatusField::peer) =
-        peer;
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field,
-        StatusField::count) = count;
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field, StatusField::want) =
-        want;
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field,
-        StatusField::elapsed_low) = static_cast<uint32_t>(waited);
-    *recv_add_attn_res_rms_norm_copy_status_word(
-        status_ptr, status_stride_field, status_size_field,
-        StatusField::elapsed_high) = static_cast<uint32_t>(waited >> 32);
-    __scoped_atomic_store_n(recv_add_attn_res_rms_norm_copy_status_word(
-                                status_ptr, status_stride_field,
-                                status_size_field, StatusField::state),
-                            static_cast<uint32_t>(FaultState::written),
-                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-  }
-  // A checked build says what it waited for, a line a wave, before it stops:
-  // the trap alone says only that something did.
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
-    printf(
-        "hip_custom_communicator give_up: where %u rank %d block %u thread "
-        "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
-        static_cast<uint32_t>(where), rank, blockIdx.x, threadIdx.x,
-        threadIdx.y, peer, count, want,
-        static_cast<unsigned long long>(waited));
-  // A checked build's launch finishes (check_failed); a normal build stops.
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
-  __builtin_trap();
-}
-
 // AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
 // its scale at scales_offset + (at / kInt4Group + g) scales.
-
-// Group g of the row at `at` of an INT4 payload in an inbox region (int4_put),
-// of `cols` elements there (at least a group): its words, each with the scale.
-// A group past them reads the last; a last group's words past them are zeros.
-template <bool TAIL>
-DINLINE void recv_add_attn_res_rms_norm_copy_int4_get(
-    const char* region, int64_t at, int64_t scales_offset, int g, int cols,
-    uint32_t (&got)[kInt4GroupPacks][2]) {
-  const int a =
-      TAIL ? min(g, static_cast<int>(
-                        recv_add_attn_res_rms_norm_copy_int4_groups(cols)) -
-                        1)
-           : min(g, cols / kInt4Group - 1);
-  const uint8_t* const values =
-      reinterpret_cast<const uint8_t*>(region) + at / 2;
-  const char* const scales =
-      region + scales_offset + at / kInt4Group * kInt4ScaleBytes;
-  uint32_t value_at = static_cast<uint32_t>(a) * 16;
-  uint32_t scale_at = static_cast<uint32_t>(a) * kInt4ScaleBytes;
-  asm volatile("" : "+v"(value_at));
-  asm volatile("" : "+v"(scale_at));
-  const int last =
-      cols / (kInt4Group / kInt4GroupPacks) - 1 - a * kInt4GroupPacks;
-  const u32x4 words = *(const global_u32x4*)(values + value_at);
-  const uint32_t scale =
-      __builtin_bit_cast(uint16_t, *(const global_f16*)(scales + scale_at));
-#pragma unroll
-  for (int k = 0; k < kInt4GroupPacks; ++k) {
-    got[k][0] = TAIL && k > last ? kInt4ZeroWord : words[k];
-    got[k][1] = scale;
-  }
-}
 
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
@@ -211,14 +49,13 @@ DINLINE void recv_add_attn_res_rms_norm_copy_int4_get(
 // INT4 decode, this file's own: a word of 8 values and its group's fp16 scale
 // to a pack.
 template <typename U, int P>
-DINLINE void recv_add_attn_res_rms_norm_copy_dequantize_pack(
-    const uint32_t (&encoded)[2], U (&output)[P]) {
+DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
   const uint32_t word = encoded[0];
   const float scale = static_cast<float>(
       __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-    recv_add_attn_res_rms_norm_copy_check_failed();
+    check_failed();
   static_assert(P == 8, "a word is 8 values");
   static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
                 "fp32 terms or a 16-bit dtype");
@@ -280,10 +117,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_dequantize_pack(
 // row's pack offs_n / P + thread + k * BLOCK_X; one past the row reads the
 // row's last. The row's packs are contiguous.
 template <int BLOCK_X, typename T, int K, int P>
-DINLINE void recv_add_attn_res_rms_norm_copy_load_row(const T* input,
-                                                      int64_t stride_m, int row,
-                                                      int offs_n, int size_n,
-                                                      T (&output)[1][K][P]) {
+DINLINE void load_row(const T* input, int64_t stride_m, int row, int offs_n,
+                      int size_n, T (&output)[1][K][P]) {
   using Pack = vec<T, P>;
   const Pack* const from = reinterpret_cast<const Pack*>(input);
 #pragma unroll
@@ -309,9 +144,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_load_row(const T* input,
 // This thread's packs of a row, from registers; a pack past the row is not
 // written.
 template <int BLOCK_X, typename T, int K, int P>
-DINLINE void recv_add_attn_res_rms_norm_copy_store_row(
-    const T (&input)[1][K][P], T* output, int64_t stride_m, int row, int offs_n,
-    int size_n) {
+DINLINE void store_row(const T (&input)[1][K][P], T* output, int64_t stride_m,
+                       int row, int offs_n, int size_n) {
   using Pack = vec<T, P>;
   Pack* const to_row =
       reinterpret_cast<Pack*>(output) + int64_t{row} * (stride_m / P);
@@ -339,7 +173,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_store_row(
 // Each of a thread's N values summed over the block's threads: within each
 // wave, then across the waves through the block's shared memory.
 template <int BLOCK_X, int WAVE_SIZE, int N>
-DINLINE void recv_add_attn_res_rms_norm_copy_block_sum(float (&values)[1][N]) {
+DINLINE void block_sum(float (&values)[1][N]) {
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
   __shared__ float partial[N][kSumWaves];
@@ -393,13 +227,12 @@ DINLINE void recv_add_attn_res_rms_norm_copy_block_sum(float (&values)[1][N]) {
 // Calls f with the integral_constant that equals value, of those below COUNT:
 // a run-time number picks the code built for it.
 template <int COUNT, typename F, int AT = 0>
-DINLINE void recv_add_attn_res_rms_norm_copy_one_below(int value, F&& f) {
+DINLINE void one_below(int value, F&& f) {
   if constexpr (AT < COUNT) {
     if (value == AT)
       f(std::integral_constant<int, AT>{});
     else
-      recv_add_attn_res_rms_norm_copy_one_below<COUNT, F, AT + 1>(
-          value, static_cast<F&&>(f));
+      one_below<COUNT, F, AT + 1>(value, static_cast<F&&>(f));
   }
 }
 
@@ -407,7 +240,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_one_below(int value, F&& f) {
 // whole row): the prefix added and stored, the softmax over the earlier
 // blocks and the new prefix, the output's norm, the output stored.
 template <int TILE_K, int BLOCK_X, int WAVE_SIZE, typename DTYPE, int K, int P>
-DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
+DINLINE void row_in_registers(
     const DTYPE (&sum)[1][K][P], const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
     int64_t blocks_stride_r, const DTYPE* norm_weight_ptr,
@@ -427,8 +260,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
   DTYPE new_prefix[ROWS][K][P];
   if (prefix_ptr != nullptr) {
     DTYPE old_prefix[ROWS][K][P];
-    recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-        prefix_ptr, prefix_stride_m, offs_m, offs_n, input_size_n, old_prefix);
+    load_row<BLOCK_X>(prefix_ptr, prefix_stride_m, offs_m, offs_n, input_size_n,
+                      old_prefix);
 #pragma unroll
     for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -446,13 +279,11 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
 #pragma unroll
         for (int j = 0; j < P; ++j) new_prefix[i][k][j] = sum[i][k][j];
   }
-  recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-      new_prefix, prefix_output_ptr, prefix_output_stride_m, offs_m, offs_n,
-      input_size_n);
+  store_row<BLOCK_X>(new_prefix, prefix_output_ptr, prefix_output_stride_m,
+                     offs_m, offs_n, input_size_n);
   if (block_output_ptr != nullptr)
-    recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-        new_prefix, block_output_ptr, block_output_stride_m, offs_m, offs_n,
-        input_size_n);
+    store_row<BLOCK_X>(new_prefix, block_output_ptr, block_output_stride_m,
+                       offs_m, offs_n, input_size_n);
 
   float acc[ROWS][K][P];
 #pragma unroll
@@ -464,10 +295,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
         acc[i][k][j] = static_cast<float>(new_prefix[i][k][j]);
   if (num_blocks != 0) {
     DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-    recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-        norm_weight_ptr, 0, 0, offs_n, input_size_n, norm_weight);
-    recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-        qk_weight_ptr, 0, 0, offs_n, input_size_n, qk_weight);
+    load_row<BLOCK_X>(norm_weight_ptr, 0, 0, offs_n, input_size_n, norm_weight);
+    load_row<BLOCK_X>(qk_weight_ptr, 0, 0, offs_n, input_size_n, qk_weight);
     float w[1][K][P];
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -501,9 +330,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
       DTYPE v[N][ROWS][K][P];
 #pragma unroll
       for (int s = 0; s < BLOCKS; ++s)
-        recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-            blocks_ptr + int64_t{src0 + s} * (blocks_stride_r), blocks_stride_m,
-            offs_m, offs_n, input_size_n, v[s]);
+        load_row<BLOCK_X>(blocks_ptr + int64_t{src0 + s} * (blocks_stride_r),
+                          blocks_stride_m, offs_m, offs_n, input_size_n, v[s]);
       if constexpr (decltype(prefix)::value) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i)
@@ -544,7 +372,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
           sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
-      recv_add_attn_res_rms_norm_copy_block_sum<BLOCK_X, WAVE_SIZE>(sums);
+      block_sum<BLOCK_X, WAVE_SIZE>(sums);
 #pragma unroll
       for (int m = 0; m < ROWS; ++m) {
         float logit[N];
@@ -580,9 +408,9 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
       softmax_step(src0, std::integral_constant<int, TILE_K>{},
                    std::false_type{});
     // The blocks left over, fewer than TILE_K, go with the prefix.
-    recv_add_attn_res_rms_norm_copy_one_below<TILE_K>(
-        num_blocks - full,
-        [&](auto left) { softmax_step(full, left, std::true_type{}); });
+    one_below<TILE_K>(num_blocks - full, [&](auto left) {
+      softmax_step(full, left, std::true_type{});
+    });
     float inv_den[ROWS];
 #pragma unroll
     for (int m = 0; m < ROWS; ++m) inv_den[m] = 1.0f / softmax_denominator[m];
@@ -597,8 +425,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
   DTYPE result[ROWS][K][P];
   if (output_norm_weight_ptr != nullptr) {
     DTYPE output_norm_weight[1][K][P];
-    recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-        output_norm_weight_ptr, 0, 0, offs_n, input_size_n, output_norm_weight);
+    load_row<BLOCK_X>(output_norm_weight_ptr, 0, 0, offs_n, input_size_n,
+                      output_norm_weight);
     // The output's norm: the row's sum of squares (a pack past the row is
     // selected out), every thread's summed, then the row scaled by its
     // inverse RMS times the weight.
@@ -610,7 +438,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
       for (int j = 0; j < P; ++j) ss_k = fmaf(acc[0][k][j], acc[0][k][j], ss_k);
       ss[0][0] += pack_at(k) < input_size_n / P ? ss_k : 0.0f;
     }
-    recv_add_attn_res_rms_norm_copy_block_sum<BLOCK_X, WAVE_SIZE>(ss);
+    block_sum<BLOCK_X, WAVE_SIZE>(ss);
     const float scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -628,8 +456,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
         for (int j = 0; j < P; ++j)
           result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
   }
-  recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-      result, output_ptr, output_stride_m, offs_m, offs_n, input_size_n);
+  store_row<BLOCK_X>(result, output_ptr, output_stride_m, offs_m, offs_n,
+                     input_size_n);
 }
 
 // THE OP'S STEP on a row whose sums are stored in the output. A row the
@@ -638,7 +466,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_in_registers(
 // shared memory), the output's norm over the spans, the output.
 template <int TILE_K, int BLOCK_X, int WAVE_SIZE, int K, int P, bool CHUNKED,
           typename DTYPE>
-DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
+DINLINE void row_stored(
     const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
     int64_t blocks_stride_m, int64_t blocks_stride_r,
     const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
@@ -659,13 +487,12 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
 
     for (int c = 0; c < n_all; c += tile_n) {
       DTYPE d[ROWS][K][P];
-      recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(sum_ptr, sum_stride_m,
-                                                        offs_m, c, n_all, d);
+      load_row<BLOCK_X>(sum_ptr, sum_stride_m, offs_m, c, n_all, d);
       DTYPE new_prefix[ROWS][K][P];
       if (prefix_ptr != nullptr) {
         DTYPE old_prefix[ROWS][K][P];
-        recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-            prefix_ptr, prefix_stride_m, offs_m, c, n_all, old_prefix);
+        load_row<BLOCK_X>(prefix_ptr, prefix_stride_m, offs_m, c, n_all,
+                          old_prefix);
 #pragma unroll
         for (int i = 0; i < ROWS; ++i)
 #pragma unroll
@@ -683,19 +510,17 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
 #pragma unroll
             for (int j = 0; j < P; ++j) new_prefix[i][k][j] = d[i][k][j];
       }
-      recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-          new_prefix, prefix_output_ptr, prefix_output_stride_m, offs_m, c,
-          n_all);
+      store_row<BLOCK_X>(new_prefix, prefix_output_ptr, prefix_output_stride_m,
+                         offs_m, c, n_all);
       if (block_output_ptr != nullptr)
-        recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-            new_prefix, block_output_ptr, block_output_stride_m, offs_m, c,
-            n_all);
+        store_row<BLOCK_X>(new_prefix, block_output_ptr, block_output_stride_m,
+                           offs_m, c, n_all);
     }
 
     const auto source = [&](int src, int c, DTYPE(&v)[ROWS][K][P]) {
       const bool block = src < num_blocks;
       const DTYPE* const source_ptr = block ? blocks_ptr : prefix_output_ptr;
-      recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
+      load_row<BLOCK_X>(
           source_ptr + int64_t{block ? src : 0} * (block ? blocks_stride_r : 0),
           block ? blocks_stride_m : prefix_output_stride_m, offs_m, c, n_all,
           v);
@@ -715,10 +540,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
         for (int q = 0; q < ROWS * 2 * TILE_K; ++q) sums[0][q] = 0.0f;
         for (int c = 0; c < n_all; c += tile_n) {
           DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
-          recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-              norm_weight_ptr, 0, 0, c, n_all, norm_weight);
-          recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-              qk_weight_ptr, 0, 0, c, n_all, qk_weight);
+          load_row<BLOCK_X>(norm_weight_ptr, 0, 0, c, n_all, norm_weight);
+          load_row<BLOCK_X>(qk_weight_ptr, 0, 0, c, n_all, qk_weight);
 #pragma unroll
           for (int s = 0; s < TILE_K; ++s) {
             const int src = src0 + s < sources ? src0 + s : num_blocks;
@@ -744,7 +567,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
               }
           }
         }
-        recv_add_attn_res_rms_norm_copy_block_sum<BLOCK_X, WAVE_SIZE>(sums);
+        block_sum<BLOCK_X, WAVE_SIZE>(sums);
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -818,7 +641,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
           ss[0][0] += pack_at(k, c) < n_all / P ? ss_k : 0.0f;
         }
       }
-      recv_add_attn_res_rms_norm_copy_block_sum<BLOCK_X, WAVE_SIZE>(ss);
+      block_sum<BLOCK_X, WAVE_SIZE>(ss);
       scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
     }
     for (int c = 0; c < n_all; c += tile_n) {
@@ -827,8 +650,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
       DTYPE result[ROWS][K][P];
       if (output_norm_weight_ptr != nullptr) {
         DTYPE output_norm_weight[1][K][P];
-        recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-            output_norm_weight_ptr, 0, 0, c, n_all, output_norm_weight);
+        load_row<BLOCK_X>(output_norm_weight_ptr, 0, 0, c, n_all,
+                          output_norm_weight);
 #pragma unroll
         for (int k = 0; k < K; ++k)
 #pragma unroll
@@ -845,17 +668,14 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
             for (int j = 0; j < P; ++j)
               result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
       }
-      recv_add_attn_res_rms_norm_copy_store_row<BLOCK_X>(
-          result, output_ptr, output_stride_m, offs_m, c, n_all);
+      store_row<BLOCK_X>(result, output_ptr, output_stride_m, offs_m, c, n_all);
     }
     __syncthreads();
 
   } else {
     DTYPE sum[1][K][P];
-    recv_add_attn_res_rms_norm_copy_load_row<BLOCK_X>(
-        sum_ptr, sum_stride_m, offs_m, 0, input_size_n, sum);
-    recv_add_attn_res_rms_norm_copy_row_in_registers<TILE_K, BLOCK_X,
-                                                     WAVE_SIZE>(
+    load_row<BLOCK_X>(sum_ptr, sum_stride_m, offs_m, 0, input_size_n, sum);
+    row_in_registers<TILE_K, BLOCK_X, WAVE_SIZE>(
         sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
         blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
         prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
@@ -872,7 +692,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_row_stored(
 template <int TILE_K, bool CHUNKED, typename DTYPE, int WORLD, int TILE_N,
           int ROW_TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4>
-DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
+DINLINE void simple_push(
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
     int size_m, int size_n, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
     int64_t prefix_stride_n, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -913,7 +733,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    recv_add_attn_res_rms_norm_copy_check_failed();
+    check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -923,8 +743,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    recv_add_attn_res_rms_norm_copy_check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -944,7 +763,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    recv_add_attn_res_rms_norm_copy_check_failed();
+    check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -964,12 +783,11 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      recv_add_attn_res_rms_norm_copy_check_failed();
+      check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        recv_add_attn_res_rms_norm_copy_ptr_array_at(
-            protocol_buffers.counters_ptr_array,
-            protocol_buffers.counters_ptr_array_size, self) +
+        ((CountersTable)protocol_buffers
+             .counters_ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -983,7 +801,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        recv_add_attn_res_rms_norm_copy_check_failed();
+        check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -995,11 +813,53 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
       if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
           waited <= protocol_buffers.timeout_ticks)
         continue;
-      if (!aborted && !here)
-        recv_add_attn_res_rms_norm_copy_give_up(
-            status_ptr, status_stride_field, protocol_buffers.status_size_field,
-            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
-            waited);
+      if (!aborted && !here) {
+        // THE WAIT GIVEN UP: the first to give up says where in the status
+        // region, then the wave stops.
+        uint32_t none = static_cast<uint32_t>(FaultState::none);
+        if (__scoped_atomic_compare_exchange_n(
+                &status_ptr[static_cast<int64_t>(StatusField::state) *
+                            status_stride_field],
+                &none, static_cast<uint32_t>(FaultState::writing), false,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+          status_ptr[static_cast<int64_t>(StatusField::where) *
+                     status_stride_field] =
+              static_cast<uint32_t>(Where::peer_barrier);
+          status_ptr[static_cast<int64_t>(StatusField::rank) *
+                     status_stride_field] = static_cast<uint32_t>(self);
+          status_ptr[static_cast<int64_t>(StatusField::block) *
+                     status_stride_field] = blockIdx.x;
+          status_ptr[static_cast<int64_t>(StatusField::peer) *
+                     status_stride_field] = static_cast<uint32_t>(tid);
+          status_ptr[static_cast<int64_t>(StatusField::count) *
+                     status_stride_field] = seen;
+          status_ptr[static_cast<int64_t>(StatusField::want) *
+                     status_stride_field] = next;
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
+                     status_stride_field] = static_cast<uint32_t>(waited);
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
+                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
+          __scoped_atomic_store_n(
+              &status_ptr[static_cast<int64_t>(StatusField::state) *
+                          status_stride_field],
+              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
+              __MEMORY_SCOPE_SYSTEM);
+        }
+        // A checked build says what it waited for, a line a wave, and its
+        // launch finishes; a normal build stops.
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
+          printf(
+              "hip_custom_communicator give_up: where %u rank %d block %u "
+              "thread "
+              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
+              static_cast<uint32_t>(Where::peer_barrier), self, blockIdx.x,
+              threadIdx.x, threadIdx.y,
+              static_cast<uint32_t>(static_cast<uint32_t>(tid)),
+              static_cast<uint32_t>(seen), static_cast<uint32_t>(next),
+              static_cast<unsigned long long>(waited));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
+        __builtin_trap();
+      }
       __builtin_amdgcn_endpgm();
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -1019,9 +879,8 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
           __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
                   protocol_buffers.inbox_ptr_array_size == 1
               ? protocol_buffers.inbox_ptr_array[0]
-              : recv_add_attn_res_rms_norm_copy_ptr_array_at(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, self)) +
+              : ((InboxTable)protocol_buffers
+                     .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
@@ -1030,15 +889,15 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   const int64_t slot = int64_t{w} * stride_slot;
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4 ? recv_add_attn_res_rms_norm_copy_int4_scales_offset(
-                          int64_t{protocol_buffers.inbox_size_slot} *
-                              protocol_buffers.inbox_size_m,
-                          protocol_buffers.inbox_size_n)
+      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox_size_slot} *
+                         protocol_buffers.inbox_size_m) *
+                            (protocol_buffers.inbox_size_n) / 2 +
+                        kInt4ScalesAlign - 1) /
+                       kInt4ScalesAlign * kInt4ScalesAlign)
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      recv_add_attn_res_rms_norm_copy_check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -1046,13 +905,42 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       uint32_t words[kInt4GroupPacks][2];
-      recv_add_attn_res_rms_norm_copy_int4_get<TAIL>(
-          inbox, slot + int64_t{k} * stride_m, scales_offset, tid % kLanes,
-          max(end_w - lo, kInt4Group), words);
+      {
+        // THE INT4 GROUP READ from the inbox row: its words among the row's
+        // values, its scale among the row's scales. A lane past the row's
+        // groups reads the last; TAIL: a word past the row's end is zero.
+        const char* const group_region = inbox;
+        const int64_t group_row = slot + int64_t{k} * stride_m;
+        const int group_cols = max(end_w - lo, kInt4Group);
+        const int group_at =
+            TAIL ? min(tid % kLanes,
+                       (group_cols + kInt4Group - 1) / kInt4Group - 1)
+                 : min(tid % kLanes, group_cols / kInt4Group - 1);
+        uint32_t value_at = static_cast<uint32_t>(group_at) * 16;
+        uint32_t scale_at = static_cast<uint32_t>(group_at) * kInt4ScaleBytes;
+        asm volatile("" : "+v"(value_at));
+        asm volatile("" : "+v"(scale_at));
+        const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) - 1 -
+                              group_at * kInt4GroupPacks;
+        const u32x4 packed =
+            *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
+                                       group_region) +
+                                   group_row / 2 + value_at);
+        const uint32_t scale_bits = __builtin_bit_cast(
+            uint16_t,
+            *(const global_f16*)(group_region + scales_offset +
+                                 group_row / kInt4Group * kInt4ScaleBytes +
+                                 scale_at));
+#pragma unroll
+        for (int word = 0; word < kInt4GroupPacks; ++word) {
+          (words)[word][0] =
+              TAIL && word > last_word ? kInt4ZeroWord : packed[word];
+          (words)[word][1] = scale_bits;
+        }
+      }
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p)
-        recv_add_attn_res_rms_norm_copy_dequantize_pack(words[p], out[0][p]);
+      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
       {
         // This thread's group of the piece (kInt4GroupPacks packs), written
         // where part w lies in the tensor, row-major. A group past the part's
@@ -1062,8 +950,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
         const int64_t first = int64_t{offset} + int64_t{w} * slice;
         const int g = lo / kInt4Group + tid % kLanes;
         const int groups =
-            TAIL ? static_cast<int>(
-                       recv_add_attn_res_rms_norm_copy_int4_groups(end_w))
+            TAIL ? static_cast<int>(((end_w) + kInt4Group - 1) / kInt4Group)
                  : end_w / kInt4Group;
         if (g < groups) {
           [[maybe_unused]] uint32_t byte =
@@ -1162,13 +1049,13 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = offset / size_n; row < (offset + count) / size_n; ++row)
-    recv_add_attn_res_rms_norm_copy_row_stored<
-        TILE_K, BLOCK_X, WAVE_SIZE, kRowPacks, kRowPackElems, CHUNKED, DTYPE>(
-        prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
-        blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
-        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
-        block_output_ptr, block_output_stride_m, size_m, size_n, row,
-        num_blocks, eps, output_eps);
+    row_stored<TILE_K, BLOCK_X, WAVE_SIZE, kRowPacks, kRowPackElems, CHUNKED,
+               DTYPE>(prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+                      blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
+                      output_norm_weight_ptr, prefix_output_ptr,
+                      prefix_output_stride_m, output_ptr, output_stride_m,
+                      block_output_ptr, block_output_stride_m, size_m, size_n,
+                      row, num_blocks, eps, output_eps);
   (void)prefix_stride_n;
   (void)blocks_stride_n;
   (void)norm_weight_stride_n;
@@ -1186,7 +1073,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_push(
 template <int TILE_K, bool CHUNKED, typename DTYPE, int WORLD, int TILE_N,
           int ROW_TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool QUANTIZE_INT4>
-DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
+DINLINE void simple_pull(
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
     int size_m, int size_n, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
     int64_t prefix_stride_n, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -1227,7 +1114,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    recv_add_attn_res_rms_norm_copy_check_failed();
+    check_failed();
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
@@ -1237,8 +1124,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   const int per_phase = protocol_buffers.inbox_size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    recv_add_attn_res_rms_norm_copy_check_failed();
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase) check_failed();
 
   // The phase's wait: every peer's post of the phase before (its tail from
   // this block's peer, in this rank's counters, COUNTERS), then the step
@@ -1258,7 +1144,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
        protocol_buffers.steps_size_wave != kStepWaves))
-    recv_add_attn_res_rms_norm_copy_check_failed();
+    check_failed();
   uint32_t* const block_steps =
       protocol_buffers.steps_ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
@@ -1278,12 +1164,11 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
         (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
          tid >= protocol_buffers.counters_size_peer))
-      recv_add_attn_res_rms_norm_copy_check_failed();
+      check_failed();
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        recv_add_attn_res_rms_norm_copy_ptr_array_at(
-            protocol_buffers.counters_ptr_array,
-            protocol_buffers.counters_ptr_array_size, self) +
+        ((CountersTable)protocol_buffers
+             .counters_ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
         static_cast<int64_t>(Counter::tail) *
             protocol_buffers.counters_stride_kind +
         int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
@@ -1297,7 +1182,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
           __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       const bool here = seen == next || seen == after;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        recv_add_attn_res_rms_norm_copy_check_failed();
+        check_failed();
       if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
       if ((n & 255u) != 0) continue;
       const uint64_t waited = wall_clock64() - t0;
@@ -1309,11 +1194,53 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
       if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
           waited <= protocol_buffers.timeout_ticks)
         continue;
-      if (!aborted && !here)
-        recv_add_attn_res_rms_norm_copy_give_up(
-            status_ptr, status_stride_field, protocol_buffers.status_size_field,
-            Where::peer_barrier, self, static_cast<uint32_t>(tid), seen, next,
-            waited);
+      if (!aborted && !here) {
+        // THE WAIT GIVEN UP: the first to give up says where in the status
+        // region, then the wave stops.
+        uint32_t none = static_cast<uint32_t>(FaultState::none);
+        if (__scoped_atomic_compare_exchange_n(
+                &status_ptr[static_cast<int64_t>(StatusField::state) *
+                            status_stride_field],
+                &none, static_cast<uint32_t>(FaultState::writing), false,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+          status_ptr[static_cast<int64_t>(StatusField::where) *
+                     status_stride_field] =
+              static_cast<uint32_t>(Where::peer_barrier);
+          status_ptr[static_cast<int64_t>(StatusField::rank) *
+                     status_stride_field] = static_cast<uint32_t>(self);
+          status_ptr[static_cast<int64_t>(StatusField::block) *
+                     status_stride_field] = blockIdx.x;
+          status_ptr[static_cast<int64_t>(StatusField::peer) *
+                     status_stride_field] = static_cast<uint32_t>(tid);
+          status_ptr[static_cast<int64_t>(StatusField::count) *
+                     status_stride_field] = seen;
+          status_ptr[static_cast<int64_t>(StatusField::want) *
+                     status_stride_field] = next;
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
+                     status_stride_field] = static_cast<uint32_t>(waited);
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
+                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
+          __scoped_atomic_store_n(
+              &status_ptr[static_cast<int64_t>(StatusField::state) *
+                          status_stride_field],
+              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
+              __MEMORY_SCOPE_SYSTEM);
+        }
+        // A checked build says what it waited for, a line a wave, and its
+        // launch finishes; a normal build stops.
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
+          printf(
+              "hip_custom_communicator give_up: where %u rank %d block %u "
+              "thread "
+              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
+              static_cast<uint32_t>(Where::peer_barrier), self, blockIdx.x,
+              threadIdx.x, threadIdx.y,
+              static_cast<uint32_t>(static_cast<uint32_t>(tid)),
+              static_cast<uint32_t>(seen), static_cast<uint32_t>(next),
+              static_cast<unsigned long long>(waited));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
+        __builtin_trap();
+      }
       __builtin_amdgcn_endpgm();
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -1330,18 +1257,32 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
       int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
           protocol_buffers.inbox_stride_bank;
+  // Rank w's entry of the table, each lane its own: every entry is read as
+  // a scalar and a lane keeps its rank's.
+  uint64_t inbox_of_lane = 0;
+#pragma unroll
+  for (int entry = 0; entry < WORLD; ++entry) {
+    const uint64_t address = reinterpret_cast<uint64_t>(
+        ((InboxTable)protocol_buffers.inbox_ptr_array)[entry]);
+    const uint64_t scalar =
+        (uint64_t{__builtin_amdgcn_readfirstlane(
+             static_cast<uint32_t>(address >> 32))}
+         << 32) |
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+    inbox_of_lane = entry == 0 || w == entry ? scalar : inbox_of_lane;
+  }
   const char* const inbox =
       static_cast<const char*>(
           __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
                   protocol_buffers.inbox_ptr_array_size == 1
               ? protocol_buffers.inbox_ptr_array[0]
           : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? recv_add_attn_res_rms_norm_copy_ptr_array_at(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, first_rank)
-              : recv_add_attn_res_rms_norm_copy_lane_ptr_array_at<void, WORLD>(
-                    protocol_buffers.inbox_ptr_array,
-                    protocol_buffers.inbox_ptr_array_size, w)) +
+              ? ((InboxTable)protocol_buffers
+                     .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(
+                    first_rank)]
+              : reinterpret_cast<char*>(
+                    (char*)reinterpret_cast<__attribute__((
+                        address_space(1))) char*>(inbox_of_lane))) +
       region;
   const int rows_a_chunk = protocol_buffers.inbox_size_m;
   const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
@@ -1350,15 +1291,15 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   const int64_t slot = int64_t{w} * stride_slot;
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4 ? recv_add_attn_res_rms_norm_copy_int4_scales_offset(
-                          int64_t{protocol_buffers.inbox_size_slot} *
-                              protocol_buffers.inbox_size_m,
-                          protocol_buffers.inbox_size_n)
+      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox_size_slot} *
+                         protocol_buffers.inbox_size_m) *
+                            (protocol_buffers.inbox_size_n) / 2 +
+                        kInt4ScalesAlign - 1) /
+                       kInt4ScalesAlign * kInt4ScalesAlign)
                     : 0;
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
-      recv_add_attn_res_rms_norm_copy_check_failed();
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk) check_failed();
     [[maybe_unused]] const int row = 0;
     const int lo = tile * kTileN;
     const int end_w = min(share_w, lo + kTileN);
@@ -1366,13 +1307,42 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       uint32_t words[kInt4GroupPacks][2];
-      recv_add_attn_res_rms_norm_copy_int4_get<TAIL>(
-          inbox, slot + int64_t{k} * stride_m, scales_offset, tid % kLanes,
-          max(end_w - lo, kInt4Group), words);
+      {
+        // THE INT4 GROUP READ from the inbox row: its words among the row's
+        // values, its scale among the row's scales. A lane past the row's
+        // groups reads the last; TAIL: a word past the row's end is zero.
+        const char* const group_region = inbox;
+        const int64_t group_row = slot + int64_t{k} * stride_m;
+        const int group_cols = max(end_w - lo, kInt4Group);
+        const int group_at =
+            TAIL ? min(tid % kLanes,
+                       (group_cols + kInt4Group - 1) / kInt4Group - 1)
+                 : min(tid % kLanes, group_cols / kInt4Group - 1);
+        uint32_t value_at = static_cast<uint32_t>(group_at) * 16;
+        uint32_t scale_at = static_cast<uint32_t>(group_at) * kInt4ScaleBytes;
+        asm volatile("" : "+v"(value_at));
+        asm volatile("" : "+v"(scale_at));
+        const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) - 1 -
+                              group_at * kInt4GroupPacks;
+        const u32x4 packed =
+            *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
+                                       group_region) +
+                                   group_row / 2 + value_at);
+        const uint32_t scale_bits = __builtin_bit_cast(
+            uint16_t,
+            *(const global_f16*)(group_region + scales_offset +
+                                 group_row / kInt4Group * kInt4ScaleBytes +
+                                 scale_at));
+#pragma unroll
+        for (int word = 0; word < kInt4GroupPacks; ++word) {
+          (words)[word][0] =
+              TAIL && word > last_word ? kInt4ZeroWord : packed[word];
+          (words)[word][1] = scale_bits;
+        }
+      }
       DTYPE out[1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-      for (int p = 0; p < kInt4GroupPacks; ++p)
-        recv_add_attn_res_rms_norm_copy_dequantize_pack(words[p], out[0][p]);
+      for (int p = 0; p < kInt4GroupPacks; ++p) dequantize(words[p], out[0][p]);
       {
         // This thread's group of the piece (kInt4GroupPacks packs), written
         // where part w lies in the tensor, row-major. A group past the part's
@@ -1382,8 +1352,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
         const int64_t first = int64_t{offset} + int64_t{w} * slice;
         const int g = lo / kInt4Group + tid % kLanes;
         const int groups =
-            TAIL ? static_cast<int>(
-                       recv_add_attn_res_rms_norm_copy_int4_groups(end_w))
+            TAIL ? static_cast<int>(((end_w) + kInt4Group - 1) / kInt4Group)
                  : end_w / kInt4Group;
         if (g < groups) {
           [[maybe_unused]] uint32_t byte =
@@ -1482,13 +1451,13 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = offset / size_n; row < (offset + count) / size_n; ++row)
-    recv_add_attn_res_rms_norm_copy_row_stored<
-        TILE_K, BLOCK_X, WAVE_SIZE, kRowPacks, kRowPackElems, CHUNKED, DTYPE>(
-        prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
-        blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
-        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
-        block_output_ptr, block_output_stride_m, size_m, size_n, row,
-        num_blocks, eps, output_eps);
+    row_stored<TILE_K, BLOCK_X, WAVE_SIZE, kRowPacks, kRowPackElems, CHUNKED,
+               DTYPE>(prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+                      blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
+                      output_norm_weight_ptr, prefix_output_ptr,
+                      prefix_output_stride_m, output_ptr, output_stride_m,
+                      block_output_ptr, block_output_stride_m, size_m, size_n,
+                      row, num_blocks, eps, output_eps);
   (void)prefix_stride_n;
   (void)blocks_stride_n;
   (void)norm_weight_stride_n;
@@ -1498,7 +1467,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy_simple_pull(
   (void)block_output_stride_n;
 }
 
-}  // namespace internal
+}  // namespace internal::recv_add_attn_res_rms_norm_copy
 
 // TILE_N: the elements a group of threads moves a trip (a piece of a part).
 // ROW_TILE_N: the elements of a row the block's registers hold, the op's
@@ -1524,7 +1493,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused AttnRes is simple_push's or simple_pull's");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_add_attn_res_rms_norm_copy_simple_push<
+    internal::recv_add_attn_res_rms_norm_copy::simple_push<
         TILE_K, CHUNKED, DTYPE, WORLD, TILE_N, ROW_TILE_N, BLOCK_X, BLOCK_Y,
         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
@@ -1536,7 +1505,7 @@ DINLINE void recv_add_attn_res_rms_norm_copy(
         block_output_stride_m, block_output_stride_n, num_blocks, eps,
         output_eps, protocol_buffers, offset, count);
   else
-    internal::recv_add_attn_res_rms_norm_copy_simple_pull<
+    internal::recv_add_attn_res_rms_norm_copy::simple_pull<
         TILE_K, CHUNKED, DTYPE, WORLD, TILE_N, ROW_TILE_N, BLOCK_X, BLOCK_Y,
         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
