@@ -25,7 +25,7 @@ namespace internal {
 // rank's slot, in the next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool QUANTIZE_INT4>
+          bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                                           ProtocolBuffers& protocol_buffers,
                                           int offset, int count) {
@@ -187,6 +187,24 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
                     protocol_buffers.inbox_ptr_array,
                     protocol_buffers.inbox_ptr_array_size, w)) +
       to_region;
+  // ZERO_COPY: writer w's part is read from its registered input, where it
+  // is, a writer a lane group.
+  [[maybe_unused]] const DTYPE* source = nullptr;
+  if constexpr (ZERO_COPY) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (protocol_buffers.inputs_ptr_array == nullptr ||
+         protocol_buffers.inputs_ptr_array_size != WORLD ||
+         protocol_buffers.inputs_stride_n != 1 ||
+         protocol_buffers.inputs_size_n % kPackElems != 0 ||
+         (CONTIGUOUS && protocol_buffers.inputs_stride_m !=
+                            int64_t{protocol_buffers.inputs_size_n} *
+                                protocol_buffers.inputs_stride_n)))
+      internal::check_failed();
+    // Writer w's input, a writer a lane group.
+    source = lane_ptr_array_at<const DTYPE, WORLD>(
+        protocol_buffers.inputs_ptr_array,
+        protocol_buffers.inputs_ptr_array_size, w);
+  }
   // Read at writer w's slot; sent at this rank's.
   const int64_t from_slot = int64_t{w} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -264,24 +282,61 @@ DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
         DTYPE got[1][kPacks][kPackElems];
-        // A pack past the tile reads the tile's last: it goes nowhere.
-        const DTYPE* const from =
-            reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+        if constexpr (ZERO_COPY) {
+          // A pack past the tile or the input reads the last pack of both,
+          // which is the input's: those values go nowhere. Counted from `place`
+          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
+          const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
+          const int64_t left = int64_t{protocol_buffers.inputs_size_m} *
+                                   protocol_buffers.inputs_size_n -
+                               place;
+          const int last =
+              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
+                               kPackElems) -
+              1;
 #pragma unroll
-        for (int p = 0; p < kPacks; ++p) {
-          const int n = tid % kLanes + p * kLanes;
-          const int col =
-              n < read_me / kPackElems ? n : read_me / kPackElems - 1;
-          uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-          asm volatile("" : "+v"(offset));
-          const W raw =
-              *(const __attribute__((address_space(1)))
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = source + e;
+            } else {
+              const int64_t row =
+                  e < (int64_t{1} << 31)
+                      ? int64_t{static_cast<uint32_t>(e) /
+                                static_cast<uint32_t>(
+                                    protocol_buffers.inputs_size_n)}
+                      : e / protocol_buffers.inputs_size_n;
+              at = source + row * protocol_buffers.inputs_stride_m +
+                   (e - row * protocol_buffers.inputs_size_n) *
+                       protocol_buffers.inputs_stride_n;
+            }
+            const W raw = *(const __attribute__((address_space(1))) W*)(at);
+            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        } else {
+          // A pack past the tile reads the tile's last: it goes nowhere.
+          const DTYPE* const from =
+              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int col =
+                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
+            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(offset));
+            const W raw = *(
+                const __attribute__((address_space(1)))
                 W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
                     offset);
-          __builtin_memcpy(got[0][p], &raw, sizeof(V));
+            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
         }
-        asm volatile("" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
         DTYPE sum[1][kPacks][kPackElems];
         reduce<WORLD, BLOCK_X, WAVE_SIZE, ReduceAxis::m_all>(got[0], sum[0]);
         // The same sum from every lane group.
@@ -717,14 +772,15 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "a two-shot phase is simple_push's or simple_pull's (ll's and lamport's "
       "come with the one-shot's)");
-  static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_pull,
-                "ZERO_COPY is simple_pull's");
+  static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_push ||
+                    PROTOCOL == Protocol::simple_pull,
+                "ZERO_COPY is a Simple protocol's");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "a ZERO_COPY tile is read as written: exact");
   if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X,
-                                           BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                                           CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+    internal::recv_reduce_send_simple_push<
+        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers, offset, count);
   else
     internal::recv_reduce_send_simple_pull<

@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
                int64_t output_stride_n, int output_size_m, int output_size_n,
                ProtocolBuffers protocol_buffers) {
   // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
-  // two-shot's reduce-scatter's source; a one-shot would need a sync before it
+  // two-shot's reduce-scatter's source; a one-shot would need a wait before it
   // returns, so it has none yet.
   static_assert(!ZERO_COPY || ALGORITHM == AllReduceAlgorithm::two_shot,
                 "zero-copy is the two-shot's");

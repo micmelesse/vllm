@@ -186,9 +186,6 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   constexpr int kTileN =
       QUANTIZE_INT4 ? BLOCK_X / WORLD * kInt4Group
                     : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
-  // The registered input is read in place by simple_pull's primitives only;
-  // simple_push copies its parts into the inbox.
-  constexpr bool kZeroCopy = ZERO_COPY && PROTOCOL == Protocol::simple_pull;
   const int m = input_size_m, n = input_size_n;
   // THE CHUNKING. The block takes a band of whole rows, block b the b-th, so
   // a row's residual and norms are its block's.
@@ -208,11 +205,11 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, false, TAIL, kZeroCopy>(
+         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, kZeroCopy>(
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         m, n, protocol_buffers, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
               WAVE_SIZE, PACK_BYTES, false, TAIL>(
@@ -261,8 +258,8 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, ProtocolBuffers protocol_buffers,
         int num_blocks, float eps, float output_eps) {
-  // Every stage's sends and recvs meet at a sync between them (sync.cuh),
-  // which a Simple protocol needs: simple_push or simple_pull.
+  // The ranks meet inside the primitives (primitives/), which wait and post
+  // as a Simple protocol does: simple_push or simple_pull.
   static_assert(
       PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
       "the fused add_attn_res_rms_norm is simple_push or simple_pull");

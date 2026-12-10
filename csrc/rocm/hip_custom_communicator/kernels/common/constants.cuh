@@ -25,8 +25,8 @@ constexpr uint16_t kLamportEmpty = 0xffff;
 // waves the launch's block does not have, so every slot of a block holds the
 // block's step when a launch ends, whatever the next launch's block size. The
 // Simple protocols' step is a phase's, held in a register (ProtocolBuffers'
-// step): each wave reads its slot at the launch's first send, recv or sync,
-// and each sync advances the register and has wave 0 write the block's step
+// step): each wave reads its slot at the launch's first primitive,
+// and each wait advances the register and has wave 0 write the block's step
 // to all of the block's slots, a lane a slot (one writer, so no older step
 // lands last). A leaf takes the step as a Connection (types.cuh), its first
 // word.
