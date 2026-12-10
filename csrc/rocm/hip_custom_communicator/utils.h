@@ -14,6 +14,20 @@
 
 namespace hip_custom_communicator::internal {
 
+// AN INT4 PAYLOAD'S SIZES, the host's own: its groups, where its scales start
+// after its values, and its bytes. The primitives that read or write a
+// payload compute the same from the same constants.
+constexpr int64_t int4_groups(int64_t n) {
+  return (n + kInt4Group - 1) / kInt4Group;
+}
+constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
+  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
+         kInt4ScalesAlign;
+}
+constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
+  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
+}
+
 template <typename ERROR>
 std::optional<int64_t> error_code(ERROR error) {
   return static_cast<int64_t>(error);
