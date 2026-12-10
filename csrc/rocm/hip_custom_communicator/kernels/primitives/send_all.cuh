@@ -5,6 +5,7 @@
 // wait, where the chunk's pieces are, the pieces moved, the post. The public
 // function only picks the protocol's.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -16,29 +17,11 @@ namespace hip_custom_communicator {
 
 namespace internal::send_all {
 
-// A checked build's failed check reported: one line saying where (the file
-// and line of the check, the block and thread), from the wave's first active
-// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
-// says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up, and the results the wave did not write fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
-    const char* file, int line) {
-  const uint64_t active = __builtin_amdgcn_read_exec();
-  const uint32_t lane =
-      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
-  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
-    printf(
-        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
-        "%u)\n",
-        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
-  __builtin_amdgcn_endpgm();
-}
-
 // INT4 encode, this file's own (a pack a thread, its group the packs of four
 // lanes): each pack to a word of 8 values, 4 bits a value, and the group's fp16
 // scale.
 template <typename T, int P>
-DINLINE void quantize(const T (&input)[1][P], uint32_t (&encoded)[1][2]) {
+DINLINE void quantize_pack(const T (&input)[1][P], uint32_t (&encoded)[1][2]) {
   static_assert(P * 4 == 32, "a pack is one word of 8 values");
   float x[1][P];
   // The group's value of greatest magnitude, sign kept.
@@ -161,8 +144,9 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p)
-        quantize(reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
-                 reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
+        quantize_pack(
+            reinterpret_cast<const DTYPE(&)[1][kPackElems]>(mine[i][p]),
+            reinterpret_cast<uint32_t (&)[1][2]>(payload[i][p]));
   }
 
   // This rank's slot in each receiver's inbox.

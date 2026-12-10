@@ -5,6 +5,7 @@
 // protocol: the wait, where the chunk's pieces are, the pieces moved, the post.
 // The public function only picks the protocol's.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -16,96 +17,11 @@ namespace hip_custom_communicator {
 
 namespace internal::recv_copy {
 
-// A checked build's failed check reported: one line saying where (the file
-// and line of the check, the block and thread), from the wave's first active
-// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
-// says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up, and the results the wave did not write fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
-    const char* file, int line) {
-  const uint64_t active = __builtin_amdgcn_read_exec();
-  const uint32_t lane =
-      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
-  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
-    printf(
-        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
-        "%u)\n",
-        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
-  __builtin_amdgcn_endpgm();
-}
-
 // AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
 // its scale at scales_offset + (at / kInt4Group + g) scales.
-
-// INT4 decode, this file's own: a word of 8 values and its group's fp16 scale
-// to a pack.
-template <typename U, int P>
-DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
-  const uint32_t word = encoded[0];
-  const float scale = static_cast<float>(
-      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
-    report_error(__FILE__, __LINE__);
-  static_assert(P == 8, "a word is 8 values");
-  static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
-                "fp32 terms or a 16-bit dtype");
-  const float scale16 = scale * 0.0625f;
-
-  const float bias = scale * -(1024.0f - kInt4Lowest);
-  const float bias16 = scale * -(64.0f - kInt4Lowest);
-  float term[P];
-  uint32_t p0, p1, p2, p3;
-  // 0x6400 is 1024 in fp16. OR-ing a nibble into it gives 1024 + q exactly.
-  asm volatile(
-      "v_and_or_b32 %[p0], %[w], %[m0], %[magic]\n\t"
-      "v_and_or_b32 %[p1], %[w], %[m1], %[magic]\n\t"
-      "v_lshrrev_b32 %[p2], 8, %[w]\n\t"
-      "v_and_or_b32 %[p3], %[p2], %[m1], %[magic]\n\t"
-      "v_and_or_b32 %[p2], %[p2], %[m0], %[magic]\n\t"
-      "v_fma_mix_f32 %[t0], %[p0], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t1], %[p0], %[s], %[b] op_sel:[1,0,0] "
-      "op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t2], %[p1], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t3], %[p1], %[s16], %[b16] op_sel:[1,0,0] "
-      "op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t4], %[p2], %[s], %[b] op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t5], %[p2], %[s], %[b] op_sel:[1,0,0] "
-      "op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t6], %[p3], %[s16], %[b16] op_sel_hi:[1,0,0]\n\t"
-      "v_fma_mix_f32 %[t7], %[p3], %[s16], %[b16] op_sel:[1,0,0] "
-      "op_sel_hi:[1,0,0]"
-      : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
-        [t0] "=&v"(term[0]), [t1] "=&v"(term[1]), [t2] "=&v"(term[2]),
-        [t3] "=&v"(term[3]), [t4] "=&v"(term[4]), [t5] "=&v"(term[5]),
-        [t6] "=&v"(term[6]), [t7] "=&v"(term[7])
-      : [w] "v"(word), [m0] "s"(0x000F000Fu), [m1] "s"(0x00F000F0u),
-        [magic] "v"(0x64006400u), [s] "v"(scale), [b] "v"(bias),
-        [s16] "v"(scale16), [b16] "v"(bias16));
-  if constexpr (std::is_same_v<U, float>) {
-#pragma unroll
-    for (int j = 0; j < P; ++j) output[j] = term[j];
-  } else {
-    u32x4 packed;
-#pragma unroll
-    for (int w = 0; w < P / 2; ++w) {
-      const float a = term[2 * w], b = term[2 * w + 1];
-      if constexpr (kBf16<U>)
-        packed[w] = __builtin_bit_cast(
-            uint32_t, __builtin_convertvector(f32x2{a, b}, bf16x2));
-      else
-        packed[w] = static_cast<uint32_t>(
-                        __builtin_bit_cast(uint16_t, static_cast<U>(a))) |
-                    static_cast<uint32_t>(
-                        __builtin_bit_cast(uint16_t, static_cast<U>(b)))
-                        << 16;
-    }
-    __builtin_memcpy(output, &packed, sizeof(packed));
-  }
-}
 
 // A simple_push two-shot recv (the all-gather's): the phase's wait, then
 // each of the phase's tiles of slice w, read from this rank's inbox at writer

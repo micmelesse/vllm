@@ -7,6 +7,7 @@
 // One function a protocol (namespace internal); the public function only picks
 // the protocol's.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -17,24 +18,6 @@
 namespace hip_custom_communicator {
 
 namespace internal::recv_reduce_add_rms_norm_copy {
-
-// A checked build's failed check reported: one line saying where (the file
-// and line of the check, the block and thread), from the wave's first active
-// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
-// says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up, and the results the wave did not write fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
-    const char* file, int line) {
-  const uint64_t active = __builtin_amdgcn_read_exec();
-  const uint32_t lane =
-      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
-  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
-    printf(
-        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
-        "%u)\n",
-        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
-  __builtin_amdgcn_endpgm();
-}
 
 // AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each

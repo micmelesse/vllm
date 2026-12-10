@@ -6,6 +6,7 @@
 // straight through (where the pieces go, the pieces moved, the post), and the
 // public function, which only picks the protocol's leaf.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -16,78 +17,6 @@
 namespace hip_custom_communicator {
 
 namespace internal::send {
-// A checked build's failed check reported: one line saying where (the file
-// and line of the check, the block and thread), from the wave's first active
-// lane, then the wave ends. A trap halts the GPU on some machines (a hang that
-// says nothing); this way the launch finishes, a peer waiting on this rank
-// gives up, and the results the wave did not write fail the caller's test.
-[[noreturn]] inline __device__ __attribute__((noinline)) void report_error(
-    const char* file, int line) {
-  const uint64_t active = __builtin_amdgcn_read_exec();
-  const uint32_t lane =
-      __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
-  if (lane == static_cast<uint32_t>(__builtin_ctzll(active)))
-    printf(
-        "hip_custom_communicator check failed: %s:%d block %u thread (%u, "
-        "%u)\n",
-        file, line, blockIdx.x, threadIdx.x, threadIdx.y);
-  __builtin_amdgcn_endpgm();
-}
-
-// INT4 encode (a group of kInt4GroupPacks packs a thread):
-// each pack to a word of 8 values, 4 bits a value, and the group's fp16 scale.
-template <typename T, int P>
-DINLINE void quantize(const T (&input)[kInt4GroupPacks][P],
-                      uint32_t (&encoded)[kInt4GroupPacks][2]) {
-  static_assert(P * 4 == 32, "a pack is one word of 8 values");
-  float x[kInt4GroupPacks][P];
-  // The group's value of greatest magnitude, sign kept.
-  uint32_t key = 0;
-#pragma unroll
-  for (int k = 0; k < kInt4GroupPacks; ++k)
-#pragma unroll
-    for (int j = 0; j < P; ++j) {
-      x[k][j] = static_cast<float>(input[k][j]);
-      const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
-      key = max(key, (bits << 1) | (bits >> 31));
-    }
-  const float extreme = __builtin_bit_cast(float, (key >> 1) | (key << 31));
-  // The signed extreme lands on the lowest level, so it is never clipped.
-  const float scale = static_cast<float>(static_cast<__fp16>(
-      fminf(fmaxf(extreme * (1.0f / kInt4Lowest), -65504.0f), 65504.0f)));
-  const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
-  const uint32_t scale_bits =
-      __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
-  constexpr float kLowest = 12582912.0f;
-  constexpr float kBias = -kInt4Lowest;
-  constexpr float kLevels = kInt4Highest - kInt4Lowest;
-#pragma unroll
-  for (int k = 0; k < kInt4GroupPacks; ++k) {
-    uint32_t q[P];
-#pragma unroll
-    for (int p = 0; p < P / 2; ++p) {
-#pragma clang fp contract(off)
-      const f32x2 y = f32x2{x[k][2 * p], x[k][2 * p + 1]} * f32x2{inv, inv} +
-                      f32x2{kLowest + kBias, kLowest + kBias};
-#pragma unroll
-      for (int e = 0; e < 2; ++e)
-        q[2 * p + e] = __builtin_bit_cast(
-            uint32_t,
-            __builtin_amdgcn_fmed3f(y[e], kLowest, kLowest + kLevels));
-    }
-    // Two values a byte, then the bytes into the word.
-    uint32_t even_low, even_high, odd_low, odd_high;
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_low) : "v"(q[2]), "v"(q[0]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_high) : "v"(q[6]), "v"(q[4]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_low) : "v"(q[3]), "v"(q[1]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_high) : "v"(q[7]), "v"(q[5]));
-    encoded[k][0] = __builtin_amdgcn_perm(
-        __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
-        __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u), 0x05040100u);
-    encoded[k][1] = scale_bits;
-  }
-}
-
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
 // tiles, loaded from the input at slice w's place, into receiver w's inbox at
 // this rank's slot, at the rows of the block's k-th tile of the phase, in the
