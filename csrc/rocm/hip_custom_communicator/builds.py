@@ -40,6 +40,13 @@ KERNELS = (
     "all_reduce_add_rms_norm",
     "all_reduce_add_attn_res_rms_norm",
 )
+# Each kernel's table of instances, by the name its host file reads: shared
+# in the host's constants, or the file's own.
+TABLE_NAMES = {
+    "all_reduce": "kAllReduceInstances",
+    "all_reduce_add_rms_norm": "kInstances",
+    "all_reduce_add_attn_res_rms_norm": "kInstances",
+}
 TEMPLATE_ARGS = {
     "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
     "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
@@ -292,7 +299,7 @@ def write(path: Path, text: str) -> None:
 
 
 def emit(generated: list[Generated], out: Path) -> None:
-    out_dir = out.parent
+    out_dir = out
     rows: dict[str, list[Instance]] = {}
     held: dict[str, str] = {}
     files: list[tuple[Build, list[Instance]]] = []
@@ -310,62 +317,63 @@ def emit(generated: list[Generated], out: Path) -> None:
             if asdict(g.build) not in manifest.setdefault(name, []):
                 manifest[name].append(asdict(g.build))
 
-    tables = [
-        GENERATED,
-        "// Each kernel's instance table, a row for every compiled instance.",
-        (
-            f"static_assert(types::kPackBytes == {PACK_BYTES}, "
-            "\"builds.py's widest pack is not the host's\");"
-        ),
-        "static_assert(types::kWorlds == std::array<int, 3>{"
-        + ", ".join(map(str, WORLDS))
-        + "}, \"builds.py's worlds are not the host's\");",
-        "static_assert(types::kDtypes == std::array<at::ScalarType, 2>{"
-        + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
-        + "}, \"builds.py's dtypes are not the host's\");",
-        "",
-    ]
-    # A kernel the table builds nothing of still has its (empty) table, for
-    # the API's lookup.
+    # Each kernel's instance table, a row for every compiled instance, in the
+    # host file that reads it: all_reduce's is the host's constants' (open
+    # reads it too), a fused op's is its own file's. A kernel the table builds
+    # nothing of still has its (empty) table, for the API's lookup.
     for kernel in KERNELS:
-        if not rows.get(kernel):
-            name = (
-                "k" + "".join(w.capitalize() for w in kernel.split("_")) + "Instances"
-            )
-            tables.append(
+        name = TABLE_NAMES[kernel]
+        table = [
+            GENERATED,
+            (
+                f"static_assert(kPackBytes == {PACK_BYTES}, "
+                "\"builds.py's widest pack is not the host's\");"
+            ),
+            "static_assert(kWorlds == std::array<int, 3>{"
+            + ", ".join(map(str, WORLDS))
+            + "}, \"builds.py's worlds are not the host's\");",
+            "static_assert(kDtypes == std::array<at::ScalarType, 2>{"
+            + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
+            + "}, \"builds.py's dtypes are not the host's\");",
+            "",
+        ]
+        kernel_rows = rows.get(kernel, [])
+        if not kernel_rows:
+            table.append(
                 f"inline const std::array<Instance<kernels::{kernel}::Algorithm>, 0> "
                 f"{name}{{}};"
             )
-    for kernel, kernel_rows in rows.items():
-        if not kernel_rows:
-            continue
-        name = "k" + "".join(w.capitalize() for w in kernel.split("_")) + "Instances"
-        tables.append(
-            f"inline const Instance<kernels::{kernel}::Algorithm> {name}[] = {{"
-        )
-        for i in kernel_rows:
-            b = i.build
-            tables.append(
-                f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
-                f".protocol = {PROTOCOLS[b.protocol]}, "
-                f".block_x = {b.block_x}, .block_y = {b.block_y}, "
-                f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
-                f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, .tile_k = {b.tile_k}, "
-                f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
-                f".wave_size = {i.wave_size}, "
-                f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
-                f".contiguous = {str(i.contiguous).lower()}, "
-                f".chunked = {str(i.chunked).lower()}, "
-                f".tail = {str(i.tail).lower()}, "
-                f".quantize_int4 = {str(i.quantize_int4).lower()}, "
-                f".residual = {str(i.residual).lower()}, "
-                f".zero_copy = {str(i.zero_copy).lower()},\n"
-                f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+        else:
+            table.append(
+                f"inline const Instance<kernels::{kernel}::Algorithm> {name}[] = {{"
             )
-        tables += ["};", ""]
-    write(out, "\n".join(tables))
+            for i in kernel_rows:
+                b = i.build
+                table.append(
+                    f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
+                    f".protocol = {PROTOCOLS[b.protocol]}, "
+                    f".block_x = {b.block_x}, .block_y = {b.block_y}, "
+                    f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
+                    f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, "
+                    f".tile_k = {b.tile_k}, "
+                    f".quantization = {QUANTIZATIONS[b.quantization]}, "
+                    f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
+                    f".wave_size = {i.wave_size}, "
+                    f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
+                    f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
+                    f".contiguous = {str(i.contiguous).lower()}, "
+                    f".chunked = {str(i.chunked).lower()}, "
+                    f".tail = {str(i.tail).lower()}, "
+                    f".quantize_int4 = {str(i.quantize_int4).lower()}, "
+                    f".residual = {str(i.residual).lower()}, "
+                    f".zero_copy = {str(i.zero_copy).lower()},\n"
+                    f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                )
+            table.append("};")
+        write(
+            out_dir / f"hip_custom_communicator_{kernel}_builds.inc",
+            "\n".join(table) + "\n",
+        )
 
     # Every kernel instance, compiled in its build's own file, is declared in
     # its kernel's file (its namespace), so no includer instantiates one.

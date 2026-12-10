@@ -33,15 +33,7 @@ namespace hip_custom_communicator::types {
 using namespace kernels::primitives::types;
 using namespace kernels::primitives::constants;
 
-namespace Quantization {
-constexpr int exact = 0;
-constexpr int int4 = 1;
-}  // namespace Quantization
-
-constexpr int kPackBytes = 16;
-constexpr std::array<at::ScalarType, 2> kDtypes = {at::ScalarType::Half,
-                                                   at::ScalarType::BFloat16};
-constexpr std::array<int, 3> kWorlds = {2, 4, 8};
+enum class Quantization { exact, int4 };
 
 enum class Error : int {
   not_contiguous = 0,
@@ -91,7 +83,8 @@ struct Instance {
   ALGORITHM algorithm;
   Protocol protocol;
   int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
-  int quantization, pack_bytes;
+  Quantization quantization;
+  int pack_bytes;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
