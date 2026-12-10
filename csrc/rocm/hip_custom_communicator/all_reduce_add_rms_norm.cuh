@@ -3,11 +3,11 @@
 // Host side of the all-reduce with RMSNorm: checks the call, then launches its
 // kernel.
 
-#include "../../ops.h"
+#include "../ops.h"
 #include "types.cuh"
 #include "common.h"
-#include "../kernels/all_reduce.cuh"
-#include "../kernels/all_reduce_add_rms_norm.cuh"
+#include "kernels/all_reduce.cuh"
+#include "kernels/all_reduce_add_rms_norm.cuh"
 
 ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
     int64_t state, torch::Tensor& input,

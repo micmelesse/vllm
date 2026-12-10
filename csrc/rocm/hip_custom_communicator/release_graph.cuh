@@ -3,7 +3,7 @@
 // Gives back the input table slots of a captured graph that is gone
 // (InputTables).
 
-#include "../../ops.h"
+#include "../ops.h"
 #include "types.cuh"
 #include "common.h"
 

@@ -2,7 +2,7 @@
 
 // Closes the communicator and frees its buffers.
 
-#include "../../ops.h"
+#include "../ops.h"
 #include "types.cuh"
 #include "common.h"
 

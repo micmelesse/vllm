@@ -2,7 +2,7 @@
 
 // Registers the inputs a CUDA graph captured with every peer (InputTables).
 
-#include "../../ops.h"
+#include "../ops.h"
 #include "types.cuh"
 #include "common.h"
 

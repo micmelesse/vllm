@@ -6,7 +6,7 @@
 
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
-#include "../../ops.h"
+#include "../ops.h"
 #include "types.cuh"
 #include "common.h"
 
