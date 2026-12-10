@@ -191,10 +191,12 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int r = 0; r < WORLD; ++r) {
       const uint64_t entry = reinterpret_cast<uint64_t>(inboxes[r]);
       const uint64_t scalar =
-          (uint64_t{__builtin_amdgcn_readfirstlane(
-               static_cast<uint32_t>(entry >> 32))}
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(entry >> 32))))
            << 32) |
-          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry));
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
       address = r == 0 || w == r ? scalar : address;
     }
     inbox = (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
@@ -394,13 +396,14 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int r = 0; r < WORLD; ++r) {
       const uint64_t entry = reinterpret_cast<uint64_t>(
-          ((const __attribute__((address_space(4)))
-            CountersEntry*)protocol_buffers.counters_ptr_array)[r]);
+          ((CountersTable)protocol_buffers.counters_ptr_array)[r]);
       const uint64_t scalar =
-          (uint64_t{__builtin_amdgcn_readfirstlane(
-               static_cast<uint32_t>(entry >> 32))}
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(entry >> 32))))
            << 32) |
-          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry));
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
       address = r == 0 || tid == r ? scalar : address;
     }
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(
@@ -691,13 +694,14 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int r = 0; r < WORLD; ++r) {
       const uint64_t entry = reinterpret_cast<uint64_t>(
-          ((const __attribute__((address_space(4)))
-            CountersEntry*)protocol_buffers.counters_ptr_array)[r]);
+          ((CountersTable)protocol_buffers.counters_ptr_array)[r]);
       const uint64_t scalar =
-          (uint64_t{__builtin_amdgcn_readfirstlane(
-               static_cast<uint32_t>(entry >> 32))}
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(entry >> 32))))
            << 32) |
-          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry));
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
       address = r == 0 || tid == r ? scalar : address;
     }
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(

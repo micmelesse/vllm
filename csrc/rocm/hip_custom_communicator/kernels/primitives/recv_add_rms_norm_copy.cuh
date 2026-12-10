@@ -932,10 +932,12 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
     const uint64_t address = reinterpret_cast<uint64_t>(
         ((InboxTable)protocol_buffers.inbox_ptr_array)[entry]);
     const uint64_t scalar =
-        (uint64_t{__builtin_amdgcn_readfirstlane(
-             static_cast<uint32_t>(address >> 32))}
+        (static_cast<uint64_t>(
+             static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                 static_cast<uint32_t>(address >> 32))))
          << 32) |
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+        static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
     inbox_of_lane = entry == 0 || w == entry ? scalar : inbox_of_lane;
   }
   const char* const inbox =

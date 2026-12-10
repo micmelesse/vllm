@@ -544,10 +544,12 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       const uint64_t address = reinterpret_cast<uint64_t>(
           ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
       const uint64_t scalar =
-          (uint64_t{__builtin_amdgcn_readfirstlane(
-               static_cast<uint32_t>(address >> 32))}
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(address >> 32))))
            << 32) |
-          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
       counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
     }
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(
@@ -696,10 +698,12 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       const uint64_t address = reinterpret_cast<uint64_t>(
           ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
       const uint64_t scalar =
-          (uint64_t{__builtin_amdgcn_readfirstlane(
-               static_cast<uint32_t>(address >> 32))}
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(address >> 32))))
            << 32) |
-          __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
       counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
     }
     uint32_t* const theirs = reinterpret_cast<uint32_t*>(
