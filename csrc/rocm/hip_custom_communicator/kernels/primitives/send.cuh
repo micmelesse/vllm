@@ -219,7 +219,18 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
-        quantize(part[0], encoded[0]);
+        {
+          uint32_t key = 0;
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g)
+            key = max(key, quantize_extreme(part[0][g]));
+          const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g) {
+            encoded[0][g][0] = quantize(part[0][g], scale_bits);
+            encoded[0][g][1] = scale_bits;
+          }
+        }
         // The group stored, if the piece has it: its words among the row's
         // values, its scale among the row's scales. TAIL: a last group cut
         // short stores its words alone.
@@ -517,7 +528,18 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         // Every lane quantizes (its scale's max crosses lanes), then stores its
         // group if the tile has it.
         uint32_t encoded[1][kInt4GroupPacks][2];
-        quantize(part[0], encoded[0]);
+        {
+          uint32_t key = 0;
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g)
+            key = max(key, quantize_extreme(part[0][g]));
+          const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g) {
+            encoded[0][g][0] = quantize(part[0][g], scale_bits);
+            encoded[0][g][1] = scale_bits;
+          }
+        }
         // The group stored, if the piece has it: its words among the row's
         // values, its scale among the row's scales. TAIL: a last group cut
         // short stores its words alone.

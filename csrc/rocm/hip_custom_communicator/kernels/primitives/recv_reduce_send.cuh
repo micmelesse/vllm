@@ -401,7 +401,18 @@ DINLINE void simple_push(int size_m, int size_n,
         }
       }
       uint32_t payload[1][kInt4GroupPacks][2];
-      quantize(sum[0], payload[0]);
+      {
+        uint32_t key = 0;
+#pragma unroll
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          key = max(key, quantize_extreme(sum[0][g]));
+        const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+        for (int g = 0; g < kInt4GroupPacks; ++g) {
+          payload[0][g][0] = quantize(sum[0][g], scale_bits);
+          payload[0][g][1] = scale_bits;
+        }
+      }
 #pragma unroll
       for (int i = 0; i < WORLD; ++i) {
         // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -523,7 +534,18 @@ DINLINE void simple_push(int size_m, int size_n,
           __syncthreads();
         }
         uint32_t payload[1][kInt4GroupPacks][2];
-        quantize(sum[0], payload[0]);
+        {
+          uint32_t key = 0;
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g)
+            key = max(key, quantize_extreme(sum[0][g]));
+          const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g) {
+            payload[0][g][0] = quantize(sum[0][g], scale_bits);
+            payload[0][g][1] = scale_bits;
+          }
+        }
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
           // row's values, its scale among the row's scales. TAIL: a last
@@ -1096,7 +1118,18 @@ DINLINE void simple_pull(int size_m, int size_n,
         }
       }
       uint32_t payload[1][kInt4GroupPacks][2];
-      quantize(sum[0], payload[0]);
+      {
+        uint32_t key = 0;
+#pragma unroll
+        for (int g = 0; g < kInt4GroupPacks; ++g)
+          key = max(key, quantize_extreme(sum[0][g]));
+        const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+        for (int g = 0; g < kInt4GroupPacks; ++g) {
+          payload[0][g][0] = quantize(sum[0][g], scale_bits);
+          payload[0][g][1] = scale_bits;
+        }
+      }
       // Stored once, at this rank's own slot (BROADCAST): every rank reads it
       // there.
       {
@@ -1215,7 +1248,18 @@ DINLINE void simple_pull(int size_m, int size_n,
           __syncthreads();
         }
         uint32_t payload[1][kInt4GroupPacks][2];
-        quantize(sum[0], payload[0]);
+        {
+          uint32_t key = 0;
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g)
+            key = max(key, quantize_extreme(sum[0][g]));
+          const uint32_t scale_bits = quantize_scale(key);
+#pragma unroll
+          for (int g = 0; g < kInt4GroupPacks; ++g) {
+            payload[0][g][0] = quantize(sum[0][g], scale_bits);
+            payload[0][g][1] = scale_bits;
+          }
+        }
         // Stored once, by the lanes whose w is this rank (BROADCAST).
         {
           // THE INT4 GROUP STORED, if the row has it: its words among the
