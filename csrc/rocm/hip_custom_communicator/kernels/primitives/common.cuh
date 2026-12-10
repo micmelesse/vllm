@@ -31,69 +31,73 @@ namespace hip_custom_communicator::internal {
   __builtin_amdgcn_endpgm();
 }
 
-// INT4 encode (a group of kInt4GroupPacks packs a thread):
-// each pack to a word of 8 values, 4 bits a value, and the group's fp16 scale.
+// INT4, a group's range: the value of greatest magnitude among a pack's, sign
+// kept, as a key. Of two keys the greater is the greater magnitude's, so a
+// group's is the max of its packs' keys, wherever they lie.
 template <typename T, int P>
-DINLINE void quantize(const T (&input)[kInt4GroupPacks][P],
-                      uint32_t (&encoded)[kInt4GroupPacks][2]) {
-  static_assert(P * 4 == 32, "a pack is one word of 8 values");
-  float x[kInt4GroupPacks][P];
-  // The group's value of greatest magnitude, sign kept.
+DINLINE uint32_t quantization_extreme(const T (&pack)[P]) {
   uint32_t key = 0;
 #pragma unroll
-  for (int k = 0; k < kInt4GroupPacks; ++k)
-#pragma unroll
-    for (int j = 0; j < P; ++j) {
-      x[k][j] = static_cast<float>(input[k][j]);
-      const uint32_t bits = __builtin_bit_cast(uint32_t, x[k][j]);
-      key = max(key, (bits << 1) | (bits >> 31));
-    }
+  for (int j = 0; j < P; ++j) {
+    const uint32_t bits =
+        __builtin_bit_cast(uint32_t, static_cast<float>(pack[j]));
+    key = max(key, (bits << 1) | (bits >> 31));
+  }
+  return key;
+}
+
+// INT4, a group's scale (its fp16 bits) from its extreme's key. The signed
+// extreme lands on the lowest level, so it is never clipped.
+DINLINE uint32_t quantization_scale(uint32_t key) {
   const float extreme = __builtin_bit_cast(float, (key >> 1) | (key << 31));
-  // The signed extreme lands on the lowest level, so it is never clipped.
-  const float scale = static_cast<float>(static_cast<__fp16>(
-      fminf(fmaxf(extreme * (1.0f / kInt4Lowest), -65504.0f), 65504.0f)));
+  return __builtin_bit_cast(
+      uint16_t,
+      static_cast<__fp16>(
+          fminf(fmaxf(extreme * (1.0f / kInt4Lowest), -65504.0f), 65504.0f)));
+}
+
+// INT4 encode: a pack and its group's scale to a word of 8 values, 4 bits a
+// value.
+template <typename T, int P>
+DINLINE uint32_t quantize(const T (&pack)[P], uint32_t scale_bits) {
+  static_assert(P * 4 == 32, "a pack is one word of 8 values");
+  const float scale = static_cast<float>(
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits)));
   const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
-  const uint32_t scale_bits =
-      __builtin_bit_cast(uint16_t, static_cast<__fp16>(scale));
   constexpr float kLowest = 12582912.0f;
   constexpr float kBias = -kInt4Lowest;
   constexpr float kLevels = kInt4Highest - kInt4Lowest;
+  uint32_t q[P];
 #pragma unroll
-  for (int k = 0; k < kInt4GroupPacks; ++k) {
-    uint32_t q[P];
-#pragma unroll
-    for (int p = 0; p < P / 2; ++p) {
+  for (int p = 0; p < P / 2; ++p) {
 #pragma clang fp contract(off)
-      const f32x2 y = f32x2{x[k][2 * p], x[k][2 * p + 1]} * f32x2{inv, inv} +
-                      f32x2{kLowest + kBias, kLowest + kBias};
+    const f32x2 y = f32x2{static_cast<float>(pack[2 * p]),
+                          static_cast<float>(pack[2 * p + 1])} *
+                        f32x2{inv, inv} +
+                    f32x2{kLowest + kBias, kLowest + kBias};
 #pragma unroll
-      for (int e = 0; e < 2; ++e)
-        q[2 * p + e] = __builtin_bit_cast(
-            uint32_t,
-            __builtin_amdgcn_fmed3f(y[e], kLowest, kLowest + kLevels));
-    }
-    // Two values a byte, then the bytes into the word.
-    uint32_t even_low, even_high, odd_low, odd_high;
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_low) : "v"(q[2]), "v"(q[0]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_high) : "v"(q[6]), "v"(q[4]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_low) : "v"(q[3]), "v"(q[1]));
-    asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_high) : "v"(q[7]), "v"(q[5]));
-    encoded[k][0] = __builtin_amdgcn_perm(
-        __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
-        __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u), 0x05040100u);
-    encoded[k][1] = scale_bits;
+    for (int e = 0; e < 2; ++e)
+      q[2 * p + e] = __builtin_bit_cast(
+          uint32_t, __builtin_amdgcn_fmed3f(y[e], kLowest, kLowest + kLevels));
   }
+  // Two values a byte, then the bytes into the word.
+  uint32_t even_low, even_high, odd_low, odd_high;
+  asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_low) : "v"(q[2]), "v"(q[0]));
+  asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(even_high) : "v"(q[6]), "v"(q[4]));
+  asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_low) : "v"(q[3]), "v"(q[1]));
+  asm("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(odd_high) : "v"(q[7]), "v"(q[5]));
+  return __builtin_amdgcn_perm(
+      __builtin_amdgcn_perm(odd_high, odd_low, 0x0c0c0400u),
+      __builtin_amdgcn_perm(even_high, even_low, 0x0c0c0400u), 0x05040100u);
 }
 
-// INT4 decode: a word of 8 values and its group's fp16 scale
-// to a pack.
+// INT4 decode: a word of 8 values and its group's scale to a pack.
 template <typename U, int P>
-DINLINE void dequantize(const uint32_t (&encoded)[2], U (&output)[P]) {
-  const uint32_t word = encoded[0];
+DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
   const float scale = static_cast<float>(
-      __builtin_bit_cast(__fp16, static_cast<uint16_t>(encoded[1])));
+      __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits)));
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      ((encoded[1] >> 16) != 0 || !__builtin_isfinite(scale)))
+      ((scale_bits >> 16) != 0 || !__builtin_isfinite(scale)))
     report_error(__FILE__, __LINE__);
   static_assert(P == 8, "a word is 8 values");
   static_assert(std::is_same_v<U, float> || sizeof(U) == 2,
