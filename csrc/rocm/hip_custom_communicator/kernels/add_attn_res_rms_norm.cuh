@@ -220,7 +220,8 @@ DINLINE void row_in_registers(
     // order, then the new prefix (from the registers that hold it, not from
     // the memory it was just stored to). Every load of a tile is issued
     // before any of it is used; the last tile's slots past the prefix hold
-    // no source and weigh nothing.
+    // no source: they are skipped (the count of blocks is the same for
+    // every thread, so the branch is the block's).
     for (int src0 = 0; src0 <= num_blocks; src0 += TILE_K) {
       DTYPE v[TILE_K][ROWS][K][P];
 #pragma unroll
@@ -268,6 +269,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int s = 0; s < TILE_K; ++s) {
         float ss = 0.0f, dw = 0.0f;
+        if (src0 + s > num_blocks) continue;
 #pragma unroll
         for (int k = 0; k < K; ++k) {
           float ss_k = 0.0f, dw_k = 0.0f;
@@ -293,6 +295,7 @@ DINLINE void row_in_registers(
         __shared__ float partial[kValues][kSumWaves];
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
+          if (src0 + value / 2 > num_blocks) continue;
           float total = (sums)[0][value];
           total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
                                                 __builtin_bit_cast(int, total),
@@ -362,6 +365,7 @@ DINLINE void row_in_registers(
         for (int j = 0; j < P; ++j) acc[0][k][j] *= old_scale;
 #pragma unroll
       for (int s = 0; s < TILE_K; ++s) {
+        if (src0 + s > num_blocks) continue;
         const float scale = __expf(logit[s] - new_max);
         softmax_denominator[0] += scale;
 #pragma unroll
