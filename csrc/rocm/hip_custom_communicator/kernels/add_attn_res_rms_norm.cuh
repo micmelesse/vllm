@@ -22,6 +22,18 @@ namespace internal::add_attn_res_rms_norm {
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
 
+// Calls f with the integral_constant that equals value, of those below COUNT:
+// a run-time number picks the code built for it.
+template <int COUNT, typename F, int AT = 0>
+DINLINE void one_below(int value, F&& f) {
+  if constexpr (AT < COUNT) {
+    if (value == AT)
+      f(std::integral_constant<int, AT>{});
+    else
+      one_below<COUNT, F, AT + 1>(value, static_cast<F&&>(f));
+  }
+}
+
 // THE OP'S STEP on a row in registers (every thread holds its packs of the
 // whole row): the prefix added and stored, the softmax over the earlier
 // blocks and the new prefix, the output's norm, the output stored.
@@ -216,75 +228,80 @@ DINLINE void row_in_registers(
       softmax_denominator[m] = 0.0f;
     }
 
-    // THE SOFTMAX, a tile of TILE_K sources a step: the earlier blocks in
-    // order, then the new prefix (from the registers that hold it, not from
-    // the memory it was just stored to). Every load of a tile is issued
-    // before any of it is used; the last tile's slots past the prefix hold
-    // no source: they are skipped (the count of blocks is the same for
-    // every thread, so the branch is the block's).
-    for (int src0 = 0; src0 <= num_blocks; src0 += TILE_K) {
-      DTYPE v[TILE_K][ROWS][K][P];
+    // A tile is BLOCKS earlier blocks, and after them the new prefix where
+    // PREFIX: the sources of one softmax step. Every load of the tile is issued
+    // before any of it is used, the prefix comes from the registers that hold
+    // it and not from the memory it was just stored to, and a tile holds no
+    // padding: the last one is built for the blocks that are left.
+    const auto softmax_step = [&](int src0, auto blocks, auto prefix) {
+      constexpr int BLOCKS = decltype(blocks)::value;
+      constexpr int N = BLOCKS + (decltype(prefix)::value ? 1 : 0);
+      DTYPE v[N][ROWS][K][P];
 #pragma unroll
-      for (int s = 0; s < TILE_K; ++s) {
-        const int src = src0 + s;
-        if (src < num_blocks) {
-          {
-            // This thread's packs of the row's span, into registers (a pack
-            // past the row reads the row's last).
-            using Pack = vec<DTYPE, P>;
-            const Pack* const row_from = reinterpret_cast<const Pack*>(
-                blocks_ptr + int64_t{src} * blocks_stride_r);
+      for (int s = 0; s < BLOCKS; ++s) {
+        // This thread's packs of the row's span, into registers (a pack past
+        // the row reads the row's last).
+        using Pack = vec<DTYPE, P>;
+        const Pack* const row_from = reinterpret_cast<const Pack*>(
+            blocks_ptr + int64_t{src0 + s} * (blocks_stride_r));
 #pragma unroll
-            for (int q = 0; q < K; ++q) {
-              const int column = (offs_n) / P + lane + q * BLOCK_X;
-              const int at_pack =
-                  column < (input_size_n) / P ? column : (input_size_n) / P - 1;
-              int64_t at_elem =
-                  int64_t{offs_m} * ((blocks_stride_m) / P) + at_pack;
-              asm volatile("" : "+v"(at_elem));
-              Pack loaded;
-              if constexpr (sizeof(Pack) == 16) {
-                const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
-                __builtin_memcpy(&loaded, &raw, 16);
-              } else {
-                loaded = row_from[at_elem];
-              }
-              __builtin_memcpy((v[s])[0][q], &loaded, sizeof(loaded));
-            }
-            asm volatile("" ::: "memory");
-            __builtin_amdgcn_sched_barrier(0);
+        for (int q = 0; q < K; ++q) {
+          const int column = (offs_n) / P + lane + q * BLOCK_X;
+          const int at_pack =
+              column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+          int64_t at_elem = int64_t{offs_m} * ((blocks_stride_m) / P) + at_pack;
+          asm volatile("" : "+v"(at_elem));
+          Pack loaded;
+          if constexpr (sizeof(Pack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+            __builtin_memcpy(&loaded, &raw, 16);
+          } else {
+            loaded = row_from[at_elem];
           }
-        } else {
+          __builtin_memcpy((v[s])[0][q], &loaded, sizeof(loaded));
+        }
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if constexpr (decltype(prefix)::value) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
 #pragma unroll
           for (int k = 0; k < K; ++k)
 #pragma unroll
             for (int j = 0; j < P; ++j)
-              v[s][0][k][j] =
-                  src == num_blocks ? new_prefix[0][k][j] : DTYPE(0);
-        }
+              v[BLOCKS][i][k][j] = new_prefix[i][k][j];
       }
-      // Each source's sum of squares and its dot with the weights, this
-      // thread's part, then the block's.
-      float sums[1][2 * TILE_K];
+      float sums[1][ROWS * 2 * N];
 #pragma unroll
-      for (int s = 0; s < TILE_K; ++s) {
-        float ss = 0.0f, dw = 0.0f;
-        if (src0 + s > num_blocks) continue;
+      for (int s = 0; s < N; ++s) {
+        float ss[ROWS], dw[ROWS];
 #pragma unroll
-        for (int k = 0; k < K; ++k) {
-          float ss_k = 0.0f, dw_k = 0.0f;
+        for (int m = 0; m < ROWS; ++m) {
+          ss[m] = 0.0f;
+          dw[m] = 0.0f;
 #pragma unroll
-          for (int j = 0; j < P; ++j) {
-            const float x = static_cast<float>(v[s][0][k][j]);
-            ss_k = fmaf(x, x, ss_k);
-            dw_k = fmaf(x, w[0][k][j], dw_k);
+          for (int k = 0; k < K; ++k) {
+            float ss_k = 0.0f, dw_k = 0.0f;
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+              const float x = static_cast<float>(v[s][m][k][j]);
+              ss_k = fmaf(x, x, ss_k);
+              dw_k = fmaf(x, w[0][k][j], dw_k);
+            }
+            // Packs past the row are loaded clamped and may hold data another
+            // thread has not stored yet. Select, never multiply, so it cannot
+            // reach the sums.
+            const bool in_row = (lane + k * BLOCK_X) < input_size_n / P;
+            ss[m] += in_row ? ss_k : 0.0f;
+            dw[m] += in_row ? dw_k : 0.0f;
           }
-          const bool in_row = (lane + k * BLOCK_X) < input_size_n / P;
-          ss += in_row ? ss_k : 0.0f;
-          dw += in_row ? dw_k : 0.0f;
         }
-        sums[0][s * 2] = ss;
-        sums[0][s * 2 + 1] = dw;
+#pragma unroll
+        for (int m = 0; m < ROWS; ++m) {
+          sums[0][(m * N + s) * 2] = ss[m];
+          sums[0][(m * N + s) * 2 + 1] = dw[m];
+        }
       }
       {
         // THE BLOCK'S SUM of each of these values: within each wave (lane to
@@ -295,7 +312,6 @@ DINLINE void row_in_registers(
         __shared__ float partial[kValues][kSumWaves];
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
-          if (src0 + value / 2 > num_blocks) continue;
           float total = (sums)[0][value];
           total = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
                                                 __builtin_bit_cast(int, total),
@@ -344,38 +360,44 @@ DINLINE void row_in_registers(
         }
         __syncthreads();
       }
-      // The tile's logits into the running softmax (the maximum moves, what
-      // is summed so far is rescaled), and its sources into the mix.
-      float logit[TILE_K];
-      float new_max = softmax_max[0];
 #pragma unroll
-      for (int s = 0; s < TILE_K; ++s) {
-        logit[s] =
-            src0 + s <= num_blocks
-                ? sums[0][s * 2 + 1] * rsqrtf(sums[0][s * 2] * inv_hidden + eps)
-                : -INFINITY;
-        new_max = fmaxf(new_max, logit[s]);
-      }
-      const float old_scale = __expf(softmax_max[0] - new_max);
-      softmax_denominator[0] *= old_scale;
-      softmax_max[0] = new_max;
+      for (int m = 0; m < ROWS; ++m) {
+        float logit[N];
+        float new_max = softmax_max[m];
 #pragma unroll
-      for (int k = 0; k < K; ++k)
-#pragma unroll
-        for (int j = 0; j < P; ++j) acc[0][k][j] *= old_scale;
-#pragma unroll
-      for (int s = 0; s < TILE_K; ++s) {
-        if (src0 + s > num_blocks) continue;
-        const float scale = __expf(logit[s] - new_max);
-        softmax_denominator[0] += scale;
+        for (int s = 0; s < N; ++s) {
+          logit[s] = sums[0][(m * N + s) * 2 + 1] *
+                     rsqrtf(sums[0][(m * N + s) * 2] * inv_hidden + eps);
+          new_max = fmaxf(new_max, logit[s]);
+        }
+        const float old_scale = __expf(softmax_max[m] - new_max);
+        softmax_denominator[m] *= old_scale;
+        softmax_max[m] = new_max;
 #pragma unroll
         for (int k = 0; k < K; ++k)
 #pragma unroll
-          for (int j = 0; j < P; ++j)
-            acc[0][k][j] =
-                fmaf(static_cast<float>(v[s][0][k][j]), scale, acc[0][k][j]);
+          for (int j = 0; j < P; ++j) acc[m][k][j] *= old_scale;
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+          const float scale = __expf(logit[s] - new_max);
+          softmax_denominator[m] += scale;
+#pragma unroll
+          for (int k = 0; k < K; ++k)
+#pragma unroll
+            for (int j = 0; j < P; ++j)
+              acc[m][k][j] =
+                  fmaf(static_cast<float>(v[s][m][k][j]), scale, acc[m][k][j]);
+        }
       }
-    }
+    };
+    const int full = num_blocks / TILE_K * TILE_K;
+    for (int src0 = 0; src0 < full; src0 += TILE_K)
+      softmax_step(src0, std::integral_constant<int, TILE_K>{},
+                   std::false_type{});
+    // The blocks left over, fewer than TILE_K, go with the prefix.
+    one_below<TILE_K>(num_blocks - full, [&](auto left) {
+      softmax_step(full, left, std::true_type{});
+    });
     float inv_den[ROWS];
 #pragma unroll
     for (int m = 0; m < ROWS; ++m) inv_den[m] = 1.0f / softmax_denominator[m];
