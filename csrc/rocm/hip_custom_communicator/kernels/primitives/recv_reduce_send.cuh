@@ -36,40 +36,40 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
     report_error(__FILE__, __LINE__);
   uint32_t* const block_steps =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
+      protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
   const uint32_t last =
       protocol_buffers.step != 0
           ? protocol_buffers.step
           : __scoped_atomic_load_n(
                 block_steps +
-                    int64_t{wave} * protocol_buffers.steps_stride_wave,
+                    int64_t{wave} * protocol_buffers.steps.stride_wave,
                 __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const uint32_t next = last + 1u;
   if (tid < kStepWaves)
     __scoped_atomic_store_n(
-        block_steps + int64_t{tid} * protocol_buffers.steps_stride_wave, next,
+        block_steps + int64_t{tid} * protocol_buffers.steps.stride_wave, next,
         __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   if (tid < WORLD) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         tid >= protocol_buffers.counters_size_peer))
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
+         tid >= protocol_buffers.counters.size_peer))
       report_error(__FILE__, __LINE__);
     // Peer tid's step, in this rank's counters.
     const uint32_t* const mine =
-        ((CountersTable)protocol_buffers
-             .counters_ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
+        ((CountersTable)protocol_buffers.counters
+             .ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
         static_cast<int64_t>(Counter::tail) *
-            protocol_buffers.counters_stride_kind +
-        int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-        int64_t{tid} * protocol_buffers.counters_stride_peer;
+            protocol_buffers.counters.stride_kind +
+        int64_t{blockIdx.x} * protocol_buffers.counters.stride_block +
+        int64_t{tid} * protocol_buffers.counters.stride_peer;
     const uint32_t after = next + 1u;
-    uint32_t* const status_ptr = protocol_buffers.status_ptr;
-    const int64_t status_stride_field = protocol_buffers.status_stride_field;
+    uint32_t* const status_ptr = protocol_buffers.status.ptr;
+    const int64_t status_stride_field = protocol_buffers.status.stride_field;
     const uint64_t t0 = wall_clock64();
     for (uint32_t n = 1;; ++n) {
       const uint32_t seen =
@@ -152,8 +152,8 @@ DINLINE void post(BUFFERS& protocol_buffers) {
   if constexpr (kWaves > 1) __syncthreads();
   if (tid < WORLD) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self >= protocol_buffers.counters_size_peer))
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
+         self >= protocol_buffers.counters.size_peer))
       report_error(__FILE__, __LINE__);
     // Rank tid's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
@@ -161,7 +161,7 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
+          ((CountersTable)protocol_buffers.counters.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -177,9 +177,9 @@ DINLINE void post(BUFFERS& protocol_buffers) {
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
+                protocol_buffers.counters.stride_kind +
+            int64_t{blockIdx.x} * protocol_buffers.counters.stride_block +
+            int64_t{self} * protocol_buffers.counters.stride_peer,
         1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
 }
@@ -201,7 +201,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_push(int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers,
-                         const InputsBuffers& inputs_buffers, int offset,
+                         const InputsBuffer& inputs_buffer, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -230,7 +230,7 @@ DINLINE void simple_push(int size_m, int size_n,
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
@@ -238,7 +238,7 @@ DINLINE void simple_push(int size_m, int size_n,
   const int64_t total = count;
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
-  const int per_phase = protocol_buffers.inbox_size_m;
+  const int per_phase = protocol_buffers.inbox.size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
@@ -251,28 +251,28 @@ DINLINE void simple_push(int size_m, int size_n,
   // The block's own regions (a chunk a slot): the read tiles', in the step's
   // bank (the wait's); the sent ones', in the next step's.
   const int64_t block_region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block;
   const int64_t from_region =
       block_region +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+          protocol_buffers.inbox.stride_bank;
   const int64_t to_region =
       block_region +
       static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox_size_m;
-  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
-                stride_m = protocol_buffers.inbox_stride_m,
-                stride_n = protocol_buffers.inbox_stride_n;
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
+                stride_m = protocol_buffers.inbox.stride_m,
+                stride_n = protocol_buffers.inbox.stride_n;
 
   // This rank's own inbox: its address is scalar.
   const char* const inbox =
       static_cast<const char*>(
-          __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-                  protocol_buffers.inbox_ptr_array_size == 1
-              ? protocol_buffers.inbox_ptr_array[0]
-              : ((InboxTable)protocol_buffers
-                     .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
+          __builtin_constant_p(protocol_buffers.inbox.ptr_array_size) &&
+                  protocol_buffers.inbox.ptr_array_size == 1
+              ? protocol_buffers.inbox.ptr_array[0]
+              : ((InboxTable)protocol_buffers.inbox
+                     .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       from_region;
 
   // Receiver w's inbox: one for the wave, its address scalar, or one a lane.
@@ -283,7 +283,7 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
   for (int entry = 0; entry < WORLD; ++entry) {
     const uint64_t address = reinterpret_cast<uint64_t>(
-        ((InboxTable)protocol_buffers.inbox_ptr_array)[entry]);
+        ((InboxTable)protocol_buffers.inbox.ptr_array)[entry]);
     const uint64_t scalar =
         (static_cast<uint64_t>(
              static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -296,9 +296,8 @@ DINLINE void simple_push(int size_m, int size_n,
   char* const output =
       static_cast<char*>(
           __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-              ? ((InboxTable)protocol_buffers
-                     .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(
-                    first_rank)]
+              ? ((InboxTable)protocol_buffers.inbox
+                     .ptr_array)[__builtin_amdgcn_readfirstlane(first_rank)]
               : reinterpret_cast<char*>(
                     (char*)reinterpret_cast<__attribute__((
                         address_space(1))) char*>(inbox_of_lane))) +
@@ -308,13 +307,12 @@ DINLINE void simple_push(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (inputs_buffers.registered.ptr_array == nullptr ||
-         inputs_buffers.registered.ptr_array_size != WORLD ||
-         inputs_buffers.registered.stride_n != 1 ||
-         inputs_buffers.registered.size_n % kPackElems != 0 ||
-         (CONTIGUOUS && inputs_buffers.registered.stride_m !=
-                            int64_t{inputs_buffers.registered.size_n} *
-                                inputs_buffers.registered.stride_n)))
+        (inputs_buffer.ptr_array == nullptr ||
+         inputs_buffer.ptr_array_size != WORLD || inputs_buffer.stride_n != 1 ||
+         inputs_buffer.size_n % kPackElems != 0 ||
+         (CONTIGUOUS &&
+          inputs_buffer.stride_m !=
+              int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
       report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -323,7 +321,7 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)inputs_buffers.registered.ptr_array)[entry]);
+          ((InputsTable)inputs_buffer.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -342,9 +340,9 @@ DINLINE void simple_push(int size_m, int size_n,
   const int64_t to_slot = int64_t{self} * stride_slot;
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox_size_slot} *
-                         protocol_buffers.inbox_size_m) *
-                            (protocol_buffers.inbox_size_n) / 2 +
+      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox.size_slot} *
+                         protocol_buffers.inbox.size_m) *
+                            (protocol_buffers.inbox.size_n) / 2 +
                         kInt4ScalesAlign - 1) /
                        kInt4ScalesAlign * kInt4ScalesAlign)
                     : 0;
@@ -466,9 +464,9 @@ DINLINE void simple_push(int size_m, int size_n,
         // row's values, its scale among the row's scales. TAIL: a last
         // group cut short stores its words alone.
         char* const group_region =
-            ((InboxTable)protocol_buffers
-                 .inbox_ptr_array)[__builtin_amdgcn_readfirstlane((self + i) %
-                                                                  WORLD)] +
+            ((InboxTable)protocol_buffers.inbox
+                 .ptr_array)[__builtin_amdgcn_readfirstlane((self + i) %
+                                                            WORLD)] +
             to_region;
         const int64_t group_row = to_slot + int64_t{k} * stride_m;
         const int group_cols = max(end_me - lo, 0);
@@ -634,9 +632,8 @@ DINLINE void simple_push(int size_m, int size_n,
           // which is the input's: those values go nowhere. Counted from `place`
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
-          const int64_t left = int64_t{inputs_buffers.registered.size_m} *
-                                   inputs_buffers.registered.size_n -
-                               place;
+          const int64_t left =
+              int64_t{inputs_buffer.size_m} * inputs_buffer.size_n - place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
                                kPackElems) -
@@ -652,12 +649,10 @@ DINLINE void simple_push(int size_m, int size_n,
               const int64_t row =
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(
-                                    inputs_buffers.registered.size_n)}
-                      : e / inputs_buffers.registered.size_n;
-              at = source + row * inputs_buffers.registered.stride_m +
-                   (e - row * inputs_buffers.registered.size_n) *
-                       inputs_buffers.registered.stride_n;
+                                static_cast<uint32_t>(inputs_buffer.size_n)}
+                      : e / inputs_buffer.size_n;
+              at = source + row * inputs_buffer.stride_m +
+                   (e - row * inputs_buffer.size_n) * inputs_buffer.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));
@@ -758,7 +753,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_pull(int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers,
-                         const InputsBuffers& inputs_buffers, int offset,
+                         const InputsBuffer& inputs_buffer, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -787,7 +782,7 @@ DINLINE void simple_pull(int size_m, int size_n,
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   const int w = (self + tid / kLanes) % WORLD;
@@ -795,7 +790,7 @@ DINLINE void simple_pull(int size_m, int size_n,
   const int64_t total = count;
   const int share_me = static_cast<int>(
       max(int64_t{0}, min(int64_t{slice}, total - int64_t{self} * slice)));
-  const int per_phase = protocol_buffers.inbox_size_m;
+  const int per_phase = protocol_buffers.inbox.size_m;
   // The part's pieces: kTileN elements a trip, each an inbox row.
   const int tiles = (slice + kTileN - 1) / kTileN;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
@@ -809,25 +804,24 @@ DINLINE void simple_pull(int size_m, int size_n,
   // The block's own regions (a chunk a slot): the read tiles', in the step's
   // bank (the wait's); the sent ones', in the next step's.
   const int64_t block_region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block;
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block;
   const int64_t from_region =
       block_region +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
+          protocol_buffers.inbox.stride_bank;
   const int64_t to_region =
       block_region +
       static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox_size_m;
-  const int64_t stride_slot = protocol_buffers.inbox_stride_slot,
-                stride_m = protocol_buffers.inbox_stride_m,
-                stride_n = protocol_buffers.inbox_stride_n;
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
+                stride_m = protocol_buffers.inbox.stride_m,
+                stride_n = protocol_buffers.inbox.stride_n;
 
   // This rank's own inbox, where the sum is stored: its address is scalar.
-  char* const output =
-      ((InboxTable)protocol_buffers
-           .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
-      to_region;
+  char* const output = ((InboxTable)protocol_buffers.inbox
+                            .ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
+                       to_region;
   // Read at this rank's slot; the sum stored at its own too.
   const int64_t from_slot = int64_t{self} * stride_slot;
   const int64_t to_slot = int64_t{self} * stride_slot;
@@ -835,13 +829,12 @@ DINLINE void simple_pull(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (inputs_buffers.registered.ptr_array == nullptr ||
-         inputs_buffers.registered.ptr_array_size != WORLD ||
-         inputs_buffers.registered.stride_n != 1 ||
-         inputs_buffers.registered.size_n % kPackElems != 0 ||
-         (CONTIGUOUS && inputs_buffers.registered.stride_m !=
-                            int64_t{inputs_buffers.registered.size_n} *
-                                inputs_buffers.registered.stride_n)))
+        (inputs_buffer.ptr_array == nullptr ||
+         inputs_buffer.ptr_array_size != WORLD || inputs_buffer.stride_n != 1 ||
+         inputs_buffer.size_n % kPackElems != 0 ||
+         (CONTIGUOUS &&
+          inputs_buffer.stride_m !=
+              int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
       report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -850,7 +843,7 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)inputs_buffers.registered.ptr_array)[entry]);
+          ((InputsTable)inputs_buffer.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -872,7 +865,7 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InboxTable)protocol_buffers.inbox_ptr_array)[entry]);
+          ((InboxTable)protocol_buffers.inbox.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -882,24 +875,24 @@ DINLINE void simple_pull(int size_m, int size_n,
               __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
       inbox_of_lane = entry == 0 || w == entry ? scalar : inbox_of_lane;
     }
-    inbox = static_cast<const char*>(
-                __builtin_constant_p(protocol_buffers.inbox_ptr_array_size) &&
-                        protocol_buffers.inbox_ptr_array_size == 1
-                    ? protocol_buffers.inbox_ptr_array[0]
-                : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
-                    ? ((InboxTable)protocol_buffers
-                           .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(
-                          first_rank)]
-                    : reinterpret_cast<char*>(
-                          (char*)reinterpret_cast<__attribute__((
-                              address_space(1))) char*>(inbox_of_lane))) +
-            from_region;
+    inbox =
+        static_cast<const char*>(
+            __builtin_constant_p(protocol_buffers.inbox.ptr_array_size) &&
+                    protocol_buffers.inbox.ptr_array_size == 1
+                ? protocol_buffers.inbox.ptr_array[0]
+            : __builtin_amdgcn_ballot_w64(w != first_rank) == 0
+                ? ((InboxTable)protocol_buffers.inbox
+                       .ptr_array)[__builtin_amdgcn_readfirstlane(first_rank)]
+                : reinterpret_cast<char*>(
+                      (char*)reinterpret_cast<__attribute__((
+                          address_space(1))) char*>(inbox_of_lane))) +
+        from_region;
   }
 
   [[maybe_unused]] const int64_t scales_offset =
-      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox_size_slot} *
-                         protocol_buffers.inbox_size_m) *
-                            (protocol_buffers.inbox_size_n) / 2 +
+      QUANTIZE_INT4 ? (((int64_t{protocol_buffers.inbox.size_slot} *
+                         protocol_buffers.inbox.size_m) *
+                            (protocol_buffers.inbox.size_n) / 2 +
                         kInt4ScalesAlign - 1) /
                        kInt4ScalesAlign * kInt4ScalesAlign)
                     : 0;
@@ -929,9 +922,9 @@ DINLINE void simple_pull(int size_m, int size_n,
         // values, its scale among the row's scales. A lane past the row's
         // groups reads the last; TAIL: a word past the row's end is zero.
         const char* const group_region =
-            ((InboxTable)protocol_buffers
-                 .inbox_ptr_array)[__builtin_amdgcn_readfirstlane((self + i) %
-                                                                  WORLD)] +
+            ((InboxTable)protocol_buffers.inbox
+                 .ptr_array)[__builtin_amdgcn_readfirstlane((self + i) %
+                                                            WORLD)] +
             from_region;
         const int64_t group_row = from_slot + int64_t{k} * stride_m;
         const int group_cols = read_me;
@@ -1190,9 +1183,8 @@ DINLINE void simple_pull(int size_m, int size_n,
           // which is the input's: those values go nowhere. Counted from `place`
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
-          const int64_t left = int64_t{inputs_buffers.registered.size_m} *
-                                   inputs_buffers.registered.size_n -
-                               place;
+          const int64_t left =
+              int64_t{inputs_buffer.size_m} * inputs_buffer.size_n - place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
                                kPackElems) -
@@ -1208,12 +1200,10 @@ DINLINE void simple_pull(int size_m, int size_n,
               const int64_t row =
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(
-                                    inputs_buffers.registered.size_n)}
-                      : e / inputs_buffers.registered.size_n;
-              at = source + row * inputs_buffers.registered.stride_m +
-                   (e - row * inputs_buffers.registered.size_n) *
-                       inputs_buffers.registered.stride_n;
+                                static_cast<uint32_t>(inputs_buffer.size_n)}
+                      : e / inputs_buffer.size_n;
+              at = source + row * inputs_buffer.stride_m +
+                   (e - row * inputs_buffer.size_n) * inputs_buffer.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));
@@ -1312,7 +1302,7 @@ template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
 DINLINE void recv_reduce_send(int size_m, int size_n,
                               ProtocolBuffers& protocol_buffers,
-                              const InputsBuffers& inputs_buffers, int offset,
+                              const InputsBuffer& inputs_buffer, int offset,
                               int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
     internal::report_error(__FILE__, __LINE__);
@@ -1329,13 +1319,13 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
     internal::recv_reduce_send::simple_push<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-        size_m, size_n, protocol_buffers.simple_push, inputs_buffers, offset,
+        size_m, size_n, protocol_buffers.simple_push, inputs_buffer, offset,
         count);
   else if constexpr (PROTOCOL == Protocol::simple_pull)
     internal::recv_reduce_send::simple_pull<
         DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-        size_m, size_n, protocol_buffers.simple_pull, inputs_buffers, offset,
+        size_m, size_n, protocol_buffers.simple_pull, inputs_buffer, offset,
         count);
   else
     static_assert(false, "a protocol with no recv_reduce_send");

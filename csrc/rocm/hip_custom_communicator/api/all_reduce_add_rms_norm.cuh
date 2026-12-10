@@ -200,11 +200,11 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
   InputTables& tables = s.input_tables;
   const int64_t slot = zero_copy ? free_slot(tables) : -1;
   if (zero_copy && slot < 0) return error_code(Error::tables_full);
-  const InputsBuffers inputs_buffers =
-      zero_copy ? registered_inputs_buffers(s, tables.device + slot * s.world,
-                                            input_stride_m, input_stride_n,
-                                            input_size_m, input_size_n)
-                : copied_inputs_buffers();
+  const InputsBuffer inputs_buffer =
+      zero_copy ? registered_inputs_buffer(s, tables.device + slot * s.world,
+                                           input_stride_m, input_stride_n,
+                                           input_size_m, input_size_n)
+                : empty_inputs_buffer();
 
   for (const auto& i : kAllReduceAddRmsNormInstances)
     if (i.algorithm == algorithm && i.protocol == protocol &&
@@ -278,7 +278,7 @@ ErrorCode hip_custom_communicator_all_reduce_add_rms_norm(
         static_cast<T*>(residual_output_ptr), residual_output_stride_m,
         residual_output_stride_n, static_cast<int>(residual_output_size_m),
         static_cast<int>(residual_output_size_n), *protocol_buffers,
-        inputs_buffers, eps);
+        inputs_buffer, chunk_size_m(*protocol_buffers), eps);
   };
   if (dtype == at::ScalarType::BFloat16 &&
       weight_dtype == at::ScalarType::Float)

@@ -30,7 +30,7 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
     int64_t output_stride_m, int64_t output_stride_n,
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
     int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
-    float eps) {
+    int chunk_size_m, float eps) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "the Simple protocols' fused one-shot is exact, a row a tile");
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
@@ -47,12 +47,7 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
   // inbox slot holds. Each range to every rank (send_all), then every rank's
   // copy of it summed and the op's step taken on the rows that end in it
   // (recv_reduce_add_rms_norm_copy). The ranks meet only inside the two.
-  const int range = CHUNKED
-                        ? (PROTOCOL == Protocol::simple_push
-                               ? protocol_buffers.simple_push.inbox_size_m
-                               : protocol_buffers.simple_pull.inbox_size_m) *
-                              kTileN
-                        : n;
+  const int range = CHUNKED ? chunk_size_m * kTileN : n;
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -86,7 +81,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
     int64_t output_stride_m, int64_t output_stride_n,
     DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
     int64_t residual_output_stride_n, ProtocolBuffers& protocol_buffers,
-    const InputsBuffers& inputs_buffers, float eps) {
+    const InputsBuffer& inputs_buffer, int chunk_size_m, float eps) {
   static_assert(TILE_M == 1,
                 "the Simple protocols' fused two-shot is a row a tile");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
@@ -107,11 +102,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   const int rows_a_block = (m + grid - 1) / grid;
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
   const int row1 = min(m, row0 + rows_a_block);
-  const int step = WORLD *
-                   (PROTOCOL == Protocol::simple_push
-                        ? protocol_buffers.simple_push.inbox_size_m
-                        : protocol_buffers.simple_pull.inbox_size_m) *
-                   kTileN;
+  const int step = WORLD * chunk_size_m * kTileN;
   const int range = step >= n ? step / n * n : step;
   // Each range: every rank its part (send), the parts that came summed and
   // the sum to every rank (recv_reduce_send), the sums stored and the op's
@@ -128,7 +119,7 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
         offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
-        m, n, protocol_buffers, inputs_buffers, offset, count);
+        m, n, protocol_buffers, inputs_buffer, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
               WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
@@ -159,7 +150,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
         int residual_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffers inputs_buffers, float eps) {
+        InputsBuffer inputs_buffer, int chunk_size_m, float eps) {
   // The ranks meet inside the primitives (primitives/), which wait and post
   // as a Simple protocol does: simple_push or simple_pull.
   static_assert(
@@ -173,7 +164,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
         weight_stride_n, output_ptr, output_stride_m, output_stride_n,
         residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
-        protocol_buffers, eps);
+        protocol_buffers, chunk_size_m, eps);
   else if constexpr (ALGORITHM == AllReduceAddRmsNormKernelAlgorithm::two_shot)
     all_reduce_add_rms_norm_two_shot<PROTOCOL, RESIDUAL, QUANTIZE_INT4, DTYPE,
                                      WEIGHT_DTYPE, WORLD, TILE_M, TILE_N,
@@ -183,7 +174,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         residual_ptr, residual_stride_m, residual_stride_n, weight_ptr,
         weight_stride_n, output_ptr, output_stride_m, output_stride_n,
         residual_output_ptr, residual_output_stride_m, residual_output_stride_n,
-        protocol_buffers, inputs_buffers, eps);
+        protocol_buffers, inputs_buffer, chunk_size_m, eps);
 }
 
 }  // namespace hip_custom_communicator

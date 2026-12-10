@@ -26,8 +26,8 @@ DINLINE void post(BUFFERS& protocol_buffers) {
   if constexpr (kWaves > 1) __syncthreads();
   if (tid < WORLD) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self >= protocol_buffers.counters_size_peer))
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
+         self >= protocol_buffers.counters.size_peer))
       report_error(__FILE__, __LINE__);
     // Rank tid's entry of the table, each lane its own: every entry is read as
     // a scalar and a lane keeps its rank's.
@@ -35,7 +35,7 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[entry]);
+          ((CountersTable)protocol_buffers.counters.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -51,9 +51,9 @@ DINLINE void post(BUFFERS& protocol_buffers) {
     (void)__scoped_atomic_fetch_add(
         theirs +
             static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
+                protocol_buffers.counters.stride_kind +
+            int64_t{blockIdx.x} * protocol_buffers.counters.stride_block +
+            int64_t{self} * protocol_buffers.counters.stride_peer,
         1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
 }
@@ -149,14 +149,14 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   // This rank's slot in each receiver's inbox.
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
-  const int inbox_m = protocol_buffers.inbox_size_m;
+  const int inbox_m = protocol_buffers.inbox.size_m;
   const int bank_rows = inbox_m / kLlBanks;
   const uint32_t half =
-      static_cast<uint32_t>(protocol_buffers.inbox_stride_m * kElemBytes);
+      static_cast<uint32_t>(protocol_buffers.inbox.stride_m * kElemBytes);
   const int64_t slot_bytes = int64_t{self} *
-                             protocol_buffers.inbox_stride_slot * kElemBytes *
+                             protocol_buffers.inbox.stride_slot * kElemBytes *
                              kLineScale;
 
   // This wave's step (STEPS), and the tile's: the next after the one the
@@ -167,13 +167,13 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
     report_error(__FILE__, __LINE__);
   uint32_t* const step_at =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
-      int64_t{wave} * protocol_buffers.steps_stride_wave;
+      protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+      int64_t{wave} * protocol_buffers.steps.stride_wave;
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
@@ -201,10 +201,9 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
         continue;
     // One peer for the wave: its memory's address is scalar.
     const int owner = __builtin_amdgcn_readfirstlane(r);
-    char* const slot =
-        ((InboxTable)protocol_buffers
-             .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
-        slot_bytes;
+    char* const slot = ((InboxTable)protocol_buffers.inbox
+                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+                       slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =
@@ -304,14 +303,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // This rank's slot in each receiver's inbox.
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
-  const int inbox_m = protocol_buffers.inbox_size_m;
+  const int inbox_m = protocol_buffers.inbox.size_m;
   const int bank_rows = inbox_m / kLamportBanks;
   const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
   const int64_t slot_bytes = int64_t{self} *
-                             protocol_buffers.inbox_stride_slot *
+                             protocol_buffers.inbox.stride_slot *
                              int64_t{sizeof(DTYPE)};
 
   // This wave's step (STEPS), and the tile's: the next after the one the
@@ -322,13 +321,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
     report_error(__FILE__, __LINE__);
   uint32_t* const step_at =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
-      int64_t{wave} * protocol_buffers.steps_stride_wave;
+      protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+      int64_t{wave} * protocol_buffers.steps.stride_wave;
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
@@ -356,10 +355,9 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         continue;
     // One peer for the wave: its memory's address is scalar.
     const int owner = __builtin_amdgcn_readfirstlane(r);
-    char* const slot =
-        ((InboxTable)protocol_buffers
-             .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
-        slot_bytes;
+    char* const slot = ((InboxTable)protocol_buffers.inbox
+                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+                       slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =
@@ -419,12 +417,12 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
-  const int per_phase = protocol_buffers.inbox_size_m;
+  const int per_phase = protocol_buffers.inbox.size_m;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
@@ -437,28 +435,28 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
     report_error(__FILE__, __LINE__);
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
-        protocol_buffers.steps_ptr +
-            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
-            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        protocol_buffers.steps.ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+            int64_t{wave} * protocol_buffers.steps.stride_wave,
         __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
   const uint32_t next = protocol_buffers.step + 1u;
   // The block's own region (REGIONS) in it.
   const int64_t region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(next % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox_size_m;
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
   const int64_t slot_offset = region + int64_t{self} *
-                                           protocol_buffers.inbox_stride_slot *
+                                           protocol_buffers.inbox.stride_slot *
                                            int64_t{sizeof(DTYPE)};
   const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
@@ -491,8 +489,8 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int r = 0; r < WORLD; ++r) {
       const int owner = __builtin_amdgcn_readfirstlane(r);
       char* const slot =
-          ((InboxTable)protocol_buffers
-               .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+          ((InboxTable)protocol_buffers.inbox
+               .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
           slot_offset;
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
@@ -544,12 +542,12 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
     report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
   // The range's pieces: kTileN elements each, an inbox row each.
   const int tiles = (count + kTileN - 1) / kTileN;
-  const int per_phase = protocol_buffers.inbox_size_m;
+  const int per_phase = protocol_buffers.inbox.size_m;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
@@ -562,32 +560,32 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   const int wave = __builtin_amdgcn_readfirstlane(
       static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
     report_error(__FILE__, __LINE__);
   if (protocol_buffers.step == 0)
     protocol_buffers.step = __scoped_atomic_load_n(
-        protocol_buffers.steps_ptr +
-            int64_t{blockIdx.x} * protocol_buffers.steps_stride_block +
-            int64_t{wave} * protocol_buffers.steps_stride_wave,
+        protocol_buffers.steps.ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+            int64_t{wave} * protocol_buffers.steps.stride_wave,
         __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
   const uint32_t next = protocol_buffers.step + 1u;
   // The block's own region (REGIONS) in it.
   const int64_t region =
-      int64_t{blockIdx.x} * protocol_buffers.inbox_stride_block +
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(next % kSimpleBanks) *
-          protocol_buffers.inbox_stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox_size_m;
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
   const int64_t slot_bytes =
-      protocol_buffers.inbox_stride_slot * int64_t{sizeof(DTYPE)};
+      protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
   const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox_stride_m * int64_t{sizeof(DTYPE)});
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
   // This rank's own inbox: its address is scalar.
   char* const output =
       static_cast<char*>(
-          ((InboxTable)protocol_buffers
-               .inbox_ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
+          ((InboxTable)protocol_buffers.inbox
+               .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
 
   // The phase's tiles.

@@ -257,11 +257,11 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
   InputTables& tables = s.input_tables;
   const int64_t slot = zero_copy ? free_slot(tables) : -1;
   if (zero_copy && slot < 0) return error_code(Error::tables_full);
-  const InputsBuffers inputs_buffers =
-      zero_copy ? registered_inputs_buffers(s, tables.device + slot * s.world,
-                                            input_stride_m, input_stride_n,
-                                            input_size_m, input_size_n)
-                : copied_inputs_buffers();
+  const InputsBuffer inputs_buffer =
+      zero_copy ? registered_inputs_buffer(s, tables.device + slot * s.world,
+                                           input_stride_m, input_stride_n,
+                                           input_size_m, input_size_n)
+                : empty_inputs_buffer();
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceAddAttnResRmsNormInstances)
@@ -347,8 +347,8 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
         static_cast<int>(output_size_n), static_cast<T*>(block_output_ptr),
         block_output_stride_m, block_output_stride_n,
         static_cast<int>(block_output_size_m),
-        static_cast<int>(block_output_size_n), *protocol_buffers,
-        inputs_buffers, num_blocks, eps, output_eps);
+        static_cast<int>(block_output_size_n), *protocol_buffers, inputs_buffer,
+        chunk_size_m(*protocol_buffers), num_blocks, eps, output_eps);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16, c10::BFloat16>();

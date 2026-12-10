@@ -100,22 +100,13 @@ inline std::optional<LlBuffers> layout_ll_buffers(
   const int64_t row = m.unfenced_slot_bytes / e;
   return LlBuffers{
       s.rank,
-      m.unfenced_ptr_array,
-      s.world,
-      kLlBanks * m.unfenced_blocks * row,
-      row,
-      int64_t{1},
-      s.world,
-      static_cast<int>(kLlBanks * m.unfenced_blocks),
-      static_cast<int>(row),
-      s.steps + static_cast<int>(Protocol::ll) * s.step_blocks * kStepWaves,
-      int64_t{kStepWaves},
-      int64_t{1},
-      static_cast<int>(s.step_blocks),
-      kStepWaves,
-      s.status_device,
-      int64_t{1},
-      kStatusFields,
+      {m.unfenced_ptr_array, s.world, kLlBanks * m.unfenced_blocks * row, row,
+       int64_t{1}, s.world, static_cast<int>(kLlBanks * m.unfenced_blocks),
+       static_cast<int>(row)},
+      {s.steps + static_cast<int>(Protocol::ll) * s.step_blocks * kStepWaves,
+       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+       kStepWaves},
+      {s.status_device, int64_t{1}, kStatusFields},
       s.timeout_ticks};
 }
 
@@ -131,25 +122,18 @@ inline std::optional<LamportBuffers> layout_lamport_buffers(
       blocks > m.lamport_blocks)
     return std::nullopt;
   const int64_t row = m.unfenced_slot_bytes / e;
-  return LamportBuffers{s.rank,
-                        m.lamport_ptr_array,
-                        s.world,
-                        kLamportBanks * m.lamport_blocks * row,
-                        row,
-                        int64_t{1},
-                        s.world,
-                        static_cast<int>(kLamportBanks * m.lamport_blocks),
-                        static_cast<int>(row),
-                        s.steps + static_cast<int>(Protocol::lamport) *
-                                      s.step_blocks * kStepWaves,
-                        int64_t{kStepWaves},
-                        int64_t{1},
-                        static_cast<int>(s.step_blocks),
-                        kStepWaves,
-                        s.status_device,
-                        int64_t{1},
-                        kStatusFields,
-                        s.timeout_ticks};
+  return LamportBuffers{
+      s.rank,
+      {m.lamport_ptr_array, s.world, kLamportBanks * m.lamport_blocks * row,
+       row, int64_t{1}, s.world,
+       static_cast<int>(kLamportBanks * m.lamport_blocks),
+       static_cast<int>(row)},
+      {s.steps +
+           static_cast<int>(Protocol::lamport) * s.step_blocks * kStepWaves,
+       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+       kStepWaves},
+      {s.status_device, int64_t{1}, kStatusFields},
+      s.timeout_ticks};
 }
 
 // simple_push's: fixed regions (REGIONS), a block's own in each of
@@ -171,15 +155,18 @@ inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePushBuffers{
-      s.rank, m.simple_push_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
-      row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
-      static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank,
-      m.simple_push_counters_ptr_array, s.world, m.max_blocks * s.world,
-      int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world,
-      s.steps +
-          static_cast<int>(Protocol::simple_push) * s.step_blocks * kStepWaves,
-      int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
-      kStepWaves, s.status_device, int64_t{1}, kStatusFields, s.timeout_ticks,
+      s.rank,
+      {m.simple_push_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
+       row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
+       static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
+      {m.simple_push_counters_ptr_array, s.world, m.max_blocks * s.world,
+       int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world},
+      {s.steps +
+           static_cast<int>(Protocol::simple_push) * s.step_blocks * kStepWaves,
+       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+       kStepWaves},
+      {s.status_device, int64_t{1}, kStatusFields},
+      s.timeout_ticks,
       // The phase's step: none until the kernel reads it.
       0u};
 }
@@ -198,15 +185,18 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePullBuffers{
-      s.rank, m.simple_pull_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
-      row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
-      static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank,
-      m.simple_pull_counters_ptr_array, s.world, m.max_blocks * s.world,
-      int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world,
-      s.steps +
-          static_cast<int>(Protocol::simple_pull) * s.step_blocks * kStepWaves,
-      int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
-      kStepWaves, s.status_device, int64_t{1}, kStatusFields, s.timeout_ticks,
+      s.rank,
+      {m.simple_pull_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
+       row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
+       static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
+      {m.simple_pull_counters_ptr_array, s.world, m.max_blocks * s.world,
+       int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world},
+      {s.steps +
+           static_cast<int>(Protocol::simple_pull) * s.step_blocks * kStepWaves,
+       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+       kStepWaves},
+      {s.status_device, int64_t{1}, kStatusFields},
+      s.timeout_ticks,
       // The phase's step: none until the kernel reads it.
       0u};
 }
@@ -256,27 +246,38 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
   return std::nullopt;
 }
 
-// Where a launch's parts are read from (InputsBuffers): the registered
-// input's tables and layout for a zero-copy launch, else copied.
-inline InputsBuffers copied_inputs_buffers() {
-  InputsBuffers inputs_buffers;
-  inputs_buffers.inputs = Inputs::copied;
-  inputs_buffers.copied = CopiedInputsBuffer{};
-  return inputs_buffers;
+// The rows a step of the launch's op carries (its chunk's rows), a kernel
+// argument: a Simple protocol's chunk's rows; LL's and Lamport's one row.
+inline int chunk_size_m(const ProtocolBuffers& protocol_buffers) {
+  switch (protocol_buffers.protocol) {
+    case Protocol::ll:
+      return 1;
+    case Protocol::lamport:
+      return 1;
+    case Protocol::simple_push:
+      return protocol_buffers.simple_push.inbox.size_m;
+    case Protocol::simple_pull:
+      return protocol_buffers.simple_pull.inbox.size_m;
+  }
+  return 0;
 }
 
-inline InputsBuffers registered_inputs_buffers(
+// A zero-copy launch's registered input (InputsBuffer): its slot of the input
+// tables and the input's layout.
+inline InputsBuffer registered_inputs_buffer(
     const CommsState& s, const void* const* inputs_ptr_array, int64_t stride_m,
     int64_t stride_n, int64_t size_m, int64_t size_n) {
-  InputsBuffers inputs_buffers;
-  inputs_buffers.inputs = Inputs::registered;
-  inputs_buffers.registered = RegisteredInputsBuffer{inputs_ptr_array,
-                                                     s.world,
-                                                     stride_m,
-                                                     stride_n,
-                                                     static_cast<int>(size_m),
-                                                     static_cast<int>(size_n)};
-  return inputs_buffers;
+  return InputsBuffer{inputs_ptr_array,
+                      s.world,
+                      stride_m,
+                      stride_n,
+                      static_cast<int>(size_m),
+                      static_cast<int>(size_n)};
+}
+
+// A launch that copies its parts registers no input: the empty buffer.
+inline InputsBuffer empty_inputs_buffer() {
+  return InputsBuffer{nullptr, 0, 0, 0, 0, 0};
 }
 
 }  // namespace hip_custom_communicator::internal

@@ -34,8 +34,8 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
     int64_t prefix_output_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
     int64_t output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    ProtocolBuffers& protocol_buffers, int num_blocks, float eps,
-    float output_eps) {
+    ProtocolBuffers& protocol_buffers, int chunk_size_m, int num_blocks,
+    float eps, float output_eps) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "the Simple protocols' fused one-shot is exact, a row a tile");
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
@@ -53,12 +53,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_one_shot(
   // copy of it summed and the op's step taken on the rows that end in it
   // (recv_reduce_add_attn_res_rms_norm_copy). The ranks meet only inside the
   // two.
-  const int range = CHUNKED
-                        ? (PROTOCOL == Protocol::simple_push
-                               ? protocol_buffers.simple_push.inbox_size_m
-                               : protocol_buffers.simple_pull.inbox_size_m) *
-                              kTileN
-                        : n;
+  const int range = CHUNKED ? chunk_size_m * kTileN : n;
   (void)prefix_stride_n;
   (void)blocks_stride_n;
   (void)norm_weight_stride_n;
@@ -102,8 +97,8 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
     int64_t prefix_output_stride_n, DTYPE* output_ptr, int64_t output_stride_m,
     int64_t output_stride_n, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int64_t block_output_stride_n,
-    ProtocolBuffers& protocol_buffers, const InputsBuffers& inputs_buffers,
-    int num_blocks, float eps, float output_eps) {
+    ProtocolBuffers& protocol_buffers, const InputsBuffer& inputs_buffer,
+    int chunk_size_m, int num_blocks, float eps, float output_eps) {
   static_assert(TILE_M == 1,
                 "the Simple protocols' fused two-shot is a row a tile");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
@@ -125,11 +120,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
   // A step carries one part a peer, as many elements as the block's inbox
   // slot holds: whole rows a range where a row's parts fit a step, else a
   // piece of a row.
-  const int step = WORLD *
-                   (PROTOCOL == Protocol::simple_push
-                        ? protocol_buffers.simple_push.inbox_size_m
-                        : protocol_buffers.simple_pull.inbox_size_m) *
-                   kTileN;
+  const int step = WORLD * chunk_size_m * kTileN;
   const int range = step >= n ? step / n * n : step;
   // Each range: every rank its part (send), the parts that came summed and
   // the sum to every rank (recv_reduce_send), the sums stored and the op's
@@ -150,7 +141,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_two_shot(
         offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
-        m, n, protocol_buffers, inputs_buffers, offset, count);
+        m, n, protocol_buffers, inputs_buffer, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
               WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
@@ -191,7 +182,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         DTYPE* __restrict__ block_output_ptr, int64_t block_output_stride_m,
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffers inputs_buffers, int num_blocks, float eps,
+        InputsBuffer inputs_buffer, int chunk_size_m, int num_blocks, float eps,
         float output_eps) {
   // The ranks meet inside the primitives (primitives/), which wait and post
   // as a Simple protocol does: simple_push or simple_pull.
@@ -210,7 +201,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         prefix_output_stride_m, prefix_output_stride_n, output_ptr,
         output_stride_m, output_stride_n, block_output_ptr,
         block_output_stride_m, block_output_stride_n, protocol_buffers,
-        num_blocks, eps, output_eps);
+        chunk_size_m, num_blocks, eps, output_eps);
   else if constexpr (ALGORITHM == AllReduceAddAttnResRmsNormAlgorithm::two_shot)
     all_reduce_add_attn_res_rms_norm_two_shot<
         PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K, BLOCK_X,
@@ -223,7 +214,7 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         prefix_output_stride_m, prefix_output_stride_n, output_ptr,
         output_stride_m, output_stride_n, block_output_ptr,
         block_output_stride_m, block_output_stride_n, protocol_buffers,
-        inputs_buffers, num_blocks, eps, output_eps);
+        inputs_buffer, chunk_size_m, num_blocks, eps, output_eps);
 }
 
 }  // namespace hip_custom_communicator
