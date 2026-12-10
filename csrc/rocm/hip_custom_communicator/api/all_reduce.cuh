@@ -120,9 +120,7 @@ ErrorCode hip_custom_communicator_all_reduce(
 
   // The message a block sends a round, in elements: the two-shot's tile
   // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
-  if (two_shot && protocol != Protocol::simple_push &&
-      protocol != Protocol::simple_pull)
-    return error_code(Error::not_built);
+  if (two_shot && protocol == Protocol::ll) return error_code(Error::not_built);
   const int64_t elems = pack_bytes / e;
   const bool simple_protocol =
       protocol == Protocol::simple_push || protocol == Protocol::simple_pull;

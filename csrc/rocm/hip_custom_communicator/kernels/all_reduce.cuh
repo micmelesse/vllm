@@ -71,9 +71,7 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                                  ProtocolBuffers& protocol_buffers,
                                  const InputsBuffer& inputs_buffer,
                                  int chunk_size_m) {
-  static_assert(
-      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
-      "the two-shot is simple_push or simple_pull");
+  static_assert(PROTOCOL != Protocol::ll, "LL has no two-shot");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
   // THE CHUNKING. A step carries one part a peer: as many elements as the
   // block's inbox slot holds (its rows of kTileN), or fewer so that every
