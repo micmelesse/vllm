@@ -1,10 +1,9 @@
 #pragma once
 
 // A two-shot's first step: each peer its share of the block's chunk.
-// The file, top to bottom: the helpers (namespace internal::send: a failed
-// check, the INT4 encode), one leaf a protocol (simple_push, simple_pull), each
-// straight through (where the pieces go, the pieces moved, the post), and the
-// public function, which only picks the protocol's leaf.
+// One function a protocol (send_<protocol>), each all of its protocol: where
+// the chunk's pieces go, the pieces moved, the post. The public function only
+// picks the protocol's.
 
 #include "common.cuh"
 #include "constants.cuh"
@@ -14,13 +13,11 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
-
-namespace internal::send {
+namespace hip_custom_communicator::kernels::primitives {
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void post(BUFFERS& protocol_buffers) {
+DINLINE void send_post(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -71,10 +68,10 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
-                         int64_t input_stride_n, int size_m, int size_n,
-                         SimplePushBuffers& protocol_buffers, int offset,
-                         int count) {
+DINLINE void send_simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
+                              int64_t input_stride_n, int size_m, int size_n,
+                              SimplePushBuffers& protocol_buffers, int offset,
+                              int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -364,7 +361,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   // more to each peer's tail, a lane a peer. The receivers' wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A simple_pull two-shot send (the reduce-scatter's): each of the phase's
@@ -377,10 +374,10 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
-                         int64_t input_stride_n, int size_m, int size_n,
-                         SimplePullBuffers& protocol_buffers, int offset,
-                         int count) {
+DINLINE void send_simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
+                              int64_t input_stride_n, int size_m, int size_n,
+                              SimplePullBuffers& protocol_buffers, int offset,
+                              int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -636,7 +633,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   // then one more to each peer's tail, a lane a peer. The readers' wait
   // advances the step.
   if constexpr (!ZERO_COPY) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A Lamport two-shot send (the reduce-scatter's): the phase's tile of each
@@ -647,9 +644,10 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 // the data is the signal, so nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
-                     int64_t input_stride_n, int size_m, int size_n,
-                     LamportBuffers& protocol_buffers, int offset, int count) {
+DINLINE void send_lamport(const DTYPE* input_ptr, int64_t input_stride_m,
+                          int64_t input_stride_n, int size_m, int size_n,
+                          LamportBuffers& protocol_buffers, int offset,
+                          int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
                 "the sentinel is a 2-byte NaN");
@@ -790,8 +788,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
-}  // namespace internal::send
-
 // A two-shot's send (the reduce-scatter's), a phase of it: the block's tiles
 // first, first + grid, ... of the input's slices (tiles of them, a slice
 // `slice` elements of the size_m x size_n input), each to its lane group's
@@ -804,7 +800,7 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int size_m, int size_n,
                   ProtocolBuffers& protocol_buffers, int offset, int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    internal::report_error(__FILE__, __LINE__);
+    report_error(__FILE__, __LINE__);
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_push ||
                     PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is a Simple protocol's");
@@ -814,24 +810,22 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
   static_assert(PROTOCOL != Protocol::lamport || !TAIL,
                 "a Lamport two-shot has no tail");
   if constexpr (PROTOCOL == Protocol::lamport)
-    internal::send::lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
-                            BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    send_lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
+                 WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers.lamport, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::send::simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                ZERO_COPY, QUANTIZE_INT4>(
+    send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                     PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers.simple_push, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_pull)
-    internal::send::simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-                                WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                                ZERO_COPY, QUANTIZE_INT4>(
+    send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                     PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,
         protocol_buffers.simple_pull, offset, count);
   else
     static_assert(false, "a protocol with no send");
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

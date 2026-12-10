@@ -1,9 +1,9 @@
 #pragma once
 
 // A one-shot's last step: every peer's copy of the block's chunk in, summed,
-// written to the output. One function a protocol (namespace internal), each all
-// of its protocol: the wait, where the chunk's pieces are, the pieces moved,
-// the post. The public function only picks the protocol's.
+// written to the output. One function a protocol (recv_reduce_copy_<protocol>),
+// each all of its protocol: the wait, where the chunk's pieces are, the pieces
+// moved, the post. The public function only picks the protocol's.
 
 #include "common.cuh"
 #include "constants.cuh"
@@ -13,9 +13,7 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
-
-namespace internal::recv_reduce_copy {
+namespace hip_custom_communicator::kernels::primitives {
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -25,7 +23,7 @@ namespace internal::recv_reduce_copy {
 // this wait may already have posted the next phase (it cannot pass that
 // without this block's post), so either is here.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void wait(BUFFERS& protocol_buffers) {
+DINLINE void recv_reduce_copy_wait(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -159,9 +157,10 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // and stored into the output.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
-                int64_t output_stride_n, int size_m, int size_n,
-                LlBuffers& protocol_buffers, int offset, int count) {
+DINLINE void recv_reduce_copy_ll(DTYPE* output_ptr, int64_t output_stride_m,
+                                 int64_t output_stride_n, int size_m,
+                                 int size_n, LlBuffers& protocol_buffers,
+                                 int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -499,9 +498,12 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
 // rank order, rounded once and stored into the output.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
-                     int64_t output_stride_n, int size_m, int size_n,
-                     LamportBuffers& protocol_buffers, int offset, int count) {
+DINLINE void recv_reduce_copy_lamport(DTYPE* output_ptr,
+                                      int64_t output_stride_m,
+                                      int64_t output_stride_n, int size_m,
+                                      int size_n,
+                                      LamportBuffers& protocol_buffers,
+                                      int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -818,10 +820,12 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
 // Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
-                         int64_t output_stride_n, int size_m, int size_n,
-                         SimplePushBuffers& protocol_buffers, int offset,
-                         int count) {
+DINLINE void recv_reduce_copy_simple_push(DTYPE* output_ptr,
+                                          int64_t output_stride_m,
+                                          int64_t output_stride_n, int size_m,
+                                          int size_n,
+                                          SimplePushBuffers& protocol_buffers,
+                                          int offset, int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_push tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -849,7 +853,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
-  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_copy_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
@@ -935,10 +939,12 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 // output. Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
-                         int64_t output_stride_n, int size_m, int size_n,
-                         SimplePullBuffers& protocol_buffers, int offset,
-                         int count) {
+DINLINE void recv_reduce_copy_simple_pull(DTYPE* output_ptr,
+                                          int64_t output_stride_m,
+                                          int64_t output_stride_n, int size_m,
+                                          int size_n,
+                                          SimplePullBuffers& protocol_buffers,
+                                          int offset, int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
                 "a simple_pull tile is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
@@ -966,7 +972,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
-  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_copy_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
@@ -1040,8 +1046,6 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   }
 }
 
-}  // namespace internal::recv_reduce_copy
-
 // A one-shot's recv_reduce_copy, a phase of it: the block's tiles first,
 // first + grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n
 // output, a Simple phase a chunk's rows of them, an LL or Lamport phase one),
@@ -1057,32 +1061,29 @@ DINLINE void recv_reduce_copy(DTYPE* output_ptr, int64_t output_stride_m,
                               ProtocolBuffers& protocol_buffers, int offset,
                               int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    internal::report_error(__FILE__, __LINE__);
+    report_error(__FILE__, __LINE__);
   if constexpr (PROTOCOL == Protocol::ll)
-    internal::recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                                   BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    recv_reduce_copy_ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
+                        BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers.ll, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport)
-    internal::recv_reduce_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                        TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                        PACK_BYTES>(
+    recv_reduce_copy_lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                             BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers.lamport, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                            TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                            PACK_BYTES>(
+    recv_reduce_copy_simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers.simple_push, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_pull)
-    internal::recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
-                                            TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                            PACK_BYTES>(
+    recv_reduce_copy_simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, size_m, size_n,
         protocol_buffers.simple_pull, offset, count);
   else
     static_assert(false, "a protocol with no recv_reduce_copy");
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

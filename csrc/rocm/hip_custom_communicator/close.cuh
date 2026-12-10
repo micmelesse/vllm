@@ -8,7 +8,6 @@
 
 ErrorCode hip_custom_communicator_close(int64_t state, bool alone) {
   using namespace hip_custom_communicator;
-  using namespace hip_custom_communicator::internal;
   if (state == 0) return error_code(Error::not_open);
   auto* s = reinterpret_cast<CommsState*>(state);
   ErrorCode first;

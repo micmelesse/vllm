@@ -15,9 +15,7 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
-
-namespace internal::add_attn_res_rms_norm {
+namespace hip_custom_communicator::kernels::primitives {
 
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
@@ -27,7 +25,7 @@ namespace internal::add_attn_res_rms_norm {
 // its eight's, its row of sixteen's, then the row before's, then the half
 // before's. The wave's last lane then holds the whole sum, and every lane
 // reads it.
-DINLINE float wave_sum(float value) {
+DINLINE float add_attn_res_rms_norm_wave_sum(float value) {
   float total = value;
   total = __builtin_bit_cast(
               float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
@@ -60,12 +58,13 @@ DINLINE float wave_sum(float value) {
 // Calls f with the integral_constant that equals value, of those below COUNT:
 // a run-time number picks the code built for it.
 template <int COUNT, typename F, int AT = 0>
-DINLINE void one_below(int value, F&& f) {
+DINLINE void add_attn_res_rms_norm_one_below(int value, F&& f) {
   if constexpr (AT < COUNT) {
     if (value == AT)
       f(std::integral_constant<int, AT>{});
     else
-      one_below<COUNT, F, AT + 1>(value, static_cast<F&&>(f));
+      add_attn_res_rms_norm_one_below<COUNT, F, AT + 1>(value,
+                                                        static_cast<F&&>(f));
   }
 }
 
@@ -73,7 +72,7 @@ DINLINE void one_below(int value, F&& f) {
 // whole row): the prefix added and stored, the softmax over the earlier
 // blocks and the new prefix, the output's norm, the output stored.
 template <int TILE_K, int BLOCK_X, int WAVE_SIZE, typename DTYPE, int K, int P>
-DINLINE void row_in_registers(
+DINLINE void add_attn_res_rms_norm_row_in_registers(
     const DTYPE (&sum)[1][K][P], const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
     int64_t blocks_stride_r, const DTYPE* norm_weight_ptr,
@@ -348,7 +347,7 @@ DINLINE void row_in_registers(
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
           float total = (sums)[0][value];
-          total = wave_sum(total);
+          total = add_attn_res_rms_norm_wave_sum(total);
           (sums)[0][value] = total;
         }
         if (threadIdx.x % WAVE_SIZE == 0) {
@@ -402,7 +401,7 @@ DINLINE void row_in_registers(
       softmax_step(src0, std::integral_constant<int, TILE_K>{},
                    std::false_type{});
     // The blocks left over, fewer than TILE_K, go with the prefix.
-    one_below<TILE_K>(num_blocks - full, [&](auto left) {
+    add_attn_res_rms_norm_one_below<TILE_K>(num_blocks - full, [&](auto left) {
       softmax_step(full, left, std::true_type{});
     });
     float inv_den[ROWS];
@@ -465,7 +464,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int value = 0; value < kValues; ++value) {
         float total = (ss)[0][value];
-        total = wave_sum(total);
+        total = add_attn_res_rms_norm_wave_sum(total);
         (ss)[0][value] = total;
       }
       if (threadIdx.x % WAVE_SIZE == 0) {
@@ -534,7 +533,7 @@ DINLINE void row_in_registers(
 // shared memory), the output's norm over the spans, the output.
 template <int TILE_K, int BLOCK_X, int WAVE_SIZE, int K, int P, bool CHUNKED,
           typename DTYPE>
-DINLINE void row_stored(
+DINLINE void add_attn_res_rms_norm_row_stored(
     const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
     int64_t blocks_stride_m, int64_t blocks_stride_r,
     const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
@@ -810,7 +809,7 @@ DINLINE void row_stored(
 #pragma unroll
           for (int value = 0; value < kValues; ++value) {
             float total = (sums)[0][value];
-            total = wave_sum(total);
+            total = add_attn_res_rms_norm_wave_sum(total);
             (sums)[0][value] = total;
           }
           if (threadIdx.x % WAVE_SIZE == 0) {
@@ -977,7 +976,7 @@ DINLINE void row_stored(
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
           float total = (ss)[0][value];
-          total = wave_sum(total);
+          total = add_attn_res_rms_norm_wave_sum(total);
           (ss)[0][value] = total;
         }
         if (threadIdx.x % WAVE_SIZE == 0) {
@@ -1201,7 +1200,7 @@ DINLINE void row_stored(
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
     }
-    row_in_registers<TILE_K, BLOCK_X, WAVE_SIZE>(
+    add_attn_res_rms_norm_row_in_registers<TILE_K, BLOCK_X, WAVE_SIZE>(
         sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
         blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
         prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
@@ -1209,8 +1208,6 @@ DINLINE void row_stored(
         offs_m, num_blocks, eps, output_eps);
   }
 }
-
-}  // namespace internal::add_attn_res_rms_norm
 
 template <int TILE_K, bool CHUNKED, typename DTYPE, int TILE_N, int BLOCK_X,
           int WAVE_SIZE, int PACK_BYTES>
@@ -1229,8 +1226,8 @@ DINLINE void add_attn_res_rms_norm(
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = row0; row < row1; ++row)
-    internal::add_attn_res_rms_norm::row_stored<TILE_K, BLOCK_X, WAVE_SIZE, K,
-                                                P, CHUNKED, DTYPE>(
+    add_attn_res_rms_norm_row_stored<TILE_K, BLOCK_X, WAVE_SIZE, K, P, CHUNKED,
+                                     DTYPE>(
         prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
         blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
         prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
@@ -1238,4 +1235,4 @@ DINLINE void add_attn_res_rms_norm(
         num_blocks, eps, output_eps);
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

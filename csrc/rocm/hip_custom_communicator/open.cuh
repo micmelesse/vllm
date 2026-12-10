@@ -17,7 +17,6 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
                                       int64_t input_table_slots,
                                       double timeout_seconds) {
   using namespace hip_custom_communicator;
-  using namespace hip_custom_communicator::internal;
 
   c10::intrusive_ptr<c10d::ProcessGroup> process_group;
   try {
@@ -289,7 +288,6 @@ OpenWire hip_custom_communicator_open(const std::string& group, int64_t device,
 // No copy; the views live as long as the communicator.
 std::vector<torch::Tensor> hip_custom_communicator_inspect(int64_t state) {
   using namespace hip_custom_communicator;
-  using namespace hip_custom_communicator::internal;
   TORCH_CHECK(state != 0, "hip_custom_communicator_inspect: not open");
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   const auto on = torch::TensorOptions().device(torch::kCUDA, s.device.index);

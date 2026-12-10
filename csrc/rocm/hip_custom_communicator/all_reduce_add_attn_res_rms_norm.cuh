@@ -23,7 +23,6 @@ ErrorCode hip_custom_communicator_all_reduce_add_attn_res_rms_norm(
     const std::string& quantization_name, int64_t pack_bytes,
     int64_t chunk_size) {
   using namespace hip_custom_communicator;
-  using namespace hip_custom_communicator::internal;
 
   if (state == 0) return error_code(Error::not_open);
 

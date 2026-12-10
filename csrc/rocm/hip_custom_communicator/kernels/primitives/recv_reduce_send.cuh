@@ -1,9 +1,9 @@
 #pragma once
 
 // A two-shot's second step: the peers' parts of the block's chunk in, their sum
-// out to every peer. One function a protocol (namespace internal), each all of
-// its protocol: the wait, where the chunk's pieces are, the pieces moved, the
-// post. The public function only picks the protocol's.
+// out to every peer. One function a protocol (recv_reduce_send_<protocol>),
+// each all of its protocol: the wait, where the chunk's pieces are, the pieces
+// moved, the post. The public function only picks the protocol's.
 
 #include "common.cuh"
 #include "constants.cuh"
@@ -13,9 +13,7 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
-
-namespace internal::recv_reduce_send {
+namespace hip_custom_communicator::kernels::primitives {
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -25,7 +23,7 @@ namespace internal::recv_reduce_send {
 // this wait may already have posted the next phase (it cannot pass that
 // without this block's post), so either is here.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void wait(BUFFERS& protocol_buffers) {
+DINLINE void recv_reduce_send_wait(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -145,7 +143,7 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
-DINLINE void post(BUFFERS& protocol_buffers) {
+DINLINE void recv_reduce_send_post(BUFFERS& protocol_buffers) {
   const int self = protocol_buffers.rank;
   const int tid = static_cast<int>(threadIdx.x);
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
@@ -199,10 +197,10 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void simple_push(int size_m, int size_n,
-                         SimplePushBuffers& protocol_buffers,
-                         const InputsBuffer& inputs_buffer, int offset,
-                         int count) {
+DINLINE void recv_reduce_send_simple_push(int size_m, int size_n,
+                                          SimplePushBuffers& protocol_buffers,
+                                          const InputsBuffer& inputs_buffer,
+                                          int offset, int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -244,7 +242,7 @@ DINLINE void simple_push(int size_m, int size_n,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
-  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_send_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
@@ -736,7 +734,7 @@ DINLINE void simple_push(int size_m, int size_n,
   // one more to each peer's tail, a lane a peer. The next wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A simple_pull two-shot recv_reduce_send: the phase's wait, then each of the
@@ -751,10 +749,10 @@ DINLINE void simple_push(int size_m, int size_n,
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
           bool ZERO_COPY, bool QUANTIZE_INT4>
-DINLINE void simple_pull(int size_m, int size_n,
-                         SimplePullBuffers& protocol_buffers,
-                         const InputsBuffer& inputs_buffer, int offset,
-                         int count) {
+DINLINE void recv_reduce_send_simple_pull(int size_m, int size_n,
+                                          SimplePullBuffers& protocol_buffers,
+                                          const InputsBuffer& inputs_buffer,
+                                          int offset, int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
   constexpr int kRangeUnit =
@@ -796,7 +794,7 @@ DINLINE void simple_pull(int size_m, int size_n,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
-  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_send_wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
   // The reads that follow are of what the peers wrote before their posts
   // (ZERO_COPY: before the launch, so no acquire is needed).
   if constexpr (!ZERO_COPY) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -1287,7 +1285,7 @@ DINLINE void simple_pull(int size_m, int size_n,
   // one more to each peer's tail, a lane a peer. The next wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  recv_reduce_send_post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A Lamport two-shot recv_reduce_send: every rank's copy of this rank's part
@@ -1299,8 +1297,9 @@ DINLINE void simple_pull(int size_m, int size_n,
 // the signal: there is no wait and nothing is posted.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
-                     int offset, int count) {
+DINLINE void recv_reduce_send_lamport(int size_m, int size_n,
+                                      LamportBuffers& protocol_buffers,
+                                      int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -1651,8 +1650,6 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   }
 }
 
-}  // namespace internal::recv_reduce_send
-
 // A two-shot's recv_reduce_send, a phase of it: the phase's wait, then the
 // block's tiles first, first + grid, ... of this rank's slice (tiles of
 // them, a slice `slice` elements of the size_m x size_n input), every rank's
@@ -1666,7 +1663,7 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
                               const InputsBuffer& inputs_buffer, int offset,
                               int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    internal::report_error(__FILE__, __LINE__);
+    report_error(__FILE__, __LINE__);
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_push ||
                     PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is a Simple protocol's");
@@ -1676,24 +1673,23 @@ DINLINE void recv_reduce_send(int size_m, int size_n,
   static_assert(PROTOCOL != Protocol::lamport || !TAIL,
                 "a Lamport two-shot has no tail");
   if constexpr (PROTOCOL == Protocol::lamport)
-    internal::recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N,
-                                        BLOCK_X, BLOCK_Y, WAVE_SIZE,
-                                        PACK_BYTES>(
+    recv_reduce_send_lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
+                             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         size_m, size_n, protocol_buffers.lamport, offset, count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
-    internal::recv_reduce_send::simple_push<
-        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+    recv_reduce_send_simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                 WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                 ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers.simple_push, inputs_buffer, offset,
         count);
   else if constexpr (PROTOCOL == Protocol::simple_pull)
-    internal::recv_reduce_send::simple_pull<
-        DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+    recv_reduce_send_simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
+                                 WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+                                 ZERO_COPY, QUANTIZE_INT4>(
         size_m, size_n, protocol_buffers.simple_pull, inputs_buffer, offset,
         count);
   else
     static_assert(false, "a protocol with no recv_reduce_send");
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

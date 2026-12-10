@@ -14,7 +14,9 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
+namespace hip_custom_communicator::kernels {
+
+using namespace primitives;
 
 enum class AllReduceAlgorithm {
   one_shot,
@@ -49,12 +51,13 @@ DINLINE void all_reduce_one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
-    send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    primitives::send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
+                         BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         protocol_buffers, offset, count);
-    recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+    primitives::recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M,
+                                 TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+                                 PACK_BYTES>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, protocol_buffers, offset, count);
   }
@@ -95,18 +98,21 @@ DINLINE void all_reduce_two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
-    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, offset, count);
-    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
+    primitives::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                     ZERO_COPY>(input_size_m, input_size_n, protocol_buffers,
-                                inputs_buffer, offset, count);
-    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
-        output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, offset, count);
+                     ZERO_COPY>(input_ptr, input_stride_m, input_stride_n,
+                                input_size_m, input_size_n, protocol_buffers,
+                                offset, count);
+    primitives::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
+                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
+                                 CONTIGUOUS, TAIL, ZERO_COPY>(
+        input_size_m, input_size_n, protocol_buffers, inputs_buffer, offset,
+        count);
+    primitives::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N,
+                          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS,
+                          TAIL>(output_ptr, output_stride_m, output_stride_n,
+                                input_size_m, input_size_n, protocol_buffers,
+                                offset, count);
   }
 }
 
@@ -142,4 +148,4 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         inputs_buffer, chunk_size_m);
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels

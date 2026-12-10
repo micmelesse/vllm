@@ -12,7 +12,7 @@
 
 #include "types.cuh"
 
-namespace hip_custom_communicator::internal {
+namespace hip_custom_communicator {
 
 // AN INT4 PAYLOAD'S SIZES, the host's own: its groups, where its scales start
 // after its values, and its bytes. The primitives that read or write a
@@ -280,4 +280,4 @@ inline InputsBuffer empty_inputs_buffer() {
   return InputsBuffer{nullptr, 0, 0, 0, 0, 0};
 }
 
-}  // namespace hip_custom_communicator::internal
+}  // namespace hip_custom_communicator

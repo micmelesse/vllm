@@ -350,7 +350,7 @@ def emit(generated: list[Generated], out: Path) -> None:
                 f".quantize_int4 = {str(i.quantize_int4).lower()}, "
                 f".residual = {str(i.residual).lower()}, "
                 f".zero_copy = {str(i.zero_copy).lower()},\n"
-                f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                f"     .kernel = reinterpret_cast<void*>(&kernels::{i.template()})}},"
             )
         tables += ["};", ""]
     write(out, "\n".join(tables))
@@ -370,6 +370,7 @@ def emit(generated: list[Generated], out: Path) -> None:
         + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
         + "}, \"builds.py's dtypes are not the host's\");",
         "",
+        "namespace kernels {",
     ]
     for build, compiled in files:
         body = [
@@ -380,12 +381,12 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
             *(f'#include "hip_custom_communicator/{h}"' for h in HEADERS),
             "",
-            "namespace hip_custom_communicator {",
+            "namespace hip_custom_communicator::kernels {",
             *(
                 f"template __global__ decltype({i.template()}) {i.template()};"
                 for i in compiled
             ),
-            "}  // namespace hip_custom_communicator",
+            "}  // namespace hip_custom_communicator::kernels",
             "",
         ]
         write(out_dir / build.file_name(), "\n".join(body))
@@ -393,6 +394,7 @@ def emit(generated: list[Generated], out: Path) -> None:
             f"extern template __global__ decltype({i.template()}) {i.template()};"
             for i in compiled
         ]
+    declared.append("}  // namespace kernels")
     write(out_dir / "hip_custom_communicator_instances.inc", "\n".join(declared) + "\n")
     write(
         out_dir / "hip_custom_communicator_instances.txt",

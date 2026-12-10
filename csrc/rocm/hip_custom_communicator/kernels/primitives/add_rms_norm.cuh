@@ -13,9 +13,7 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
-
-namespace internal::add_rms_norm {
+namespace hip_custom_communicator::kernels::primitives {
 
 // THIS FILE'S OWN (nothing here is shared with another file).
 
@@ -24,7 +22,7 @@ namespace internal::add_rms_norm {
 // its eight's, its row of sixteen's, then the row before's, then the half
 // before's. The wave's last lane then holds the whole sum, and every lane
 // reads it.
-DINLINE float wave_sum(float value) {
+DINLINE float add_rms_norm_wave_sum(float value) {
   float total = value;
   total = __builtin_bit_cast(
               float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
@@ -53,8 +51,6 @@ DINLINE float wave_sum(float value) {
   return __builtin_bit_cast(
       float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
 }
-
-}  // namespace internal::add_rms_norm
 
 // A row: the residual added and written, the row's norm, the output written.
 // The norm needs the whole row's sum of squares before any element is scaled,
@@ -153,7 +149,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // THE BLOCK'S SUM: within each wave (lane to lane, then the wave's last
     // lane holds it), then across the waves through the block's shared
     // memory.
-    total = internal::add_rms_norm::wave_sum(total);
+    total = add_rms_norm_wave_sum(total);
     if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = total;
     __syncthreads();
     total = partial[0];
@@ -308,4 +304,4 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
   }
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

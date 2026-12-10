@@ -8,7 +8,7 @@
 
 #include "types.cuh"
 
-namespace hip_custom_communicator {
+namespace hip_custom_communicator::kernels::primitives {
 
 // Lamport's sentinel: an inbox position holds it until its data arrives. It is
 // a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so
@@ -86,4 +86,4 @@ constexpr int kTilePackElems =
         : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
               static_cast<int>(sizeof(DTYPE));
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels::primitives

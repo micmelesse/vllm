@@ -6,7 +6,7 @@
 #include "types.cuh"
 #include "common.h"
 
-namespace hip_custom_communicator::internal {
+namespace hip_custom_communicator {
 
 // The exchange of the pending inputs and the tables' fill, apart from
 // register_graph so register_graph releases the capture's slots in one place
@@ -90,7 +90,7 @@ inline ErrorCode register_pending(CommsState& s) {
   return std::nullopt;
 }
 
-}  // namespace hip_custom_communicator::internal
+}  // namespace hip_custom_communicator
 
 // After a capture, before any replay: every rank's captured inputs exchanged
 // and their slots filled, and the slots filed under `graph`, the id the
@@ -98,7 +98,6 @@ inline ErrorCode register_pending(CommsState& s) {
 // collective: every rank calls it after the same capture.
 ErrorCode hip_custom_communicator_register_graph(int64_t state, int64_t graph) {
   using namespace hip_custom_communicator;
-  using namespace hip_custom_communicator::internal;
   if (state == 0) return error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   InputTables& tables = s.input_tables;

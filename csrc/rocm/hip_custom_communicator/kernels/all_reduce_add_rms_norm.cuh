@@ -15,7 +15,9 @@
   #define DINLINE __device__ __forceinline__
 #endif
 
-namespace hip_custom_communicator {
+namespace hip_custom_communicator::kernels {
+
+using namespace primitives;
 
 enum class AllReduceAddRmsNormKernelAlgorithm { one_shot, two_shot };
 
@@ -53,16 +55,17 @@ DINLINE void all_reduce_add_rms_norm_one_shot(
   (void)residual_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-             WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
-                                    m, n, protocol_buffers, offset, count);
-    recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-                     WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m,
-                                            output_stride_n, m, n,
-                                            protocol_buffers, offset, count);
+    primitives::send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X,
+                         BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
+        offset, count);
+    primitives::recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N,
+                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+        output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
+        offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
-                 WAVE_SIZE, PACK_BYTES>(
+    primitives::add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N,
+                             BLOCK_X, WAVE_SIZE, PACK_BYTES>(
         offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
         residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
         residual_output_stride_m, eps);
@@ -113,20 +116,21 @@ DINLINE void all_reduce_add_rms_norm_two_shot(
   (void)residual_output_stride_n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+    primitives::send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         offset, count);
-    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
-        m, n, protocol_buffers, inputs_buffer, offset, count);
-    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, false, TAIL>(
+    primitives::recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
+                                 BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false,
+                                 TAIL, ZERO_COPY>(m, n, protocol_buffers,
+                                                  inputs_buffer, offset, count);
+    primitives::recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN,
+                          BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         offset, count);
     // THE OP, on the rows whose last element this chunk held.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N, BLOCK_X,
-                 WAVE_SIZE, PACK_BYTES>(
+    primitives::add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, TILE_N,
+                             BLOCK_X, WAVE_SIZE, PACK_BYTES>(
         offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
         residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
         residual_output_stride_m, eps);
@@ -177,4 +181,4 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         protocol_buffers, inputs_buffer, chunk_size_m, eps);
 }
 
-}  // namespace hip_custom_communicator
+}  // namespace hip_custom_communicator::kernels
