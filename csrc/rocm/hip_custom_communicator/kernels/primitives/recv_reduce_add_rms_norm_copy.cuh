@@ -9,7 +9,6 @@
 
 #include "../common/common.cuh"
 #include "../common/types.cuh"
-#include "../rms_normalize.cuh"
 
 namespace hip_custom_communicator {
 
@@ -272,11 +271,58 @@ DINLINE void recv_reduce_add_rms_norm_copy_simple_push(
         *(__attribute__((address_space(1))) W*)(at) = raw;
       }
     }
-    float scale[1];
+    // The row's sum of squares: this thread's packs of it (a pack past the
+    // row is selected out), then every thread's, summed within each wave and
+    // across the waves through the block's shared memory.
+    float ss = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      float ss_p = 0.0f;
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        ss_p = fmaf(s[0][p][j], s[0][p][j], ss_p);
+      const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      ss += n < size_n / kPackElems ? ss_p : 0.0f;
+    }
+    {
+      static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
+      constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+      __shared__ float partial[kSumWaves];
+      const auto bits = [](float f) { return __builtin_bit_cast(int, f); };
+      const auto real = [](int i) { return __builtin_bit_cast(float, i); };
+      float x = ss;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0xb1, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x4e, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x141, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x140, 0xf, 0xf, false)) + x;
+      x = real(
+              __builtin_amdgcn_update_dpp(0, bits(x), 0x142, 0xa, 0xf, false)) +
+          x;
+      x = real(
+              __builtin_amdgcn_update_dpp(0, bits(x), 0x143, 0xc, 0xf, false)) +
+          x;
+      x = real(__builtin_amdgcn_readlane(bits(x), 63));
+      if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = x;
+      __syncthreads();
+      x = partial[0];
+#pragma unroll
+      for (int wave = 1; wave < kSumWaves; ++wave) x = x + partial[wave];
+      ss = x;
+      __syncthreads();
+    }
+    // The norm: the row scaled by its inverse RMS, rounded to the weight's
+    // type as the model's own norm rounds it, times the weight.
+    const float scale = rsqrtf(ss * (1.0f / static_cast<float>(size_n)) + eps);
     DTYPE normed[1][kPacks][kPackElems];
-    rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
-        s, scale, weight, normed, eps, 1.0f / static_cast<float>(size_n),
-        size_n, 0, NormPart::row, true, Layout::tile);
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j) {
+        float y =
+            static_cast<float>(static_cast<WEIGHT_DTYPE>(s[0][p][j] * scale));
+        y *= static_cast<float>(weight[0][p][j]);
+        normed[0][p][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+      }
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
@@ -548,11 +594,58 @@ DINLINE void recv_reduce_add_rms_norm_copy_simple_pull(
         *(__attribute__((address_space(1))) W*)(at) = raw;
       }
     }
-    float scale[1];
+    // The row's sum of squares: this thread's packs of it (a pack past the
+    // row is selected out), then every thread's, summed within each wave and
+    // across the waves through the block's shared memory.
+    float ss = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      float ss_p = 0.0f;
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        ss_p = fmaf(s[0][p][j], s[0][p][j], ss_p);
+      const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      ss += n < size_n / kPackElems ? ss_p : 0.0f;
+    }
+    {
+      static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
+      constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+      __shared__ float partial[kSumWaves];
+      const auto bits = [](float f) { return __builtin_bit_cast(int, f); };
+      const auto real = [](int i) { return __builtin_bit_cast(float, i); };
+      float x = ss;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0xb1, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x4e, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x141, 0xf, 0xf, false)) + x;
+      x = real(__builtin_amdgcn_mov_dpp(bits(x), 0x140, 0xf, 0xf, false)) + x;
+      x = real(
+              __builtin_amdgcn_update_dpp(0, bits(x), 0x142, 0xa, 0xf, false)) +
+          x;
+      x = real(
+              __builtin_amdgcn_update_dpp(0, bits(x), 0x143, 0xc, 0xf, false)) +
+          x;
+      x = real(__builtin_amdgcn_readlane(bits(x), 63));
+      if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = x;
+      __syncthreads();
+      x = partial[0];
+#pragma unroll
+      for (int wave = 1; wave < kSumWaves; ++wave) x = x + partial[wave];
+      ss = x;
+      __syncthreads();
+    }
+    // The norm: the row scaled by its inverse RMS, rounded to the weight's
+    // type as the model's own norm rounds it, times the weight.
+    const float scale = rsqrtf(ss * (1.0f / static_cast<float>(size_n)) + eps);
     DTYPE normed[1][kPacks][kPackElems];
-    rms_normalize<BLOCK_X, BLOCK_Y, WAVE_SIZE>(
-        s, scale, weight, normed, eps, 1.0f / static_cast<float>(size_n),
-        size_n, 0, NormPart::row, true, Layout::tile);
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j) {
+        float y =
+            static_cast<float>(static_cast<WEIGHT_DTYPE>(s[0][p][j] * scale));
+        y *= static_cast<float>(weight[0][p][j]);
+        normed[0][p][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+      }
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
