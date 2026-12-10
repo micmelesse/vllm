@@ -17,6 +17,51 @@
 namespace hip_custom_communicator {
 
 namespace internal::send {
+// The phase posted: the block's waves meet, then one more to each peer's tail
+// (COUNTERS), a lane a peer. The caller's stores have landed before the call.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
+DINLINE void post(ProtocolBuffers& protocol_buffers) {
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  if constexpr (kWaves > 1) __syncthreads();
+  if (tid < WORLD) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
+         self < 0 || self >= protocol_buffers.counters_size_peer))
+      report_error(__FILE__, __LINE__);
+    // Peer tid's counters, their address read from the table: every entry
+    // read as a scalar, each lane keeps its peer's.
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        WORLD > protocol_buffers.counters_ptr_array_size)
+      report_error(__FILE__, __LINE__);
+    uint64_t address = 0;
+#pragma unroll
+    for (int r = 0; r < WORLD; ++r) {
+      const uint64_t entry = reinterpret_cast<uint64_t>(
+          ((CountersTable)protocol_buffers.counters_ptr_array)[r]);
+      const uint64_t scalar =
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(entry >> 32))))
+           << 32) |
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
+      address = r == 0 || tid == r ? scalar : address;
+    }
+    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
+        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
+            address));
+    (void)__scoped_atomic_fetch_add(
+        theirs +
+            static_cast<int64_t>(Counter::tail) *
+                protocol_buffers.counters_stride_kind +
+            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
+            int64_t{self} * protocol_buffers.counters_stride_peer,
+        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
+}
+
 // A simple_push two-shot send (the reduce-scatter's): each of the phase's
 // tiles, loaded from the input at slice w's place, into receiver w's inbox at
 // this rank's slot, at the rows of the block's k-th tile of the phase, in the
@@ -319,42 +364,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   // more to each peer's tail, a lane a peer. The receivers' wait advances the
   // step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  if constexpr (kWaves > 1) __syncthreads();
-  if (tid < WORLD) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self >= protocol_buffers.counters_size_peer))
-      report_error(__FILE__, __LINE__);
-    // Peer tid's counters, their address read from the table: every entry
-    // read as a scalar, each lane keeps its peer's.
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        WORLD > protocol_buffers.counters_ptr_array_size)
-      report_error(__FILE__, __LINE__);
-    uint64_t address = 0;
-#pragma unroll
-    for (int r = 0; r < WORLD; ++r) {
-      const uint64_t entry = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[r]);
-      const uint64_t scalar =
-          (static_cast<uint64_t>(
-               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
-                   static_cast<uint32_t>(entry >> 32))))
-           << 32) |
-          static_cast<uint32_t>(
-              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
-      address = r == 0 || tid == r ? scalar : address;
-    }
-    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
-        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
-            address));
-    (void)__scoped_atomic_fetch_add(
-        theirs +
-            static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 // A simple_pull two-shot send (the reduce-scatter's): each of the phase's
@@ -626,42 +636,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   // then one more to each peer's tail, a lane a peer. The readers' wait
   // advances the step.
   if constexpr (!ZERO_COPY) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-  if constexpr (kWaves > 1) __syncthreads();
-  if (tid < WORLD) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         self < 0 || self >= protocol_buffers.counters_size_peer))
-      report_error(__FILE__, __LINE__);
-    // Peer tid's counters, their address read from the table: every entry
-    // read as a scalar, each lane keeps its peer's.
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        WORLD > protocol_buffers.counters_ptr_array_size)
-      report_error(__FILE__, __LINE__);
-    uint64_t address = 0;
-#pragma unroll
-    for (int r = 0; r < WORLD; ++r) {
-      const uint64_t entry = reinterpret_cast<uint64_t>(
-          ((CountersTable)protocol_buffers.counters_ptr_array)[r]);
-      const uint64_t scalar =
-          (static_cast<uint64_t>(
-               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
-                   static_cast<uint32_t>(entry >> 32))))
-           << 32) |
-          static_cast<uint32_t>(
-              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(entry)));
-      address = r == 0 || tid == r ? scalar : address;
-    }
-    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
-        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
-            address));
-    (void)__scoped_atomic_fetch_add(
-        theirs +
-            static_cast<int64_t>(Counter::tail) *
-                protocol_buffers.counters_stride_kind +
-            int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-            int64_t{self} * protocol_buffers.counters_stride_peer,
-        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
 }
 
 }  // namespace internal::send

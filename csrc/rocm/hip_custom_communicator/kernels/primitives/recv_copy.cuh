@@ -16,74 +16,18 @@
 namespace hip_custom_communicator {
 
 namespace internal::recv_copy {
-
-// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
-// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
-// element 4 bits, then a scale a group. A row's group g: its words at
-// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
-// its scale at scales_offset + (at / kInt4Group + g) scales.
-
-// A simple_push two-shot recv (the all-gather's): the phase's wait, then
-// each of the phase's tiles of slice w, read from this rank's inbox at writer
-// w's slot, at the rows of the block's k-th tile of the phase, in the step's
-// bank, and stored into the output at slice w's place. A lane group a writer,
-// w.
-template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
-          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
-          bool QUANTIZE_INT4>
-DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
-                         int64_t output_stride_n, int size_m, int size_n,
-                         ProtocolBuffers& protocol_buffers, int offset,
-                         int count) {
-  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
-  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
-  constexpr int kRangeUnit =
-      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
-  const int range_units =
-      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
-  [[maybe_unused]] const int slice =
-      (range_units + WORLD - 1) / WORLD * kRangeUnit;
-  static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
-  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
-                "the compiler's wave is not the one handed");
-#endif
-  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kLanes = BLOCK_X / WORLD;
-  static_assert(kLanes * WORLD == BLOCK_X,
-                "a block is a group of threads a rank");
-  // INT4: a group a lane, the shares whole groups.
-  constexpr int kTileN =
-      QUANTIZE_INT4 ? kLanes * kInt4Group
-                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr int kPacks =
-      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
-  using V = vec<DTYPE, kPackElems>;
-  using W = raw_t<sizeof(V)>;
+// The phase's wait: every peer's post of the phase before (its tail from
+// this block's peer, in this rank's counters, COUNTERS), then the step
+// advanced to it. The step is read from the wave's slot if this is the
+// launch's first Simple call (0), and the block's next is written to every
+// slot of the block (STEPS), wave 0 a lane a slot, while the posts travel:
+// the slots are read at the next launch's start. A peer that has passed
+// this wait may already have posted the next phase (it cannot pass that
+// without this block's post), so either is here.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE>
+DINLINE void wait(ProtocolBuffers& protocol_buffers) {
   const int self = protocol_buffers.rank;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (self < 0 || self >= protocol_buffers.inbox_size_slot))
-    report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  const int w = (self + tid / kLanes) % WORLD;
-  // A rank's share of the slices is slice long, the last one cut at the end.
-  const int64_t total = count;
-  const int share_w = static_cast<int>(
-      max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
-  const int per_phase = protocol_buffers.inbox_size_m;
-  // The part's pieces: kTileN elements a trip, each an inbox row.
-  const int tiles = (slice + kTileN - 1) / kTileN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
-    report_error(__FILE__, __LINE__);
-
-  // The phase's wait: every peer's post of the phase before (its tail from
-  // this block's peer, in this rank's counters, COUNTERS), then the step
-  // advanced to it. The step is read from the wave's slot if this is the
-  // launch's first Simple call (0), and the block's next is written to every
-  // slot of the block (STEPS), wave 0 a lane a slot, while the posts travel:
-  // the slots are read at the next launch's start. A peer that has passed
-  // this wait may already have posted the next phase (it cannot pass that
-  // without this block's post), so either is here.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
                 "a block's waves have their steps");
@@ -193,10 +137,73 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       }
       __builtin_amdgcn_endpgm();
     }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
   if constexpr (kWaves > 1) __syncthreads();
   protocol_buffers.step = next;
+}
+
+// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
+// element 4 bits, then a scale a group. A row's group g: its words at
+// byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
+// its scale at scales_offset + (at / kInt4Group + g) scales.
+
+// A simple_push two-shot recv (the all-gather's): the phase's wait, then
+// each of the phase's tiles of slice w, read from this rank's inbox at writer
+// w's slot, at the rows of the block's k-th tile of the phase, in the step's
+// bank, and stored into the output at slice w's place. A lane group a writer,
+// w.
+template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
+          int WAVE_SIZE, int PACK_BYTES, bool CONTIGUOUS, bool TAIL,
+          bool QUANTIZE_INT4>
+DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
+                         int64_t output_stride_n, int size_m, int size_n,
+                         ProtocolBuffers& protocol_buffers, int offset,
+                         int count) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
+  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
+  constexpr int kRangeUnit =
+      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, PACK_BYTES>::N;
+  const int range_units =
+      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
+  [[maybe_unused]] const int slice =
+      (range_units + WORLD - 1) / WORLD * kRangeUnit;
+  static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int kLanes = BLOCK_X / WORLD;
+  static_assert(kLanes * WORLD == BLOCK_X,
+                "a block is a group of threads a rank");
+  // INT4: a group a lane, the shares whole groups.
+  constexpr int kTileN =
+      QUANTIZE_INT4 ? kLanes * kInt4Group
+                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kPacks =
+      (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox_size_slot))
+    report_error(__FILE__, __LINE__);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int w = (self + tid / kLanes) % WORLD;
+  // A rank's share of the slices is slice long, the last one cut at the end.
+  const int64_t total = count;
+  const int share_w = static_cast<int>(
+      max(int64_t{0}, min(int64_t{slice}, total - int64_t{w} * slice)));
+  const int per_phase = protocol_buffers.inbox_size_m;
+  // The part's pieces: kTileN elements a trip, each an inbox row.
+  const int tiles = (slice + kTileN - 1) / kTileN;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    report_error(__FILE__, __LINE__);
+
+  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  // The reads that follow are of what the peers wrote before their posts.
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
   // The tiles' rows, the block's own region (REGIONS) in the step's bank
   // (the wait's).
@@ -428,127 +435,9 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     report_error(__FILE__, __LINE__);
 
-  // The phase's wait: every peer's post of the phase before (its tail from
-  // this block's peer, in this rank's counters, COUNTERS), then the step
-  // advanced to it. The step is read from the wave's slot if this is the
-  // launch's first Simple call (0), and the block's next is written to every
-  // slot of the block (STEPS), wave 0 a lane a slot, while the posts travel:
-  // the slots are read at the next launch's start. A peer that has passed
-  // this wait may already have posted the next phase (it cannot pass that
-  // without this block's post), so either is here.
-  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
-  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
-                "a block's waves have their steps");
-  static_assert(WORLD <= WAVE_SIZE && kStepWaves <= WAVE_SIZE,
-                "a peer and a step slot a lane of the first wave");
-  const int wave = __builtin_amdgcn_readfirstlane(
-      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps_size_block ||
-       protocol_buffers.steps_size_wave != kStepWaves))
-    report_error(__FILE__, __LINE__);
-  uint32_t* const block_steps =
-      protocol_buffers.steps_ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps_stride_block;
-  const uint32_t last =
-      protocol_buffers.step != 0
-          ? protocol_buffers.step
-          : __scoped_atomic_load_n(
-                block_steps +
-                    int64_t{wave} * protocol_buffers.steps_stride_wave,
-                __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  const uint32_t next = last + 1u;
-  if (tid < kStepWaves)
-    __scoped_atomic_store_n(
-        block_steps + int64_t{tid} * protocol_buffers.steps_stride_wave, next,
-        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  if (tid < WORLD) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters_size_block ||
-         tid >= protocol_buffers.counters_size_peer))
-      report_error(__FILE__, __LINE__);
-    // Peer tid's step, in this rank's counters.
-    const uint32_t* const mine =
-        ((CountersTable)protocol_buffers
-             .counters_ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
-        static_cast<int64_t>(Counter::tail) *
-            protocol_buffers.counters_stride_kind +
-        int64_t{blockIdx.x} * protocol_buffers.counters_stride_block +
-        int64_t{tid} * protocol_buffers.counters_stride_peer;
-    const uint32_t after = next + 1u;
-    uint32_t* const status_ptr = protocol_buffers.status_ptr;
-    const int64_t status_stride_field = protocol_buffers.status_stride_field;
-    const uint64_t t0 = wall_clock64();
-    for (uint32_t n = 1;; ++n) {
-      const uint32_t seen =
-          __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      const bool here = seen == next || seen == after;
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && seen != last && !here)
-        report_error(__FILE__, __LINE__);
-      if (__builtin_amdgcn_ballot_w64(!here) == 0) break;
-      if ((n & 255u) != 0) continue;
-      const uint64_t waited = wall_clock64() - t0;
-      const bool aborted =
-          __scoped_atomic_load_n(
-              status_ptr + static_cast<int64_t>(StatusField::abort) *
-                               status_stride_field,
-              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-      if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
-          waited <= protocol_buffers.timeout_ticks)
-        continue;
-      if (!aborted && !here) {
-        // THE WAIT GIVEN UP: the first to give up says where in the status
-        // region, then the wave stops.
-        uint32_t none = static_cast<uint32_t>(FaultState::none);
-        if (__scoped_atomic_compare_exchange_n(
-                &status_ptr[static_cast<int64_t>(StatusField::state) *
-                            status_stride_field],
-                &none, static_cast<uint32_t>(FaultState::writing), false,
-                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-          status_ptr[static_cast<int64_t>(StatusField::where) *
-                     status_stride_field] =
-              static_cast<uint32_t>(Where::peer_barrier);
-          status_ptr[static_cast<int64_t>(StatusField::rank) *
-                     status_stride_field] = static_cast<uint32_t>(self);
-          status_ptr[static_cast<int64_t>(StatusField::block) *
-                     status_stride_field] = blockIdx.x;
-          status_ptr[static_cast<int64_t>(StatusField::peer) *
-                     status_stride_field] = static_cast<uint32_t>(tid);
-          status_ptr[static_cast<int64_t>(StatusField::count) *
-                     status_stride_field] = seen;
-          status_ptr[static_cast<int64_t>(StatusField::want) *
-                     status_stride_field] = next;
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
-                     status_stride_field] = static_cast<uint32_t>(waited);
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
-                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
-          __scoped_atomic_store_n(
-              &status_ptr[static_cast<int64_t>(StatusField::state) *
-                          status_stride_field],
-              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
-              __MEMORY_SCOPE_SYSTEM);
-        }
-        // A checked build says what it waited for, a line a wave, and its
-        // launch finishes; a normal build stops.
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
-          printf(
-              "hip_custom_communicator give_up: where %u rank %d block %u "
-              "thread "
-              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
-              static_cast<uint32_t>(Where::peer_barrier), self, blockIdx.x,
-              threadIdx.x, threadIdx.y,
-              static_cast<uint32_t>(static_cast<uint32_t>(tid)),
-              static_cast<uint32_t>(seen), static_cast<uint32_t>(next),
-              static_cast<unsigned long long>(waited));
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
-        __builtin_trap();
-      }
-      __builtin_amdgcn_endpgm();
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-  }
-  if constexpr (kWaves > 1) __syncthreads();
-  protocol_buffers.step = next;
+  wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+  // The reads that follow are of what the peers wrote before their posts.
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
   // Writer w's inbox: one for the wave, its address scalar, or one a lane.
   const int first_rank = __builtin_amdgcn_readfirstlane(w);
