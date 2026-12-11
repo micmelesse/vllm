@@ -37,15 +37,15 @@ using namespace constants;
 // LAMPORT'S STEP OF A BLOCK (STEPS), once a launch: the block's first thread
 // reads it and every thread takes it from shared memory; the leaves after the
 // first have it in the buffers. A step read by every SIMD thread at system
-// scope held each one's first loads behind it.
+// scope held each one's first loads behind it. The steps are this rank's own
+// memory, written by its own kernels alone, so the load and the store are
+// plain: at system scope the first thread's load took 1,365 cycles.
 DINLINE uint32_t lamport_step(LamportBuffers& protocol_buffers) {
   if (protocol_buffers.step == kStepNotRead) {
     __shared__ uint32_t held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held = __scoped_atomic_load_n(
-          protocol_buffers.steps.ptr +
-              int64_t{blockIdx.x} * protocol_buffers.steps.stride_block,
-          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      held = *(protocol_buffers.steps.ptr +
+               int64_t{blockIdx.x} * protocol_buffers.steps.stride_block);
     __syncthreads();
     protocol_buffers.step = held;
   }
@@ -58,11 +58,9 @@ DINLINE void lamport_step_store(LamportBuffers& protocol_buffers,
                                 uint32_t step) {
   protocol_buffers.step = step;
   if (threadIdx.y == 0 && threadIdx.x < static_cast<uint32_t>(kStepWaves))
-    __scoped_atomic_store_n(
-        protocol_buffers.steps.ptr +
-            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
-            int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave,
-        step, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    *(protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+      int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave) = step;
 }
 
 // INT4, a group's range: the value of greatest magnitude among a pack's, sign

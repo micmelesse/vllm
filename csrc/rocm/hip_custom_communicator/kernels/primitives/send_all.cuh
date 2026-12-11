@@ -375,8 +375,15 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         uint32_t at = static_cast<uint32_t>(row) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
-        *(__attribute__((address_space(1))) W*)(slot + at) = w;
+        // A plain store to a peer, not a non-temporal one: 0.35 to 0.5 us a
+        // call. This rank's own inbox is polled with non-temporal loads, so
+        // its own part goes there with a non-temporal store: a plain one
+        // would sit in the cache the load goes around.
+        if (r == protocol_buffers.rank)
+          __builtin_nontemporal_store(
+              w, (__attribute__((address_space(1))) W*)(slot + at));
+        else
+          *(__attribute__((address_space(1))) W*)(slot + at) = w;
       }
     }
   }
