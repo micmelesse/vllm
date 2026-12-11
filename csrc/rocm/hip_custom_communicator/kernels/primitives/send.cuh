@@ -680,13 +680,16 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   const int cols = min(kTileN, slice);
   // This thread's packs of every rank's part, read where the range lies in
   // the tensor, row-major (a pack past the range's end reads the range's last).
-  DTYPE mine[WORLD / BLOCK_Y][kPacks][kPackElems];
+  DTYPE mine[WORLD][kPacks][kPackElems];
 #pragma unroll
-  for (int c = 0; c < WORLD / BLOCK_Y; ++c)
+  for (int r = 0; r < WORLD; ++r)
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       // A row of threads loads what it sends, and no other rank's part.
-      const int r = common::lamport_row_rank<WORLD, BLOCK_Y>(c);
+      if constexpr (BLOCK_Y > 1)
+        if (r / (WORLD / BLOCK_Y) !=
+            __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
+          continue;
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int n = r * (slice / kPackElems) +
                     static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
@@ -699,7 +702,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
              (e - row * size_n) * input_stride_n;
       }
       const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
-      __builtin_memcpy(mine[c][p], &raw, sizeof(raw));
+      __builtin_memcpy(mine[r][p], &raw, sizeof(raw));
     }
   asm volatile("" ::: "memory");
   __builtin_amdgcn_sched_barrier(0);
@@ -746,13 +749,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // Every rank.
 #pragma unroll
-  for (int c = 0; c < WORLD / BLOCK_Y; ++c) {
+  for (int r = 0; r < WORLD; ++r) {
     // A block of BLOCK_Y rows of threads sends to r from the row that receives
-    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y). A row
-    // has the code of its own ranks' sends and no other's.
-    const int r = common::lamport_row_rank<WORLD, BLOCK_Y>(c);
-    char* const slot =
-        common::lamport_inbox<WORLD>(protocol_buffers, r) + slot_bytes;
+    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
+    if constexpr (BLOCK_Y > 1)
+      if (r / (WORLD / BLOCK_Y) !=
+          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
+        continue;
+    char* const slot = protocol_buffers.inbox.ptrs[r] + slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =
@@ -767,7 +771,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         const int col = tid % kThreadsN + p * kThreadsN;
         if (col >= cols / kPackElems) continue;
         uint16_t h[kHalves];
-        __builtin_memcpy(h, mine[c][p], sizeof(h));
+        __builtin_memcpy(h, mine[r][p], sizeof(h));
 #pragma unroll
         for (int e = 0; e < kHalves; ++e)
           if (h[e] == kLamportEmpty) h[e] = 0x7fff;
