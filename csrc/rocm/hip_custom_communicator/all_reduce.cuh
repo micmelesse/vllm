@@ -142,7 +142,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
         total % (64 * per_thread) != 0 || block_x != 64 || block_y != 8 ||
         tile_n % 512 != 0 || grid_x > s.step_blocks ||
         grid_x * 64 * per_thread < (two_shot ? packs / 8 : packs) ||
-        (two_shot ? packs / 8 > s.symmetric.lamport_bytes / 48 / 8 / 8
+        (two_shot ? 2 * (packs / 8) > s.symmetric.lamport_bytes / 48 / 8 / 8
                   : packs > s.symmetric.lamport_bytes / 48 / 8 / 4 * 3))
       return common::error_code(Error::not_built);
     arm::Args<8> args{};
@@ -161,7 +161,11 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     // waves_per_eu carries the arm's ACCESS knob, less one.
     const auto launch_arm = [&]<int PACKS, int ACCESS>() {
       if (per_thread != PACKS || waves_per_eu != ACCESS + 1) return;
-      if (two_shot)
+      if (two_shot && (ACCESS & 256))
+        arm::two_shot_padded<c10::BFloat16, 8, PACKS, ACCESS>
+            <<<arm_grid, arm_block, 0, stream>>>(in, out, arm::Pad{}, args,
+                                                 arm::Pad{});
+      else if (two_shot)
         arm::two_shot<c10::BFloat16, 8, PACKS, ACCESS>
             <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
       else
@@ -169,6 +173,18 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
             <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
       launched = true;
     };
+    // The two-shot with one feature of the primitives' leaves each, and all.
+    if (two_shot) {
+      launch_arm.template operator()<1, 1 + 64>();
+      launch_arm.template operator()<1, 1 + 128>();
+      launch_arm.template operator()<1, 1 + 256>();
+      launch_arm.template operator()<1, 1 + 512>();
+      launch_arm.template operator()<1, 1 + 1024>();
+      launch_arm.template operator()<1, 1 + 2048>();
+      launch_arm.template operator()<1, 1 + 64 + 128>();
+      launch_arm
+          .template operator()<1, 1 + 64 + 128 + 256 + 512 + 1024 + 2048>();
+    }
     launch_arm.template operator()<1, 0>();
     launch_arm.template operator()<1, 1>();
     launch_arm.template operator()<1, 4>();

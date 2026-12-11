@@ -343,17 +343,38 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
 }
 
 // The caller gives a tensor of WORLD parts, a part a multiple of PACKS packs.
+//
+// ACCESS bits that give the two-shot one feature of the primitives' Lamport
+// leaves each, to time it alone:
+//     64  a rank's own part goes through its own inbox (sent and taken);
+//    128  a take's packs are re-armed right after the take, between the
+//         kernel's two polls, and not at its end;
+//    256  the kernel has 240 more bytes of arguments and reads five of
+//         them, spread (two_shot_padded);
+//    512  the round is read and written at system scope;
+//   1024  SIMD thread w deals with rank w on every rank, not rank + w;
+//   2048  a thread's packs lie at every other place of the inbox.
+struct Pad {
+  uint64_t v[29];
+  int far;
+};
 template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
-__global__ void __launch_bounds__(WORLD * 64, 1)
-    two_shot(const DTYPE* __restrict__ input_ptr,
-             DTYPE* __restrict__ output_ptr, Args<WORLD> args) {
+__device__ __forceinline__ void two_shot_body(
+    const DTYPE* __restrict__ input_ptr, DTYPE* __restrict__ output_ptr,
+    const Args<WORLD>& args, int extra) {
   static_assert(sizeof(DTYPE) == 2);
   using V = Words<PACKS>;
   using Unaligned = V __attribute__((aligned(2)));
   __shared__ uint32_t s_round;
   __shared__ V met[WORLD][64];
   uint32_t* const round_at = args.rounds + blockIdx.x;
-  if (threadIdx.x == 0) s_round = *round_at;
+  if (threadIdx.x == 0) {
+    if constexpr (ACCESS & 512)
+      s_round = __scoped_atomic_load_n(round_at, __ATOMIC_RELAXED,
+                                       __MEMORY_SCOPE_SYSTEM);
+    else
+      s_round = *round_at;
+  }
   __syncthreads();
   const uint32_t round = s_round;
   const uint32_t rearm = (round + 2) % kLamportBanks;
@@ -363,26 +384,33 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) / 64);
   const int lane = static_cast<int>(threadIdx.x) % 64;
   const int rank = args.rank;
-  const int peer = (rank + wave) % WORLD;
+  const int peer = (ACCESS & 1024) ? wave : (rank + wave) % WORLD;
+  // Whether this SIMD thread sends and takes: every one but the rank's own,
+  // and that one too with ACCESS & 64.
+  const bool moves = (ACCESS & 64) != 0 || peer != rank;
   // A part and the thread's place in it, in threads' worths of packs.
   const int part = args.packs / WORLD / PACKS;
   const int place = static_cast<int>(blockIdx.x) * 64 + lane;
-  const bool active = place < part;
+  const bool active = place < part + extra;
+  const int64_t spread = (ACCESS & 2048) ? 2 : 1;
   const int64_t bank = args.bank_packs / PACKS;
   const int64_t share = bank / WORLD;
   const int64_t gather = share / 8;
   V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]) + 6 * gather;
   V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]) + 6 * gather;
-  const int64_t send_at = round * bank + rank * share + place;
-  const int64_t take_at = round * bank + peer * share + place;
+  const int64_t send_at = round * bank + rank * share + place * spread;
+  const int64_t take_at = round * bank + peer * share + place * spread;
+  const int64_t rearm_at = rearm * bank + peer * share + place * spread;
 
   // THE REDUCE-SCATTER
   if (active) {
     V mine = sendable<PACKS>(*(reinterpret_cast<const Unaligned*>(input_ptr) +
                                (int64_t{peer} * part + place)));
-    if (wave != 0) {
+    if (moves) {
       put<PACKS, ACCESS>(mine, peer_inbox + send_at);
       mine = take<PACKS, ACCESS>(self_inbox + take_at, args.rounds, gave_up);
+      if constexpr (ACCESS & 128)
+        __builtin_nontemporal_store(all_absent<PACKS>(), self_inbox + rearm_at);
     }
     met[peer][lane] = mine;
   }
@@ -391,23 +419,53 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   // THE ALL-GATHER
   if (active) {
     V sum = sendable<PACKS>(sum_ranks<DTYPE, WORLD, PACKS>(met, lane));
-    if (wave != 0) {
+    if (moves) {
       put<PACKS, ACCESS>(sum, peer_inbox + gather + send_at);
       sum = take<PACKS, ACCESS>(self_inbox + gather + take_at, args.rounds,
                                 gave_up);
+      if constexpr (ACCESS & 128)
+        __builtin_nontemporal_store(all_absent<PACKS>(),
+                                    self_inbox + gather + rearm_at);
     }
     *(reinterpret_cast<Unaligned*>(output_ptr) +
       (int64_t{peer} * part + place)) = sum;
   }
 
-  if (wave != 0) {
-    const int64_t rearm_at = rearm * bank + peer * share + place;
-    __builtin_nontemporal_store(all_absent<PACKS>(), self_inbox + rearm_at);
-    __builtin_nontemporal_store(all_absent<PACKS>(),
-                                self_inbox + gather + rearm_at);
+  if constexpr ((ACCESS & 128) == 0) {
+    if (moves) {
+      __builtin_nontemporal_store(all_absent<PACKS>(), self_inbox + rearm_at);
+      __builtin_nontemporal_store(all_absent<PACKS>(),
+                                  self_inbox + gather + rearm_at);
+    }
   }
-  if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
+  if (threadIdx.x == 0) {
+    if constexpr (ACCESS & 512)
+      __scoped_atomic_store_n(round_at, (round + 1) % kLamportBanks,
+                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    else
+      *round_at = (round + 1) % kLamportBanks;
+  }
   answer_for<ACCESS>(gave_up, args.rounds);
+}
+
+template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
+__global__ void __launch_bounds__(WORLD * 64, 1)
+    two_shot(const DTYPE* __restrict__ input_ptr,
+             DTYPE* __restrict__ output_ptr, Args<WORLD> args) {
+  two_shot_body<DTYPE, WORLD, PACKS, ACCESS>(input_ptr, output_ptr, args, 0);
+}
+
+template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
+__global__ void __launch_bounds__(WORLD * 64, 1)
+    two_shot_padded(const DTYPE* __restrict__ input_ptr,
+                    DTYPE* __restrict__ output_ptr, Pad pad, Args<WORLD> args,
+                    Pad more) {
+  // Five values of the padding, lines apart, all zero.
+  const int extra = static_cast<int>(pad.v[0] + pad.v[10] + pad.v[20] +
+                                     more.v[8] + more.v[28]) +
+                    more.far;
+  two_shot_body<DTYPE, WORLD, PACKS, ACCESS>(input_ptr, output_ptr, args,
+                                             extra);
 }
 
 }  // namespace hip_custom_communicator::kernels::all_reduce_lamport
