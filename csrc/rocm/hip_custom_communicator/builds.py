@@ -188,11 +188,18 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                 ):
                     raise SystemExit(f"{path}: {arch}: {build}: Simple is gone")
                 # Rows of threads, each a peer's sends and receives, are the
-                # one-shot's on LL or Lamport, in whole waves; every other
-                # kernel is one row.
+                # one-shot's on LL or Lamport and the plain two-shot's on
+                # Lamport, in whole waves; every other kernel is one row.
                 if build.block_y != 1 and (
                     "block_y" not in TEMPLATE_ARGS[build.kernel].split()
-                    or build.algorithm != "one_shot"
+                    or not (
+                        build.algorithm == "one_shot"
+                        or (
+                            build.algorithm == "two_shot"
+                            and build.protocol == "lamport"
+                            and build.kernel == "all_reduce"
+                        )
+                    )
                     or build.protocol == "simple"
                     or build.block_y not in WORLDS
                     or build.block_x % WAVE_SIZE != 0
