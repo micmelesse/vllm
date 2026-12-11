@@ -901,6 +901,22 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
         for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
         if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
       }
+    } else if constexpr (VARIANT == 9) {
+      // The reference's loop counted, a burst of 256 turns at a time, with
+      // nothing between the bursts: what the count alone costs.
+      for (;;) {
+        uint32_t waits;
+        uint32_t n = 0;
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(at);
+          waits = 0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+          ++n;
+        } while (waits != 0 && n < 256u);
+        if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
+      }
     } else if constexpr (VARIANT == 6 || VARIANT == 7) {
       // The reference's loop for up to 256 turns (6: a thread leaves alone;
       // 7: together), and the abort flag and the clock between them.
@@ -993,6 +1009,13 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     __builtin_nontemporal_store(sentinel, self_inbox + gather + rearm_off);
   }
   // Every step slot of the block, so the leaves' kernels find one step.
+  // 8: the reference's poll, and the abort flag looked at once, here, after
+  // the output is written: what a trap in the kernel costs by being there.
+  if constexpr (VARIANT == 8) {
+    const bool aborted = __scoped_atomic_load_n(args.abort_at, __ATOMIC_RELAXED,
+                                                __MEMORY_SCOPE_SYSTEM) != 0;
+    if (__builtin_amdgcn_ballot_w64(aborted) != 0) __builtin_trap();
+  }
   const uint32_t next = step == kLastStep ? 3u : step + 1u;
   if constexpr (VARIANT == 4) {
     __scoped_atomic_store_n(round_at + int64_t{wave} * args.steps_stride_wave,

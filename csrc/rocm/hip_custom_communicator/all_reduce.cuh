@@ -264,9 +264,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     else if (tile_n == 440)
       launch_reference.template operator()<c10::BFloat16, 5>();
     else if (tile_n == 432)
-      launch_reference.template operator()<c10::BFloat16, 6>();
+      launch_reference.template operator()<c10::BFloat16, 8>();
     else if (tile_n == 424)
-      launch_reference.template operator()<c10::BFloat16, 7>();
+      launch_reference.template operator()<c10::BFloat16, 9>();
     else if (tile_n == 464 && bf16)
       launch_own.template operator()<c10::BFloat16, true>();
     else if (tile_n == 464)
