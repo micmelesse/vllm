@@ -300,12 +300,17 @@ def test_all_reduce_lamport_arm_correctness(monkeypatch):
                                     (got != want).sum().item(),
                                 )
                             else:
-                                torch.testing.assert_close(
-                                    got.float(),
-                                    exact,
-                                    rtol=2.0**-7,
-                                    atol=1e-30,
-                                    msg=str(where),
+                                bad = (
+                                    (got.float() - exact).abs() > exact.abs() * 2.0**-7
+                                ).flatten()
+                                at = bad.nonzero().flatten()[:12]
+                                assert not bad.any(), (
+                                    where,
+                                    bad.sum().item(),
+                                    at.tolist(),
+                                    got.flatten()[at].tolist(),
+                                    exact.flatten()[at].tolist(),
+                                    [v.flatten()[at[:3]].tolist() for v in xs],
                                 )
 
     _on_ranks(monkeypatch, 8, "exact", body)
