@@ -34,6 +34,19 @@ using namespace constants;
   __builtin_amdgcn_endpgm();
 }
 
+// THE GROUP OF RANKS A ROW OF THREADS DEALS WITH (a group WORLD / BLOCK_Y
+// ranks, in rank order): row y of rank `rank` has group (rank's own + y), so
+// row 0 has this rank's own group, and at any row the ranks' sends go each to
+// another rank. With row y at group y on every rank, all the ranks sent to
+// one rank at once.
+template <int WORLD, int BLOCK_Y>
+DINLINE int lamport_row_group(int rank) {
+  if constexpr (BLOCK_Y == 1) return 0;
+  const int y = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int group = rank / (WORLD / BLOCK_Y) + y;
+  return group < BLOCK_Y ? group : group - BLOCK_Y;
+}
+
 // LAMPORT'S STEP OF A BLOCK (STEPS), once a launch: the block's first thread
 // reads it and every thread takes it from shared memory; the leaves after the
 // first have it in the buffers. A step read by every SIMD thread at system

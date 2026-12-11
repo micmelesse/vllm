@@ -562,7 +562,8 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       BLOCK_Y == 1
           ? 0
           : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
-  const int writer = y * kRanks;
+  const int writer =
+      common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank) * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
@@ -673,8 +674,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
     __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
-                       sizeof(into[c]));
+      __builtin_memcpy(exchanged[writer + c][tid], into[c], sizeof(into[c]));
     __syncthreads();
 #pragma unroll
     for (int c = 0; c < WORLD; ++c)

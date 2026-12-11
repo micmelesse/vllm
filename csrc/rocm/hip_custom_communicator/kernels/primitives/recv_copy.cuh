@@ -713,7 +713,8 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       BLOCK_Y == 1
           ? 0
           : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
-  const int writer = y * kRanks;
+  const int writer =
+      common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank) * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
