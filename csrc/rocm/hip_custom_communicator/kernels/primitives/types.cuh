@@ -136,9 +136,10 @@ struct LlBuffers {
 };
 
 // Lamport's: this rank, every rank's inbox and its rows' layout (fixed: a row
-// a block, a bank a step, armed with the sentinel), the block's steps (STEPS),
-// and the step the launch's leaves hold. A recv's poll has no limit, so there
-// is no status record and no wait limit here.
+// a block, a bank a step, armed with the sentinel) and the block's steps
+// (STEPS). The leaves only read it: the step a launch's leaves hand each
+// other is the op's. A recv's poll has no limit, so there is no status
+// record and no wait limit here.
 struct LamportBuffers {
   int rank;
   struct {
@@ -155,9 +156,6 @@ struct LamportBuffers {
     int64_t stride_block, stride_wave;
     int size_block, size_wave;
   } steps;
-  // The block's step as a launch's leaves hold it: kStepNotRead until the
-  // first reads it (STEPS), then what each leaf leaves the next.
-  uint32_t step;
 };
 
 // simple_push's: this rank, every rank's inbox with its regions (REGIONS:

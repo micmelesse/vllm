@@ -57,17 +57,21 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   // Each range: the range to every rank (send_all), then every rank's copy of
   // it summed and stored (recv_reduce_copy). The ranks meet only inside the
   // two.
+  // The block's last step, the Lamport leaves' alone: read by the first,
+  // advanced by the recv.
+  uint32_t last_step = kStepNotRead;
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
     send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
              BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers, last_step, offset, count);
     recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
                      BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
-        output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, offset, count);
+        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
+        output_stride_n, input_size_m, input_size_n, protocol_buffers,
+        last_step, offset, count);
   }
 }
 

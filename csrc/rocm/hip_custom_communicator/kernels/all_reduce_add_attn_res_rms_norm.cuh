@@ -70,15 +70,19 @@ DINLINE void one_shot(
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
+  // The block's last step, the Lamport leaves' alone: read by the first,
+  // advanced by the recv.
+  uint32_t last_step = kStepNotRead;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
              WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
-                                    m, n, protocol_buffers, offset, count);
+                                    m, n, protocol_buffers, last_step, offset,
+                                    count);
     recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-                     WAVE_SIZE, PACK_BYTES>(output_ptr, output_stride_m,
-                                            output_stride_n, m, n,
-                                            protocol_buffers, offset, count);
+                     WAVE_SIZE, PACK_BYTES>(
+        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
+        output_stride_n, m, n, protocol_buffers, last_step, offset, count);
     // THE OP, on the rows whose last element this chunk held.
     add_attn_res_rms_norm<TILE_K, CHUNKED, DTYPE, TILE_N, BLOCK_X, WAVE_SIZE,
                           PACK_BYTES>(
