@@ -153,6 +153,9 @@ struct LamportBuffers {
     int size_field;
   } status;
   uint64_t timeout_ticks;
+  // The block's step as a launch's leaves hold it: kStepNotRead until the
+  // first reads it (STEPS), then what each leaf leaves the next.
+  uint32_t step;
 };
 
 // simple_push's: this rank, every rank's inbox with its regions (REGIONS:

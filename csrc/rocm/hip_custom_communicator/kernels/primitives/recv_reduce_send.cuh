@@ -1354,8 +1354,11 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
   uint32_t* const step_at =
       block_steps + int64_t{wave} * protocol_buffers.steps.stride_wave;
-  const uint32_t last =
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // Read once a launch: the leaves after the first have it in the buffers.
+  if (protocol_buffers.step == kStepNotRead)
+    protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                   __MEMORY_SCOPE_SYSTEM);
+  const uint32_t last = protocol_buffers.step;
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
@@ -1418,12 +1421,11 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
     }
 
   // Polled until no pack the tile has holds the sentinel.
-  uint32_t* const status_ptr = protocol_buffers.status.ptr;
-  const int64_t status_stride_field = protocol_buffers.status.stride_field;
+  // No limit and no abort: a pack that never comes is polled for good, as
+  // in AITER's kernels. Every limit measured cost 0.15 to 0.35 us a call.
   W got[kRanks][kRows][kPacks];
   bool empty[kRanks][kRows][kPacks];
-  const uint64_t t0 = wall_clock64();
-  for (uint32_t n = 1;; ++n) {
+  for (;;) {
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
 #pragma unroll
@@ -1454,74 +1456,6 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
         }
 
     if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
-    if ((n & 255u) != 0) continue;
-
-    const uint64_t waited = wall_clock64() - t0;
-    const bool aborted =
-        __scoped_atomic_load_n(
-            status_ptr +
-                static_cast<int64_t>(StatusField::abort) * status_stride_field,
-            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-    if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
-        waited <= protocol_buffers.timeout_ticks)
-      continue;
-    if (!aborted) {
-      uint32_t peer = 0;
-#pragma unroll
-      for (int c = 0; c < kRanks; ++c)
-#pragma unroll
-        for (int i = 0; i < kRows; ++i)
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p)
-            if (waits[i][p] && empty[c][i][p]) peer = writer + c;
-      {
-        // THE WAIT GIVEN UP: the first to give up says where in the status
-        // region, then the wave stops.
-        uint32_t none = static_cast<uint32_t>(FaultState::none);
-        if (__scoped_atomic_compare_exchange_n(
-                &status_ptr[static_cast<int64_t>(StatusField::state) *
-                            status_stride_field],
-                &none, static_cast<uint32_t>(FaultState::writing), false,
-                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-          status_ptr[static_cast<int64_t>(StatusField::where) *
-                     status_stride_field] = static_cast<uint32_t>(Where::start);
-          status_ptr[static_cast<int64_t>(StatusField::rank) *
-                     status_stride_field] = static_cast<uint32_t>(self);
-          status_ptr[static_cast<int64_t>(StatusField::block) *
-                     status_stride_field] = blockIdx.x;
-          status_ptr[static_cast<int64_t>(StatusField::peer) *
-                     status_stride_field] = peer;
-          status_ptr[static_cast<int64_t>(StatusField::count) *
-                     status_stride_field] = kLamportEmpty;
-          status_ptr[static_cast<int64_t>(StatusField::want) *
-                     status_stride_field] = flags[0];
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
-                     status_stride_field] = static_cast<uint32_t>(waited);
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
-                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
-          __scoped_atomic_store_n(
-              &status_ptr[static_cast<int64_t>(StatusField::state) *
-                          status_stride_field],
-              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
-              __MEMORY_SCOPE_SYSTEM);
-        }
-        // A checked build says what it waited for, a line a wave, and its
-        // launch finishes; a normal build stops.
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
-          printf(
-              "hip_custom_communicator give_up: where %u rank %d block %u "
-              "thread "
-              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
-              static_cast<uint32_t>(Where::start), self, blockIdx.x,
-              threadIdx.x, threadIdx.y, static_cast<uint32_t>(peer),
-              static_cast<uint32_t>(kLamportEmpty),
-              static_cast<uint32_t>(flags[0]),
-              static_cast<unsigned long long>(waited));
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
-        __builtin_trap();
-      }
-    }
-    __builtin_amdgcn_endpgm();
   }
 
   // The data: into every rank's copies (one row of threads), or this row's
@@ -1573,16 +1507,7 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   // The step advanced a tile (CONNECTION: the block's next tile starts from
   // this one's): this wave's slot, and wave 0 the slots of the waves the block
   // does not have (a lane each: no wave reads them in this launch).
-  const uint32_t advanced = flags[0];
-  __scoped_atomic_store_n(step_at, advanced, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
-  if constexpr (kWaves < kStepWaves) {
-    const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
-    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
-      __scoped_atomic_store_n(
-          block_steps + int64_t{lane} * protocol_buffers.steps.stride_wave,
-          advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  protocol_buffers.step = flags[0];
 
   // Summed in float, in rank order, rounded once.
   DTYPE sum[kRows][kPacks][kPackElems];
@@ -1645,8 +1570,8 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
         uint32_t to = static_cast<uint32_t>(row) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(to));
-        __builtin_nontemporal_store(
-            w, (__attribute__((address_space(1))) W*)(slot + to));
+        // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
+        *(__attribute__((address_space(1))) W*)(slot + to) = w;
       }
     }
   }

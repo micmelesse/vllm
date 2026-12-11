@@ -330,8 +330,11 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       protocol_buffers.steps.ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
       int64_t{wave} * protocol_buffers.steps.stride_wave;
-  const uint32_t last =
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // Read once a launch: the leaves after the first have it in the buffers.
+  if (protocol_buffers.step == kStepNotRead)
+    protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                                   __MEMORY_SCOPE_SYSTEM);
+  const uint32_t last = protocol_buffers.step;
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
@@ -383,8 +386,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         uint32_t at = static_cast<uint32_t>(row) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        __builtin_nontemporal_store(
-            w, (__attribute__((address_space(1))) W*)(slot + at));
+        // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
+        *(__attribute__((address_space(1))) W*)(slot + at) = w;
       }
     }
   }

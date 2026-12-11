@@ -43,6 +43,8 @@ constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
+// No step: a launch's Lamport leaves have not read the block's yet.
+constexpr uint32_t kStepNotRead = 0xffffffffu;
 
 #ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
   #define HIP_CUSTOM_COMMUNICATOR_DEBUG 0

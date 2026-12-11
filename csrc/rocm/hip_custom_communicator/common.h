@@ -135,7 +135,9 @@ inline std::optional<LamportBuffers> layout_lamport_buffers(
        int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
        kStepWaves},
       {s.status_device, int64_t{1}, kStatusFields},
-      s.timeout_ticks};
+      s.timeout_ticks,
+      // The block's step: none until the launch's first leaf reads it.
+      kStepNotRead};
 }
 
 // simple_push's: fixed regions (REGIONS), a block's own in each of
