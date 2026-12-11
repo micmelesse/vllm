@@ -76,9 +76,11 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 // the sum to the peer and the peer's sum polled behind it; the output. A poll
 // that spins looks at the abort flag and the clock every 256 turns and traps:
 // it writes no fault record yet.
-// VARIANT, one change each from 0: 1 row y deals with rank (self + y) % WORLD,
-// not rank y; 2 what the first take read is re-armed after the sum is sent;
-// 3 a take with no register or memory barrier; 4 all three.
+// VARIANT: 0 the block's range as the leaves cut it (the caller's offset and
+// count, from the grid); 1 the tensor cut once into WORLD parts and a thread's
+// pack its block's and lane's place in each, no grid read and no division by
+// it (the launch's blocks must cover a part); 2 as 1 with no stride test; 3
+// as 2 with row y dealing with rank (self + y) % WORLD; 4 as 0.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int WAVE_SIZE,
           int VARIANT>
 DINLINE void two_shot_lamport_peer_a_row(
@@ -95,17 +97,23 @@ DINLINE void two_shot_lamport_peer_a_row(
 
   const int y = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = buffers.rank;
-  const int peer = VARIANT == 1 || VARIANT == 4 ? (self + y) % WORLD : y;
+  constexpr bool kWhole = VARIANT >= 1 && VARIANT <= 3;
+  constexpr bool kStrided = VARIANT < 2 || VARIANT > 3;
+  const int peer = VARIANT == 3 ? (self + y) % WORLD : y;
   const int lane = static_cast<int>(threadIdx.x);
   const int packs = count / kPackElems;
   const int part = (packs + WORLD - 1) / WORLD;
-  const int cols = min((TILE_N + kPackElems - 1) / kPackElems, part);
+  const int cols =
+      kWhole ? BLOCK_X : min((TILE_N + kPackElems - 1) / kPackElems, part);
+  // The thread's place in a part.
+  const int pos = kWhole ? static_cast<int>(blockIdx.x) * BLOCK_X + lane : lane;
+  const int reach = kWhole ? part : cols;
   // This row's pack of the peer's part and of this rank's, and whether each
   // is in the range.
-  const int n_peer = peer * part + lane;
-  const int n_self = self * part + lane;
-  const bool in_peer = lane < cols && n_peer < packs;
-  const bool in_self = lane < cols && n_self < packs;
+  const int n_peer = peer * part + pos;
+  const int n_self = self * part + pos;
+  const bool in_peer = pos < reach && n_peer < packs;
+  const bool in_self = pos < reach && n_self < packs;
 
   char* const self_inbox_early =
       ((InboxTable)
@@ -120,7 +128,7 @@ DINLINE void two_shot_lamport_peer_a_row(
   const int pack = n_peer < packs ? n_peer : packs - 1;
   const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
   const DTYPE* at = input_ptr + e * input_stride_n;
-  if (input_stride_m != int64_t{size_n} * input_stride_n) {
+  if (kStrided && input_stride_m != int64_t{size_n} * input_stride_n) {
     const int64_t row = e / size_n;
     at = input_ptr + row * input_stride_m + (e - row * size_n) * input_stride_n;
   }
@@ -180,10 +188,10 @@ DINLINE void two_shot_lamport_peer_a_row(
     uint64_t t0 = 0;
     for (uint32_t n = 1;; ++n) {
       uint32_t a = where;
-      if constexpr (VARIANT != 3 && VARIANT != 4) asm volatile("" : "+v"(a));
+      asm volatile("" : "+v"(a));
       got = __builtin_nontemporal_load(
           (const __attribute__((address_space(1))) W*)(self_inbox + a));
-      if constexpr (VARIANT != 3 && VARIANT != 4) asm volatile("" ::: "memory");
+      asm volatile("" ::: "memory");
       uint16_t h[kPackElems];
       __builtin_memcpy(h, &got, sizeof(h));
       bool empty = false;
@@ -213,7 +221,7 @@ DINLINE void two_shot_lamport_peer_a_row(
       __builtin_nontemporal_store(
           canonical(mine),
           (__attribute__((address_space(1))) W*)(peer_inbox + at_first));
-    mine = take(at_first, in_self, VARIANT != 2 && VARIANT != 4);
+    mine = take(at_first, in_self, true);
   }
   if (in_self) met[peer][lane] = mine;
   __syncthreads();
@@ -245,21 +253,12 @@ DINLINE void two_shot_lamport_peer_a_row(
     if (in_self)
       __builtin_nontemporal_store(
           sum, (__attribute__((address_space(1))) W*)(peer_inbox + at_second));
-    if constexpr (VARIANT == 2 || VARIANT == 4) {
-      // Behind the sum's store and before the second take, so still landed
-      // when that take returns.
-      W cleared;
-      __builtin_memset(&cleared, 0xff, sizeof(cleared));
-      if (in_self)
-        __builtin_nontemporal_store(cleared, (__attribute__((address_space(1)))
-                                              W*)(self_inbox + at_first));
-    }
     sum = take(at_second, in_peer, true);
   }
   if (in_peer) {
     const int64_t o = int64_t{offset} + int64_t{n_peer} * kPackElems;
     DTYPE* to = output_ptr + o * output_stride_n;
-    if (output_stride_m != int64_t{size_n} * output_stride_n) {
+    if (kStrided && output_stride_m != int64_t{size_n} * output_stride_n) {
       const int64_t row = o / size_n;
       to = output_ptr + row * output_stride_m +
            (o - row * size_n) * output_stride_n;
@@ -544,15 +543,24 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   if constexpr (PROTOCOL == Protocol::lamport && BLOCK_Y == WORLD &&
                 BLOCK_X == WAVE_SIZE && !QUANTIZE_INT4 && !ZERO_COPY &&
                 TILE_N <= 512 && TILE_N >= 480 && TILE_N % 8 == 0) {
-    const int grid = static_cast<int>(gridDim.x);
+    constexpr int kVariant = (512 - TILE_N) / 8;
     const int total = input_size_m * input_size_n;
+    if constexpr (kVariant >= 1 && kVariant <= 3) {
+      two_shot_lamport_peer_a_row<DTYPE, WORLD, TILE_N, BLOCK_X, WAVE_SIZE,
+                                  kVariant>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          output_ptr, output_stride_m, output_stride_n,
+          protocol_buffers.lamport, 0, total);
+      return;
+    }
+    const int grid = static_cast<int>(gridDim.x);
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + 7) / 8 * 8;
     const int range = WORLD * min(chunk_size_m * TILE_N, spread);
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range)
       two_shot_lamport_peer_a_row<DTYPE, WORLD, TILE_N, BLOCK_X, WAVE_SIZE,
-                                  (512 - TILE_N) / 8>(
+                                  kVariant>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           output_ptr, output_stride_m, output_stride_n,
           protocol_buffers.lamport, offset, min(range, total - offset));
