@@ -76,8 +76,9 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 // the sum to the peer and the peer's sum polled behind it; the output. A poll
 // that spins looks at the abort flag and the clock every 256 turns and traps:
 // it writes no fault record yet.
-// VARIANT, one change each from 0: 1 no stride test, 2 a plain step, 3 the
-// inbox addresses before the input, 4 all three.
+// VARIANT, one change each from 0: 1 row y deals with rank (self + y) % WORLD,
+// not rank y; 2 what the first take read is re-armed after the sum is sent;
+// 3 a take with no register or memory barrier; 4 all three.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int WAVE_SIZE,
           int VARIANT>
 DINLINE void two_shot_lamport_peer_a_row(
@@ -92,10 +93,10 @@ DINLINE void two_shot_lamport_peer_a_row(
   using W = raw_t<16>;
   __shared__ W met[WORLD][BLOCK_X];
 
-  const int peer =
-      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
-  const int lane = static_cast<int>(threadIdx.x);
+  const int y = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = buffers.rank;
+  const int peer = VARIANT == 1 || VARIANT == 4 ? (self + y) % WORLD : y;
+  const int lane = static_cast<int>(threadIdx.x);
   const int packs = count / kPackElems;
   const int part = (packs + WORLD - 1) / WORLD;
   const int cols = min((TILE_N + kPackElems - 1) / kPackElems, part);
@@ -119,8 +120,7 @@ DINLINE void two_shot_lamport_peer_a_row(
   const int pack = n_peer < packs ? n_peer : packs - 1;
   const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
   const DTYPE* at = input_ptr + e * input_stride_n;
-  if (VARIANT != 1 && VARIANT != 4 &&
-      input_stride_m != int64_t{size_n} * input_stride_n) {
+  if (input_stride_m != int64_t{size_n} * input_stride_n) {
     const int64_t row = e / size_n;
     at = input_ptr + row * input_stride_m + (e - row * size_n) * input_stride_n;
   }
@@ -128,12 +128,9 @@ DINLINE void two_shot_lamport_peer_a_row(
   uint32_t* const block_steps =
       buffers.steps.ptr + int64_t{blockIdx.x} * buffers.steps.stride_block;
   uint32_t* const step_at =
-      block_steps + int64_t{peer} * buffers.steps.stride_wave;
+      block_steps + int64_t{y} * buffers.steps.stride_wave;
   const uint32_t last = __builtin_amdgcn_readfirstlane(
-      VARIANT == 2 || VARIANT == 4
-          ? *(const __attribute__((address_space(1))) uint32_t*)(step_at)
-          : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                   __MEMORY_SCOPE_SYSTEM));
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
   const uint32_t first = last == kLastStep ? 3u : last + 1u;
   const uint32_t second = first == kLastStep ? 3u : first + 1u;
 
@@ -147,10 +144,10 @@ DINLINE void two_shot_lamport_peer_a_row(
       ((InboxTable)
            buffers.inbox.ptr_array)[__builtin_amdgcn_readfirstlane(peer)] +
       int64_t{self} * buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
-  char* const self_inbox =
-      VARIANT == 3 || VARIANT == 4 ? self_inbox_early : self_inbox_late;
-  char* const peer_inbox =
-      VARIANT == 3 || VARIANT == 4 ? peer_inbox_early : peer_inbox_late;
+  char* const self_inbox = self_inbox_late;
+  char* const peer_inbox = peer_inbox_late;
+  (void)self_inbox_early;
+  (void)peer_inbox_early;
   const uint32_t row_bytes =
       static_cast<uint32_t>(buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
   const uint32_t bank_rows =
@@ -178,15 +175,15 @@ DINLINE void two_shot_lamport_peer_a_row(
   };
   // The pack at `where` of this rank's inbox, once no thread that waits reads
   // the sentinel; then re-armed where it was read.
-  auto take = [&](uint32_t where, bool waits) {
+  auto take = [&](uint32_t where, bool waits, bool rearm) {
     W got;
     uint64_t t0 = 0;
     for (uint32_t n = 1;; ++n) {
       uint32_t a = where;
-      asm volatile("" : "+v"(a));
+      if constexpr (VARIANT != 3 && VARIANT != 4) asm volatile("" : "+v"(a));
       got = __builtin_nontemporal_load(
           (const __attribute__((address_space(1))) W*)(self_inbox + a));
-      asm volatile("" ::: "memory");
+      if constexpr (VARIANT != 3 && VARIANT != 4) asm volatile("" ::: "memory");
       uint16_t h[kPackElems];
       __builtin_memcpy(h, &got, sizeof(h));
       bool empty = false;
@@ -203,7 +200,7 @@ DINLINE void two_shot_lamport_peer_a_row(
     }
     W cleared;
     __builtin_memset(&cleared, 0xff, sizeof(cleared));
-    if (waits)
+    if (waits && rearm)
       __builtin_nontemporal_store(
           cleared, (__attribute__((address_space(1))) W*)(self_inbox + where));
     return got;
@@ -216,7 +213,7 @@ DINLINE void two_shot_lamport_peer_a_row(
       __builtin_nontemporal_store(
           canonical(mine),
           (__attribute__((address_space(1))) W*)(peer_inbox + at_first));
-    mine = take(at_first, in_self);
+    mine = take(at_first, in_self, VARIANT != 2 && VARIANT != 4);
   }
   if (in_self) met[peer][lane] = mine;
   __syncthreads();
@@ -248,13 +245,21 @@ DINLINE void two_shot_lamport_peer_a_row(
     if (in_self)
       __builtin_nontemporal_store(
           sum, (__attribute__((address_space(1))) W*)(peer_inbox + at_second));
-    sum = take(at_second, in_peer);
+    if constexpr (VARIANT == 2 || VARIANT == 4) {
+      // Behind the sum's store and before the second take, so still landed
+      // when that take returns.
+      W cleared;
+      __builtin_memset(&cleared, 0xff, sizeof(cleared));
+      if (in_self)
+        __builtin_nontemporal_store(cleared, (__attribute__((address_space(1)))
+                                              W*)(self_inbox + at_first));
+    }
+    sum = take(at_second, in_peer, true);
   }
   if (in_peer) {
     const int64_t o = int64_t{offset} + int64_t{n_peer} * kPackElems;
     DTYPE* to = output_ptr + o * output_stride_n;
-    if (VARIANT != 1 && VARIANT != 4 &&
-        output_stride_m != int64_t{size_n} * output_stride_n) {
+    if (output_stride_m != int64_t{size_n} * output_stride_n) {
       const int64_t row = o / size_n;
       to = output_ptr + row * output_stride_m +
            (o - row * size_n) * output_stride_n;
@@ -264,20 +269,12 @@ DINLINE void two_shot_lamport_peer_a_row(
 
   // The step advanced two (CONNECTION): this row's slot, and row 0 the slots
   // of the SIMD threads the block does not have.
-  if constexpr (VARIANT == 2 || VARIANT == 4) {
-    *(__attribute__((address_space(1))) uint32_t*)(step_at) = second;
-    if (peer == 0 && lane >= WORLD && lane < kStepWaves)
-      *(__attribute__((address_space(1)))
-        uint32_t*)(block_steps + int64_t{lane} * buffers.steps.stride_wave) =
-          second;
-  } else {
-    __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
-                            __MEMORY_SCOPE_SYSTEM);
-    if (peer == 0 && lane >= WORLD && lane < kStepWaves)
-      __scoped_atomic_store_n(
-          block_steps + int64_t{lane} * buffers.steps.stride_wave, second,
-          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
+                          __MEMORY_SCOPE_SYSTEM);
+  if (y == 0 && lane >= WORLD && lane < kStepWaves)
+    __scoped_atomic_store_n(
+        block_steps + int64_t{lane} * buffers.steps.stride_wave, second,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
 }
 
 // A TIMING ARM. The Lamport two-shot in rows of threads, as one body: a
@@ -555,7 +552,7 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range)
       two_shot_lamport_peer_a_row<DTYPE, WORLD, TILE_N, BLOCK_X, WAVE_SIZE,
-                                  (512 - TILE_N) / 8 * (CONTIGUOUS ? 1 : 0)>(
+                                  (512 - TILE_N) / 8>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           output_ptr, output_stride_m, output_stride_n,
           protocol_buffers.lamport, offset, min(range, total - offset));
