@@ -255,10 +255,12 @@ def test_all_reduce_lamport_arm_correctness(monkeypatch):
         world = comm.arguments.world
         off = []
         seed = 0
-        for access in [0, 1, 4, 5, 9, 17]:
+        for access in [0, 1, 4, 5, 9, 17, 33]:
             for rows in [4, 5, 8, 16, 30, 60]:
                 total = rows * HIDDEN // 8
                 for algorithm in ["one_shot", "two_shot"]:
+                    if access == 33 and algorithm == "two_shot":
+                        continue
                     positions = total if algorithm == "one_shot" else total // world
                     config = AllReduceConfig(
                         algorithm=algorithm,

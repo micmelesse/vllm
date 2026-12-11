@@ -190,6 +190,27 @@ __device__ __forceinline__ Words<PACKS> sum_ranks(const Words<PACKS> (*met)[64],
   }
   return (Words<PACKS>)out;
 }
+// The same sum of WORLD values a thread holds itself.
+template <typename DTYPE, int WORLD, int PACKS>
+__device__ __forceinline__ Words<PACKS> sum_held(const Words<PACKS>* held) {
+  Halves<PACKS> out;
+#pragma unroll
+  for (int j = 0; j < 8 * PACKS; ++j) {
+    float acc = 0.f;
+#pragma unroll
+    for (int r = 0; r < WORLD; ++r) {
+      const uint16_t bits = ((Halves<PACKS>)held[r])[j];
+      DTYPE x;
+      __builtin_memcpy(&x, &bits, sizeof(x));
+      acc = r == 0 ? static_cast<float>(x) : acc + static_cast<float>(x);
+    }
+    const DTYPE rounded = static_cast<DTYPE>(acc);
+    uint16_t bits;
+    __builtin_memcpy(&bits, &rounded, sizeof(bits));
+    out[j] = bits;
+  }
+  return (Words<PACKS>)out;
+}
 template <int PACKS, int ACCESS>
 __device__ __forceinline__ void put(Words<PACKS> v, Words<PACKS>* at) {
   if constexpr (ACCESS & 1)
@@ -252,6 +273,49 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   const int64_t bank = args.bank_packs / PACKS;
   V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]);
   V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]);
+
+  // ACCESS & 32: THE SENDERS DO NOT TAKE. A SIMD thread's memory operations
+  // complete in order, so one that sends and then takes waits for its send
+  // to be acknowledged across the link before it sees what it took (traced:
+  // with 2 packs a thread a poll's turn waits 3,146 cycles for 1,316 with 1).
+  // Here SIMD threads 1 to 7 send and re-arm and end; SIMD thread 0 takes
+  // every peer's pack from this rank's own inbox, sums and writes. No shared
+  // memory and no barrier after the round's.
+  if constexpr (ACCESS & 32) {
+    if (active) {
+      const V mine = sendable<PACKS>(
+          *(reinterpret_cast<const Unaligned*>(input_ptr) + place));
+      if (wave != 0) {
+        put<PACKS, ACCESS>(mine,
+                           peer_inbox + round * bank + rank * share + place);
+      } else {
+        V held[WORLD];
+        bool missing;
+        do {
+          asm volatile("" ::: "memory");
+          missing = false;
+#pragma unroll
+          for (int from = 0; from < WORLD; ++from) {
+            if (from == rank) {
+              held[from] = mine;
+            } else {
+              held[from] = __builtin_nontemporal_load(
+                  self_inbox + round * bank + from * share + place);
+              missing |= absent<PACKS>(held[from]);
+            }
+          }
+        } while (missing);
+        *(reinterpret_cast<Unaligned*>(output_ptr) + place) =
+            sum_held<DTYPE, WORLD, PACKS>(held);
+      }
+    }
+    if (wave != 0)
+      __builtin_nontemporal_store(
+          all_absent<PACKS>(),
+          self_inbox + rearm * bank + peer * share + place);
+    if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
+    return;
+  }
 
   if (active) {
     V mine = sendable<PACKS>(
