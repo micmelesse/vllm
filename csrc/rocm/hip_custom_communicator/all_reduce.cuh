@@ -215,6 +215,24 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
+  // The kernel's last argument: a Simple or LL launch's rows a chunk; a
+  // Lamport launch's range, in elements (the kernel's chunking, computed
+  // here once and not by every thread: kernels/all_reduce.cuh).
+  int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
+  if (protocol == Protocol::lamport) {
+    const int64_t total = m * n;
+    const int64_t tile = (tile_n + elems - 1) / elems * elems;
+    if (two_shot) {
+      const int64_t spread =
+          ((total + grid_x * s.world - 1) / (grid_x * s.world) + elems - 1) /
+          elems * elems;
+      chunk_or_range = s.world * std::min(chunk_or_range * tile, spread);
+    } else {
+      const int64_t spread = ((total + tile - 1) / tile + grid_x - 1) / grid_x;
+      chunk_or_range =
+          std::max<int64_t>(1, std::min(chunk_or_range, spread)) * tile;
+    }
+  }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
@@ -222,8 +240,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
         static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
-        *protocol_buffers, inputs_buffer,
-        common::chunk_size_m(*protocol_buffers));
+        *protocol_buffers, inputs_buffer, static_cast<int>(chunk_or_range));
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16, c10::BFloat16>();

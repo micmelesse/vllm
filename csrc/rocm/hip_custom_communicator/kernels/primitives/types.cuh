@@ -107,6 +107,10 @@ typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
 // lays the launch's case out and passes the sum as one kernel argument; an op
 // hands it to the primitives, whose dispatch gives each leaf its own case.
 
+// The most ranks a launch has: what a buffer that holds a value a rank is
+// sized for.
+inline constexpr int kMaxWorld = 8;
+
 // LL's: this rank (its slot in every inbox), every rank's inbox and its lines'
 // layout (fixed: a row a block, a bank a step), the block's steps (STEPS), and
 // the status record and wait limit a recv polls by.
@@ -133,12 +137,16 @@ struct LlBuffers {
 
 // Lamport's: this rank, every rank's inbox and its rows' layout (fixed: a row
 // a block, a bank a step, armed with the sentinel), the block's steps (STEPS),
-// and the status record and wait limit a recv polls by.
+// and the step the launch's leaves hold. A recv's poll has no limit, so there
+// is no status record and no wait limit here.
 struct LamportBuffers {
   int rank;
   struct {
-    char* const* ptr_array;
-    int ptr_array_size;
+    // Every rank's inbox, by value: a leaf that read an address from the
+    // table in memory waited 770 to 1,530 cycles for it before its first
+    // store. `own` is this rank's.
+    char* ptrs[kMaxWorld];
+    char* own;
     int64_t stride_slot, stride_m, stride_n;
     int size_slot, size_m, size_n;
   } inbox;
@@ -147,12 +155,9 @@ struct LamportBuffers {
     int64_t stride_block, stride_wave;
     int size_block, size_wave;
   } steps;
-  struct {
-    uint32_t* ptr;
-    int64_t stride_field;
-    int size_field;
-  } status;
-  uint64_t timeout_ticks;
+  // The block's step as a launch's leaves hold it: kStepNotRead until the
+  // first reads it (STEPS), then what each leaf leaves the next.
+  uint32_t step;
 };
 
 // simple_push's: this rank, every rank's inbox with its regions (REGIONS:

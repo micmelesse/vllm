@@ -245,6 +245,9 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
       addresses[r] = static_cast<char*>(base);
       symmetric.peers.push_back(addresses[r]);
     }
+    if (arrays[region] == symmetric.lamport_ptr_array)
+      for (int r = 0; r < world; ++r)
+        symmetric.lamport_inboxes[r] = addresses[r];
     if (!failed &&
         hipMemcpy(const_cast<void*>(arrays[region]), addresses.data(),
                   world * sizeof(char*), hipMemcpyHostToDevice) != hipSuccess)
