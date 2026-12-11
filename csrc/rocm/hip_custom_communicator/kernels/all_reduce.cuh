@@ -77,10 +77,11 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 // that spins looks at the abort flag and the clock every 256 turns and traps:
 // it writes no fault record yet.
 // VARIANT: 0 the block's range as the leaves cut it (the caller's offset and
-// count, from the grid); 1 the tensor cut once into WORLD parts and a thread's
-// pack its block's and lane's place in each, no grid read and no division by
-// it (the launch's blocks must cover a part); 2 as 1 with no stride test; 3
-// as 2 with row y dealing with rank (self + y) % WORLD; 4 as 0.
+// count, from the grid). 1 to 4 the tensor cut once into WORLD parts and a
+// thread's pack its block's and lane's place in each, no grid read, no
+// division by it and no stride test (the launch's blocks must cover a part,
+// of a contiguous tensor): 1 and 4 that alone; 2 the step stored by the row's
+// first lane alone; 3 as 2 and the step loaded by it alone.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int WAVE_SIZE,
           int VARIANT>
 DINLINE void two_shot_lamport_peer_a_row(
@@ -97,9 +98,11 @@ DINLINE void two_shot_lamport_peer_a_row(
 
   const int y = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = buffers.rank;
-  constexpr bool kWhole = VARIANT >= 1 && VARIANT <= 3;
-  constexpr bool kStrided = VARIANT < 2 || VARIANT > 3;
-  const int peer = VARIANT == 3 ? (self + y) % WORLD : y;
+  constexpr bool kWhole = VARIANT >= 1;
+  constexpr bool kStrided = VARIANT < 1;
+  constexpr bool kOneStores = VARIANT == 2 || VARIANT == 3;
+  constexpr bool kOneLoads = VARIANT == 3;
+  const int peer = y;
   const int lane = static_cast<int>(threadIdx.x);
   const int packs = count / kPackElems;
   const int part = (packs + WORLD - 1) / WORLD;
@@ -137,8 +140,11 @@ DINLINE void two_shot_lamport_peer_a_row(
       buffers.steps.ptr + int64_t{blockIdx.x} * buffers.steps.stride_block;
   uint32_t* const step_at =
       block_steps + int64_t{y} * buffers.steps.stride_wave;
-  const uint32_t last = __builtin_amdgcn_readfirstlane(
-      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  uint32_t step_read = 0;
+  if (!kOneLoads || lane == 0)
+    step_read = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                       __MEMORY_SCOPE_SYSTEM);
+  const uint32_t last = __builtin_amdgcn_readfirstlane(step_read);
   const uint32_t first = last == kLastStep ? 3u : last + 1u;
   const uint32_t second = first == kLastStep ? 3u : first + 1u;
 
@@ -268,8 +274,9 @@ DINLINE void two_shot_lamport_peer_a_row(
 
   // The step advanced two (CONNECTION): this row's slot, and row 0 the slots
   // of the SIMD threads the block does not have.
-  __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
+  if (!kOneStores || lane == 0)
+    __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_SYSTEM);
   if (y == 0 && lane >= WORLD && lane < kStepWaves)
     __scoped_atomic_store_n(
         block_steps + int64_t{lane} * buffers.steps.stride_wave, second,
@@ -545,7 +552,7 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                 TILE_N <= 512 && TILE_N >= 480 && TILE_N % 8 == 0) {
     constexpr int kVariant = (512 - TILE_N) / 8;
     const int total = input_size_m * input_size_n;
-    if constexpr (kVariant >= 1 && kVariant <= 3) {
+    if constexpr (kVariant >= 1) {
       two_shot_lamport_peer_a_row<DTYPE, WORLD, TILE_N, BLOCK_X, WAVE_SIZE,
                                   kVariant>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
