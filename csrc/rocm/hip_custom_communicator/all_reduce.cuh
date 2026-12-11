@@ -138,9 +138,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     const int64_t packs = total / 8;
     const int64_t per_thread = tile_n / 512;
     if (s.world != 8 || dtype != at::ScalarType::BFloat16 || int4_config ||
-        input_stride_m != n || output_stride_m != n || total % 64 != 0 ||
-        block_x != 64 || block_y != 8 || tile_n % 512 != 0 ||
-        grid_x > s.step_blocks ||
+        input_stride_m != n || output_stride_m != n ||
+        total % (64 * per_thread) != 0 || block_x != 64 || block_y != 8 ||
+        tile_n % 512 != 0 || grid_x > s.step_blocks ||
         grid_x * 64 * per_thread < (two_shot ? packs / 8 : packs) ||
         (two_shot ? packs / 8 > s.symmetric.lamport_bytes / 48 / 8 / 8
                   : packs > s.symmetric.lamport_bytes / 48 / 8 / 4 * 3))
