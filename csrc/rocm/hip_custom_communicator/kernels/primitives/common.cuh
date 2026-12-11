@@ -34,6 +34,29 @@ using namespace constants;
   __builtin_amdgcn_endpgm();
 }
 
+// THE RANK A ROW OF THREADS DEALS WITH, its c-th: with one row every rank in
+// turn, a constant; with BLOCK_Y rows the row's own WORLD / BLOCK_Y, the
+// SIMD thread's scalar.
+template <int WORLD, int BLOCK_Y>
+DINLINE int lamport_row_rank(int c) {
+  if constexpr (BLOCK_Y == 1) return c;
+  return __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)) *
+             (WORLD / BLOCK_Y) +
+         c;
+}
+
+// A rank's inbox, chosen among the addresses the buffers carry by value: a
+// chain of selects in scalar registers, no load and no array in memory.
+template <int WORLD>
+DINLINE char* lamport_inbox(const LamportBuffers& protocol_buffers, int rank) {
+  if (__builtin_constant_p(rank)) return protocol_buffers.inbox.ptrs[rank];
+  char* inbox = protocol_buffers.inbox.ptrs[0];
+#pragma unroll
+  for (int r = 1; r < WORLD; ++r)
+    inbox = rank == r ? protocol_buffers.inbox.ptrs[r] : inbox;
+  return inbox;
+}
+
 // LAMPORT'S STEP OF A BLOCK (STEPS), once a launch: the block's first thread
 // reads it and every thread takes it from shared memory; the leaves after the
 // first have it in the buffers. A step read by every SIMD thread at system

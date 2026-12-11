@@ -1521,14 +1521,13 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
     sent_flags[i] = flags[i] == kLastStep ? 3u : flags[i] + 1u;
   // Every rank.
 #pragma unroll
-  for (int r = 0; r < WORLD; ++r) {
+  for (int c = 0; c < WORLD / BLOCK_Y; ++c) {
     // A block of BLOCK_Y rows of threads sends to r from the row that receives
-    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
-    if constexpr (BLOCK_Y > 1)
-      if (r / (WORLD / BLOCK_Y) !=
-          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
-        continue;
-    char* const slot = protocol_buffers.inbox.ptrs[r] + self_slot_bytes;
+    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y). A row
+    // has the code of its own ranks' sends and no other's.
+    const int r = common::lamport_row_rank<WORLD, BLOCK_Y>(c);
+    char* const slot =
+        common::lamport_inbox<WORLD>(protocol_buffers, r) + self_slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =
