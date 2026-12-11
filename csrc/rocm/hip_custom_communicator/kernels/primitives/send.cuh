@@ -715,15 +715,11 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // its inbox. This rank's own part is sent nowhere: recv_reduce_send reads
   // it from the input.
 #pragma unroll
-  for (int c = 0; c < kRanks; ++c) {
-    const int r = y * kRanks + c;
-    if (r == self) continue;
-    // Rank r's inbox, chosen in scalar registers among the addresses the
-    // buffers carry.
-    char* inbox = protocol_buffers.inbox.ptrs[0];
-#pragma unroll
-    for (int k = 1; k < WORLD; ++k)
-      inbox = r == k ? protocol_buffers.inbox.ptrs[k] : inbox;
+  for (int r = 0; r < WORLD; ++r) {
+    if (r / kRanks != y || r == self) continue;
+    // Rank r's inbox, r a constant here: an address picked by a run-time
+    // rank put the buffers in memory (13 stores and 3.5 us a call).
+    char* const inbox = protocol_buffers.inbox.ptrs[r];
     Words* const to =
         reinterpret_cast<Words*>(inbox + int64_t{self} * slot_bytes + in_slot);
 #pragma unroll

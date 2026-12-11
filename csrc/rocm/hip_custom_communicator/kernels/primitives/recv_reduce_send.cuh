@@ -1520,8 +1520,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
        int64_t{next % kLamportBanks} * int64_t{bank_rows}) *
       row_bytes;
 #pragma unroll
-  for (int c = 0; c < kRanks; ++c) {
-    const int r = y * kRanks + c;
+  for (int r = 0; r < WORLD; ++r) {
+    if (r / kRanks != y) continue;
     if (r == self) {
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
@@ -1542,12 +1542,9 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       continue;
     }
-    // Rank r's inbox, chosen in scalar registers among the addresses the
-    // buffers carry.
-    char* inbox = protocol_buffers.inbox.ptrs[0];
-#pragma unroll
-    for (int k = 1; k < WORLD; ++k)
-      inbox = r == k ? protocol_buffers.inbox.ptrs[k] : inbox;
+    // Rank r's inbox, r a constant here: an address picked by a run-time
+    // rank put the buffers in memory (13 stores and 3.5 us a call).
+    char* const inbox = protocol_buffers.inbox.ptrs[r];
     Words* const to = reinterpret_cast<Words*>(
         inbox + int64_t{self} * slot_bytes + next_in_slot);
 #pragma unroll
