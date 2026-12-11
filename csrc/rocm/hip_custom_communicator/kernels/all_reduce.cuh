@@ -851,14 +851,18 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   const int pos = static_cast<int>(blockIdx.x) * kWave + lane;
   const bool active = pos < part;
 
+  // A bank of the whole inbox, every writer's slot of it together.
   const int64_t bank_packs =
-      int64_t{args.bank_rows} * args.row_bytes / int64_t{sizeof(W)};
-  const int64_t region = bank_packs / (2 * WORLD);
-  V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]);
-  V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]);
+      int64_t{args.bank_rows} * args.row_bytes / int64_t{sizeof(W)} * WORLD;
+  // A writer's share of a bank: its first three quarters the one-shot
+  // reference's, then an eighth the reduce-scatter's and an eighth the
+  // all-gather's.
+  const int64_t region = bank_packs / WORLD;
+  const int64_t gather = region / 8;
+  V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]) + 6 * gather;
+  V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]) + 6 * gather;
   const int64_t send_off = round * bank_packs + rank * region + pos;
   const int64_t recv_off = round * bank_packs + peer * region + pos;
-  const int64_t gather = WORLD * region;
 
   auto mask = [](uint32_t w) {
     uint32_t m = 0;
@@ -919,17 +923,15 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
           ++n;
         } while (waits != 0 && n < 256u);
         if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
-        const LamportTwoShotArgs<WORLD>* cold = &args;
-        asm volatile("" : "+s"(cold));
         const bool aborted =
-            __scoped_atomic_load_n(cold->abort_at, __ATOMIC_RELAXED,
+            __scoped_atomic_load_n(args.abort_at, __ATOMIC_RELAXED,
                                    __MEMORY_SCOPE_SYSTEM) != 0;
         bool late;
         if constexpr (VARIANT == 10) {
           late = bursts > (1u << 22);
         } else {
           if (bursts == 0) t0 = wall_clock64();
-          late = wall_clock64() - t0 > cold->timeout_ticks;
+          late = wall_clock64() - t0 > args.timeout_ticks;
         }
         if (__builtin_amdgcn_ballot_w64(aborted) != 0 || late) __builtin_trap();
       }
@@ -1058,6 +1060,99 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   } else if (threadIdx.x < kStepWaves) {
     round_at[int64_t{threadIdx.x} * args.steps_stride_wave] = next;
   }
+}
+
+// A TIMING ARM, A REFERENCE: AITER's Lamport one-shot kernel as it is written
+// there (lamportAllReduceWaveSplit), in this communicator's memory, with the
+// two-shot reference's round. A block is 64 packs of the tensor; SIMD thread w
+// sends them to rank (rank + w) % WORLD and takes that rank's; thread 0's
+// SIMD thread sums and writes; the others re-arm last round's bank.
+template <typename DTYPE, int WORLD>
+__global__ void __launch_bounds__(WORLD * 64, 1)
+    lamport_one_shot_reference(const DTYPE* __restrict__ input_ptr,
+                               DTYPE* __restrict__ output_ptr,
+                               LamportTwoShotArgs<WORLD> args) {
+  constexpr int kWave = 64;
+  constexpr int kPackElems = 16 / static_cast<int>(sizeof(DTYPE));
+  using W = raw_t<16>;
+  using V = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+  __shared__ uint32_t s_round;
+  __shared__ W met[WORLD][kWave];
+  uint32_t* const round_at =
+      args.steps + int64_t{blockIdx.x} * args.steps_stride_block;
+  if (threadIdx.x == 0) s_round = *round_at;
+  __syncthreads();
+  const uint32_t step = s_round;
+  const uint32_t round = step % kLamportBanks;
+  const uint32_t rearm = (round + 2) % kLamportBanks;
+
+  const int wave =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) / kWave);
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
+  const int rank = args.rank;
+  const int peer = (rank + wave) % WORLD;
+  const int pack = static_cast<int>(blockIdx.x) * kWave + lane;
+  const bool active = pack < args.packs;
+  // A bank of the whole inbox, every writer's slot of it together.
+  const int64_t bank_packs =
+      int64_t{args.bank_rows} * args.row_bytes / int64_t{sizeof(W)} * WORLD;
+  const int64_t region = bank_packs / WORLD;
+  V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]);
+  V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]);
+
+  auto mask = [](uint32_t w) {
+    uint32_t m = 0;
+    if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
+    if ((w >> 16) == 0xffffu) m |= 0x80000000u;
+    return m;
+  };
+  if (active) {
+    V mine;
+    __builtin_memcpy(&mine, input_ptr + int64_t{pack} * kPackElems,
+                     sizeof(mine));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) mine[j] ^= mask(mine[j]);
+    if (wave != 0) {
+      __builtin_nontemporal_store(
+          mine, peer_inbox + round * bank_packs + rank * region + pack);
+      const V* const at =
+          self_inbox + round * bank_packs + peer * region + pack;
+      uint32_t waits;
+      do {
+        asm volatile("" ::: "memory");
+        mine = __builtin_nontemporal_load(at);
+        waits = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) waits |= mask(mine[j]);
+      } while (waits != 0);
+    }
+    __builtin_memcpy(&met[peer][lane], &mine, sizeof(mine));
+  }
+  __syncthreads();
+
+  if (wave != 0) {
+    const V sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    __builtin_nontemporal_store(
+        sentinel, self_inbox + rearm * bank_packs + peer * region + pack);
+  } else if (active) {
+    DTYPE out[kPackElems];
+    float acc[kPackElems];
+#pragma unroll
+    for (int r = 0; r < WORLD; ++r) {
+      DTYPE copy[kPackElems];
+      __builtin_memcpy(copy, &met[r][lane], sizeof(copy));
+#pragma unroll
+      for (int j = 0; j < kPackElems; ++j)
+        acc[j] = r == 0 ? static_cast<float>(copy[j])
+                        : acc[j] + static_cast<float>(copy[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j) out[j] = static_cast<DTYPE>(acc[j]);
+    __builtin_memcpy(output_ptr + int64_t{pack} * kPackElems, out, sizeof(out));
+  }
+  if (threadIdx.x < kStepWaves)
+    round_at[int64_t{threadIdx.x} * args.steps_stride_wave] =
+        step == kLastStep ? 3u : step + 1u;
 }
 
 template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,

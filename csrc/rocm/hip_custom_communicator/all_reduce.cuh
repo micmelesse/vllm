@@ -218,7 +218,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   // A TIMING ARM: tile 472 of the Lamport two-shot at 8 rows of 64 is the
   // kernel with its own arguments (kernels' lamport_two_shot).
   if (two_shot && protocol == Protocol::lamport && tile_n <= 472 &&
-      tile_n >= 424 && tile_n % 8 == 0 && block_x == 64 && block_y == 8 &&
+      tile_n >= 416 && tile_n % 8 == 0 && block_x == 64 && block_y == 8 &&
       s.world == 8 && contiguous && !quantize_int4) {
     const auto& b = protocol_buffers->lamport;
     const int64_t total = input_size_m * input_size_n;
@@ -257,7 +257,13 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
               args);
     };
     if (tile_n <= 456 && !bf16) return common::error_code(Error::not_built);
-    if (tile_n == 456)
+    if (tile_n == 416) {
+      if (grid_x * 64 < args.packs) return common::error_code(Error::not_built);
+      kernels::all_reduce::lamport_one_shot_reference<c10::BFloat16, 8>
+          <<<lean_grid, lean_block, 0, stream>>>(
+              static_cast<const c10::BFloat16*>(input_ptr),
+              static_cast<c10::BFloat16*>(output_ptr), args);
+    } else if (tile_n == 456)
       launch_reference.template operator()<c10::BFloat16, 0>();
     else if (tile_n == 448)
       launch_reference.template operator()<c10::BFloat16, 1>();
