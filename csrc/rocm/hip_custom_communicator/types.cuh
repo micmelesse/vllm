@@ -181,6 +181,10 @@ struct SymmetricMemory {
   // A TIMING ARM: the Lamport inboxes' addresses on the host as well, for a
   // kernel that takes them as arguments.
   char* lamport_inboxes[8] = {};
+  // A TIMING ARM: the arm's rounds, this rank's alone: step_blocks of the
+  // one-shot's, then step_blocks of the two-shot's. A kernel has its own
+  // because it re-arms its own regions alone.
+  uint32_t* lamport_rounds = nullptr;
   char* const* simple_push_inbox_ptr_array = nullptr;
   char* const* simple_pull_inbox_ptr_array = nullptr;
 

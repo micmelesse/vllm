@@ -41,6 +41,7 @@ ErrorCode close(int64_t state, bool alone) {
         static_cast<const void*>(s->symmetric.simple_push_inbox_ptr_array),
         static_cast<const void*>(s->symmetric.simple_pull_inbox_ptr_array),
         static_cast<const void*>(s->steps),
+        static_cast<const void*>(s->symmetric.lamport_rounds),
         static_cast<const void*>(s->status_device),
         static_cast<const void*>(s->input_tables.device)})
     if (p != nullptr && hipFree(const_cast<void*>(p)) != hipSuccess) {

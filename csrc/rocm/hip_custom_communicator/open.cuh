@@ -180,6 +180,8 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   allocate(s->steps,
            4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
+  allocate(symmetric.lamport_rounds,
+           2 * lamport_blocks * int64_t{sizeof(uint32_t)}, false);
   allocate(s->input_tables.device,
            input_table_slots * world * int64_t{sizeof(void*)}, false);
 
