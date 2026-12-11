@@ -813,7 +813,9 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
 // clock every 256 turns; 2 what a poll read re-armed at once, not last
 // round's bank at the end; 3 SIMD thread w dealing with rank w; 4 the round
 // read by every thread of its SIMD thread's slot at system scope, and stored
-// so, with no barrier for it.
+// so, with no barrier for it; 5 a poll left together with no limit; 6 the
+// reference's poll for up to 256 turns, then the abort flag and the clock; 7
+// as 6, left together.
 template <typename DTYPE, int WORLD, int VARIANT>
 __global__ void __launch_bounds__(WORLD * 64, 1)
     lamport_two_shot_reference(const DTYPE* __restrict__ input_ptr,
@@ -882,6 +884,45 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
         if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
         if ((n & 255u) != 0) continue;
         if (n == 256u) t0 = wall_clock64();
+        const bool aborted =
+            __scoped_atomic_load_n(args.abort_at, __ATOMIC_RELAXED,
+                                   __MEMORY_SCOPE_SYSTEM) != 0;
+        if (__builtin_amdgcn_ballot_w64(aborted) != 0 ||
+            wall_clock64() - t0 > args.timeout_ticks)
+          __builtin_trap();
+      }
+    } else if constexpr (VARIANT == 5) {
+      // Left together, no limit.
+      for (;;) {
+        asm volatile("" ::: "memory");
+        got = __builtin_nontemporal_load(at);
+        uint32_t waits = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+        if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
+      }
+    } else if constexpr (VARIANT == 6 || VARIANT == 7) {
+      // The reference's loop for up to 256 turns (6: a thread leaves alone;
+      // 7: together), and the abort flag and the clock between them.
+      uint64_t t0 = 0;
+      for (bool timed = false;;) {
+        uint32_t waits;
+        uint32_t n = 0;
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(at);
+          waits = 0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+          ++n;
+        } while ((VARIANT == 7 ? __builtin_amdgcn_ballot_w64(waits != 0) != 0
+                               : waits != 0) &&
+                 n < 256u);
+        if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
+        if (!timed) {
+          t0 = wall_clock64();
+          timed = true;
+        }
         const bool aborted =
             __scoped_atomic_load_n(args.abort_at, __ATOMIC_RELAXED,
                                    __MEMORY_SCOPE_SYSTEM) != 0;
