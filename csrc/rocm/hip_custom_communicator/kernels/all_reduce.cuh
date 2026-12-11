@@ -107,23 +107,26 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
   // The ranks meet only inside the three. ZERO_COPY: the parts are read from
   // each rank's registered input where they lie.
+  // The block's last step, the Lamport leaves' alone: read by the first,
+  // advanced by the recvs.
+  uint32_t last_step = kStepNotRead;
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
          WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, offset, count);
+        protocol_buffers, last_step, offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
                      ZERO_COPY>(input_ptr, input_stride_m, input_stride_n,
                                 output_ptr, output_stride_m, output_stride_n,
                                 input_size_m, input_size_n, protocol_buffers,
-                                inputs_buffer, offset, count);
+                                last_step, inputs_buffer, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
               WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, offset, count);
+        input_size_n, protocol_buffers, last_step, offset, count);
   }
 }
 
