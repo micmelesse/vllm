@@ -13,7 +13,9 @@
 //                (rank + w) % WORLD, SIMD thread 0 with this rank itself.
 //   SIMD thread  64 threads.
 //   thread       PACKS positions, one after another, as one value.
-// WAVES_PER_EU is the kernel's launch bound.
+// ACCESS is how the inboxes are written and read: 0 non-temporal stores and
+// loads (AITER's), 1 plain stores, 2 plain loads, 3 both plain. (The launch
+// bound was a knob and changed nothing; it is 1.)
 //
 // THE PROTOCOL, its own, not the leaves': a bank a round (the block's first
 // step slot modulo the banks, read by thread 0 and shared through shared
@@ -79,13 +81,16 @@ __device__ __forceinline__ Words<PACKS> sendable(Words<PACKS> v) {
   return v;
 }
 // A thread's packs at `at`, once none is absent.
-template <int PACKS>
+template <int PACKS, int ACCESS>
 __device__ __forceinline__ Words<PACKS> take(const Words<PACKS>* at) {
   Words<PACKS> got;
   bool missing;
   do {
     asm volatile("" ::: "memory");
-    got = __builtin_nontemporal_load(at);
+    if constexpr (ACCESS & 2)
+      got = *(const __attribute__((address_space(1))) Words<PACKS>*)(at);
+    else
+      got = __builtin_nontemporal_load(at);
     missing = absent<PACKS>(got);
   } while (missing);
   return got;
@@ -113,6 +118,13 @@ __device__ __forceinline__ Words<PACKS> sum_ranks(const Words<PACKS> (*met)[64],
   }
   return (Words<PACKS>)out;
 }
+template <int PACKS, int ACCESS>
+__device__ __forceinline__ void put(Words<PACKS> v, Words<PACKS>* at) {
+  if constexpr (ACCESS & 1)
+    *(__attribute__((address_space(1))) Words<PACKS>*)(at) = v;
+  else
+    __builtin_nontemporal_store(v, at);
+}
 template <int PACKS>
 __device__ __forceinline__ Words<PACKS> all_absent() {
   Words<PACKS> v;
@@ -122,8 +134,8 @@ __device__ __forceinline__ Words<PACKS> all_absent() {
 }
 
 // The caller gives positions that are whole threads: a multiple of PACKS.
-template <typename DTYPE, int WORLD, int PACKS, int WAVES_PER_EU>
-__global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
+template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
+__global__ void __launch_bounds__(WORLD * 64, 1)
     one_shot(const DTYPE* __restrict__ input_ptr,
              DTYPE* __restrict__ output_ptr, Args<WORLD> args) {
   static_assert(sizeof(DTYPE) == 2);
@@ -155,9 +167,10 @@ __global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
     V mine = sendable<PACKS>(
         *(reinterpret_cast<const Unaligned*>(input_ptr) + place));
     if (wave != 0) {
-      __builtin_nontemporal_store(
-          mine, peer_inbox + round * bank + rank * share + place);
-      mine = take<PACKS>(self_inbox + round * bank + peer * share + place);
+      put<PACKS, ACCESS>(mine,
+                         peer_inbox + round * bank + rank * share + place);
+      mine =
+          take<PACKS, ACCESS>(self_inbox + round * bank + peer * share + place);
     }
     met[peer][lane] = mine;
   }
@@ -175,8 +188,8 @@ __global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
 }
 
 // The caller gives a tensor of WORLD parts, a part a multiple of PACKS packs.
-template <typename DTYPE, int WORLD, int PACKS, int WAVES_PER_EU>
-__global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
+template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
+__global__ void __launch_bounds__(WORLD * 64, 1)
     two_shot(const DTYPE* __restrict__ input_ptr,
              DTYPE* __restrict__ output_ptr, Args<WORLD> args) {
   static_assert(sizeof(DTYPE) == 2);
@@ -213,8 +226,8 @@ __global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
     V mine = sendable<PACKS>(*(reinterpret_cast<const Unaligned*>(input_ptr) +
                                (int64_t{peer} * part + place)));
     if (wave != 0) {
-      __builtin_nontemporal_store(mine, peer_inbox + send_at);
-      mine = take<PACKS>(self_inbox + take_at);
+      put<PACKS, ACCESS>(mine, peer_inbox + send_at);
+      mine = take<PACKS, ACCESS>(self_inbox + take_at);
     }
     met[peer][lane] = mine;
   }
@@ -224,8 +237,8 @@ __global__ void __launch_bounds__(WORLD * 64, WAVES_PER_EU)
   if (active) {
     V sum = sendable<PACKS>(sum_ranks<DTYPE, WORLD, PACKS>(met, lane));
     if (wave != 0) {
-      __builtin_nontemporal_store(sum, peer_inbox + gather + send_at);
-      sum = take<PACKS>(self_inbox + gather + take_at);
+      put<PACKS, ACCESS>(sum, peer_inbox + gather + send_at);
+      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at);
     }
     *(reinterpret_cast<Unaligned*>(output_ptr) +
       (int64_t{peer} * part + place)) = sum;

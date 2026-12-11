@@ -157,25 +157,23 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     const auto in = static_cast<const c10::BFloat16*>(input_ptr);
     const auto out = static_cast<c10::BFloat16*>(output_ptr);
     bool launched = false;
-    const auto launch_arm = [&]<int PACKS, int EU>() {
-      if (per_thread != PACKS || waves_per_eu != EU) return;
+    // waves_per_eu carries the arm's ACCESS knob, less one.
+    const auto launch_arm = [&]<int PACKS, int ACCESS>() {
+      if (per_thread != PACKS || waves_per_eu != ACCESS + 1) return;
       if (two_shot)
-        arm::two_shot<c10::BFloat16, 8, PACKS, EU>
+        arm::two_shot<c10::BFloat16, 8, PACKS, ACCESS>
             <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
       else
-        arm::one_shot<c10::BFloat16, 8, PACKS, EU>
+        arm::one_shot<c10::BFloat16, 8, PACKS, ACCESS>
             <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
       launched = true;
     };
+    launch_arm.template operator()<1, 0>();
     launch_arm.template operator()<1, 1>();
-    launch_arm.template operator()<2, 1>();
-    launch_arm.template operator()<4, 1>();
     launch_arm.template operator()<1, 2>();
-    launch_arm.template operator()<2, 2>();
-    launch_arm.template operator()<4, 2>();
-    launch_arm.template operator()<1, 4>();
-    launch_arm.template operator()<2, 4>();
-    launch_arm.template operator()<4, 4>();
+    launch_arm.template operator()<1, 3>();
+    launch_arm.template operator()<2, 0>();
+    launch_arm.template operator()<4, 0>();
     if (!launched) return common::error_code(Error::not_built);
     if (hipGetLastError() != hipSuccess)
       return common::error_code(Error::hip_failed);
