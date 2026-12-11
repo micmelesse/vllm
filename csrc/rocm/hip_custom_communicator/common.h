@@ -139,8 +139,6 @@ inline std::optional<LamportBuffers> layout_lamport_buffers(
                                  s.step_blocks * kStepWaves,
                    int64_t{kStepWaves}, int64_t{1},
                    static_cast<int>(s.step_blocks), kStepWaves};
-  // The block's step: none until the launch's first leaf reads it.
-  buffers.step = kStepNotRead;
   return buffers;
 }
 
