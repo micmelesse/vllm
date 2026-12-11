@@ -44,8 +44,10 @@ DINLINE uint32_t lamport_step(LamportBuffers& protocol_buffers) {
   if (protocol_buffers.step == kStepNotRead) {
     __shared__ uint32_t held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held = *(protocol_buffers.steps.ptr +
-               int64_t{blockIdx.x} * protocol_buffers.steps.stride_block);
+      held = __scoped_atomic_load_n(
+          protocol_buffers.steps.ptr +
+              int64_t{blockIdx.x} * protocol_buffers.steps.stride_block,
+          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     protocol_buffers.step = held;
   }
@@ -69,9 +71,11 @@ DINLINE void lamport_step_store(LamportBuffers& protocol_buffers,
                                 uint32_t step) {
   lamport_step_set(protocol_buffers, step);
   if (threadIdx.y == 0 && threadIdx.x < static_cast<uint32_t>(kStepWaves))
-    *(protocol_buffers.steps.ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
-      int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave) = step;
+    __scoped_atomic_store_n(
+        protocol_buffers.steps.ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+            int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave,
+        step, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
 }
 
 // INT4, a group's range: the value of greatest magnitude among a pack's, sign
