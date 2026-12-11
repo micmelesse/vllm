@@ -901,6 +901,38 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
         for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
         if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
       }
+    } else if constexpr (VARIANT == 10 || VARIANT == 11) {
+      // The counted loop, and between its bursts of 256 turns the abort flag
+      // and a limit. 10: the limit is a count of bursts, no clock. 11: the
+      // clock, with the flag's address and the limit read where they are
+      // used, not before the loop.
+      uint64_t t0 = 0;
+      for (uint32_t bursts = 0;; ++bursts) {
+        uint32_t waits;
+        uint32_t n = 0;
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(at);
+          waits = 0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+          ++n;
+        } while (waits != 0 && n < 256u);
+        if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
+        const LamportTwoShotArgs<WORLD>* cold = &args;
+        asm volatile("" : "+s"(cold));
+        const bool aborted =
+            __scoped_atomic_load_n(cold->abort_at, __ATOMIC_RELAXED,
+                                   __MEMORY_SCOPE_SYSTEM) != 0;
+        bool late;
+        if constexpr (VARIANT == 10) {
+          late = bursts > (1u << 22);
+        } else {
+          if (bursts == 0) t0 = wall_clock64();
+          late = wall_clock64() - t0 > cold->timeout_ticks;
+        }
+        if (__builtin_amdgcn_ballot_w64(aborted) != 0 || late) __builtin_trap();
+      }
     } else if constexpr (VARIANT == 9) {
       // The reference's loop counted, a burst of 256 turns at a time, with
       // nothing between the bursts: what the count alone costs.
