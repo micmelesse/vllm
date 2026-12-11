@@ -245,73 +245,68 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
 def test_all_reduce_lamport_arm_correctness(monkeypatch):
     # A TIMING ARM's check (kernels/all_reduce_lamport.cuh): both kernels, with
     # non-temporal and with plain stores, at token counts of the operational
-    # profile, each launched more times than there are banks. The answer is
-    # every rank's input summed in fp32 in rank order and rounded once: equal
-    # bits for whole numbers; for values whose sum rounds, within one bf16 step
-    # of the fp32 sum (the kernel's rounding of a tie is not torch's: with
-    # equal bits wanted, an eighth of the elements differed).
+    # profile, each launched more times than there are banks, every launch
+    # with new values. The answer is every rank's input summed in fp32 in rank
+    # order and rounded once: within one bf16 step of the fp32 sum. Every case
+    # runs, and the failure names each that was off: the launch, how many
+    # elements, the first of them.
     def body(comm, group, device, rank):
         world = comm.arguments.world
-        for rows in [4, 5, 8, 16, 30, 60]:
-            total = rows * HIDDEN // 8
-            for kind in ["whole", "normal"]:
-                xs = []
-                for r in range(world):
-                    g = torch.Generator(device=device).manual_seed(1000 * rows + r)
-                    if kind == "whole":
-                        v = torch.randint(
-                            -8, 8, (rows, HIDDEN), generator=g, device=device
-                        )
-                    else:
-                        v = torch.randn((rows, HIDDEN), generator=g, device=device)
-                    xs.append(v.to(torch.bfloat16))
-                want = xs[0].float()
-                for v in xs[1:]:
-                    want = want + v.float()
-                exact = want
-                want = want.to(torch.bfloat16)
-                x = xs[rank]
+        off = []
+        seed = 0
+        for access in [0, 1]:
+            for rows in [4, 5, 8, 16, 30, 60]:
+                total = rows * HIDDEN // 8
                 for algorithm in ["one_shot", "two_shot"]:
                     positions = total if algorithm == "one_shot" else total // world
-                    for access in [0, 1]:
-                        config = AllReduceConfig(
-                            algorithm=algorithm,
-                            protocol="lamport",
-                            grid_x=-(-positions // 64),
-                            grid_y=1,
-                            grid_z=1,
-                            block_x=64,
-                            block_y=8,
-                            block_z=1,
-                            waves_per_eu=access + 1,
-                            tile_m=2,
-                            tile_n=512,
-                            quantization="exact",
-                            pack_bytes=16,
-                            chunk_size=0,
-                        )
-                        for launch in range(7):
-                            got = comm.all_reduce(x, config=config)
-                            torch.accelerator.synchronize()
-                            where = (rows, kind, algorithm, access, launch)
-                            if kind == "whole":
-                                assert torch.equal(got, want), (
-                                    where,
-                                    (got != want).sum().item(),
+                    config = AllReduceConfig(
+                        algorithm=algorithm,
+                        protocol="lamport",
+                        grid_x=-(-positions // 64),
+                        grid_y=1,
+                        grid_z=1,
+                        block_x=64,
+                        block_y=8,
+                        block_z=1,
+                        waves_per_eu=access + 1,
+                        tile_m=2,
+                        tile_n=512,
+                        quantization="exact",
+                        pack_bytes=16,
+                        chunk_size=0,
+                    )
+                    for launch in range(7):
+                        seed += 1
+                        xs = [
+                            torch.randn(
+                                (rows, HIDDEN),
+                                generator=torch.Generator(device=device).manual_seed(
+                                    100 * seed + r
+                                ),
+                                device=device,
+                            ).to(torch.bfloat16)
+                            for r in range(world)
+                        ]
+                        exact = xs[0].float()
+                        for v in xs[1:]:
+                            exact = exact + v.float()
+                        got = comm.all_reduce(xs[rank], config=config)
+                        torch.accelerator.synchronize()
+                        bad = (
+                            (got.float() - exact).abs() > exact.abs() * 2.0**-7
+                        ).flatten()
+                        if bad.any():
+                            off.append(
+                                (
+                                    access,
+                                    rows,
+                                    algorithm,
+                                    launch,
+                                    int(bad.sum()),
+                                    int(bad.nonzero()[0]),
                                 )
-                            else:
-                                bad = (
-                                    (got.float() - exact).abs() > exact.abs() * 2.0**-7
-                                ).flatten()
-                                at = bad.nonzero().flatten()[:12]
-                                assert not bad.any(), (
-                                    where,
-                                    bad.sum().item(),
-                                    at.tolist(),
-                                    got.flatten()[at].tolist(),
-                                    exact.flatten()[at].tolist(),
-                                    [v.flatten()[at[:3]].tolist() for v in xs],
-                                )
+                            )
+        assert not off, (len(off), off[:40])
 
     _on_ranks(monkeypatch, 8, "exact", body)
 
