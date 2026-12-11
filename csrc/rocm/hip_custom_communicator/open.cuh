@@ -181,7 +181,18 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
            4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
   allocate(symmetric.lamport_rounds,
-           2 * lamport_blocks * int64_t{sizeof(uint32_t)}, false);
+           2 * (SymmetricMemory::kLamportRoundsHeader + lamport_blocks) *
+               int64_t{sizeof(uint32_t)},
+           false);
+  for (int kernel = 0; made && kernel < 2; ++kernel) {
+    const uint64_t header[2] = {reinterpret_cast<uint64_t>(s->status_device),
+                                s->timeout_ticks};
+    made =
+        hipMemcpy(symmetric.lamport_rounds +
+                      kernel * (SymmetricMemory::kLamportRoundsHeader +
+                                lamport_blocks),
+                  header, sizeof(header), hipMemcpyHostToDevice) == hipSuccess;
+  }
   allocate(s->input_tables.device,
            input_table_slots * world * int64_t{sizeof(void*)}, false);
 

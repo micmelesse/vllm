@@ -244,7 +244,8 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
 
 def test_all_reduce_lamport_arm_correctness(monkeypatch):
     # A TIMING ARM's check (kernels/all_reduce_lamport.cuh): both kernels, with
-    # non-temporal and with plain stores, at token counts of the operational
+    # non-temporal and with plain stores, with and without the poll's limit
+    # (which no launch here reaches), at token counts of the operational
     # profile, each launched more times than there are banks, every launch
     # with new values. The answer is every rank's input summed in fp32 in rank
     # order and rounded once: within one bf16 step of the fp32 sum. Every case
@@ -254,7 +255,7 @@ def test_all_reduce_lamport_arm_correctness(monkeypatch):
         world = comm.arguments.world
         off = []
         seed = 0
-        for access in [0, 1]:
+        for access in [0, 1, 4, 5]:
             for rows in [4, 5, 8, 16, 30, 60]:
                 total = rows * HIDDEN // 8
                 for algorithm in ["one_shot", "two_shot"]:

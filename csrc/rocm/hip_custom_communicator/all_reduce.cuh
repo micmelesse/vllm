@@ -147,7 +147,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
       return common::error_code(Error::not_built);
     arm::Args<8> args{};
     for (int r = 0; r < 8; ++r) args.inbox[r] = s.symmetric.lamport_inboxes[r];
-    args.rounds = s.symmetric.lamport_rounds + (two_shot ? s.step_blocks : 0);
+    args.rounds =
+        s.symmetric.lamport_rounds + SymmetricMemory::kLamportRoundsHeader +
+        (two_shot ? SymmetricMemory::kLamportRoundsHeader + s.step_blocks : 0);
     args.bank_packs = s.symmetric.lamport_bytes / 48;
     args.rank = s.rank;
     args.packs = static_cast<int>(packs);
@@ -169,6 +171,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     };
     launch_arm.template operator()<1, 0>();
     launch_arm.template operator()<1, 1>();
+    launch_arm.template operator()<1, 4>();
+    launch_arm.template operator()<1, 5>();
     launch_arm.template operator()<2, 0>();
     launch_arm.template operator()<4, 0>();
     if (!launched) return common::error_code(Error::not_built);

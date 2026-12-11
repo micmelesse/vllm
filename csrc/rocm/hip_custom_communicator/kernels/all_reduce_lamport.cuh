@@ -14,7 +14,8 @@
 //   SIMD thread  64 threads.
 //   thread       PACKS positions, one after another, as one value.
 // ACCESS is how the inboxes are written and read: 0 non-temporal stores and
-// loads (AITER's), 1 plain stores, 2 plain loads, 3 both plain. Measured:
+// loads (AITER's), 1 plain stores, 2 plain loads, 3 both plain; and 4 more
+// for a poll with a limit. Measured:
 // plain stores are 0.35 to 0.5 us a call faster at every token count; with
 // plain loads the bench stopped at its first point (a poll that never sees
 // its pack), so the host launches 0 and 1 alone. (The launch bound was a
@@ -27,7 +28,8 @@
 // two-shots read the bank its last launch had left written); a pack is absent
 // while any 16-bit half of it is 0xffff, and a sent pack never has one; a
 // position has one writer and one reader; the reader re-arms last round's bank
-// at the end. There is no time limit and no abort yet.
+// at the end. A poll has a time limit and an abort with ACCESS & 4 (a trap;
+// no fault record yet).
 //
 // MEMORY: a bank of the whole inbox is cut into a share a writer; its first
 // three quarters hold the one-shot's positions, then an eighth the
@@ -85,19 +87,52 @@ __device__ __forceinline__ Words<PACKS> sendable(Words<PACKS> v) {
   }
   return v;
 }
-// A thread's packs at `at`, once none is absent.
+// A thread's packs at `at`, once none is absent. ACCESS & 4: with a limit.
+// The poll runs in bursts of 256 turns; after a burst that ends with a pack
+// absent the SIMD thread reads the abort flag and the clock, and traps on
+// the flag or past the limit. The flag's address and the limit are read
+// then, from the two 64-bit values before the kernel's rounds.
 template <int PACKS, int ACCESS>
-__device__ __forceinline__ Words<PACKS> take(const Words<PACKS>* at) {
+__device__ __forceinline__ Words<PACKS> take(const Words<PACKS>* at,
+                                             const uint32_t* rounds) {
   Words<PACKS> got;
-  bool missing;
-  do {
-    asm volatile("" ::: "memory");
-    if constexpr (ACCESS & 2)
-      got = *(const __attribute__((address_space(1))) Words<PACKS>*)(at);
-    else
-      got = __builtin_nontemporal_load(at);
-    missing = absent<PACKS>(got);
-  } while (missing);
+  uint64_t t0 = 0;
+  for (bool timed = false;;) {
+    bool missing;
+    uint32_t turns = 0;
+    do {
+      asm volatile("" ::: "memory");
+      if constexpr (ACCESS & 2)
+        got = *(const __attribute__((address_space(1))) Words<PACKS>*)(at);
+      else
+        got = __builtin_nontemporal_load(at);
+      missing = absent<PACKS>(got);
+      ++turns;
+    } while (missing && ((ACCESS & 4) == 0 || turns < 256u));
+    if constexpr ((ACCESS & 4) == 0) break;
+    if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
+    const uint64_t* const header =
+        reinterpret_cast<const uint64_t*>(rounds) - 2;
+    const uint64_t flag_bits = header[0];
+    const uint64_t flag_at =
+        uint64_t{static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(flag_bits)))} |
+        uint64_t{static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+            static_cast<uint32_t>(flag_bits >> 32)))}
+            << 32;
+    const uint64_t limit = header[1];
+    const bool aborted =
+        __scoped_atomic_load_n(reinterpret_cast<const uint32_t*>(flag_at) +
+                                   static_cast<int>(StatusField::abort),
+                               __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
+    if (!timed) {
+      t0 = wall_clock64();
+      timed = true;
+    }
+    if (__builtin_amdgcn_ballot_w64(aborted) != 0 ||
+        wall_clock64() - t0 > limit)
+      __builtin_trap();
+  }
   return got;
 }
 // Every rank's packs at a thread's positions, summed in float in rank order
@@ -173,8 +208,8 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     if (wave != 0) {
       put<PACKS, ACCESS>(mine,
                          peer_inbox + round * bank + rank * share + place);
-      mine =
-          take<PACKS, ACCESS>(self_inbox + round * bank + peer * share + place);
+      mine = take<PACKS, ACCESS>(
+          self_inbox + round * bank + peer * share + place, args.rounds);
     }
     met[peer][lane] = mine;
   }
@@ -229,7 +264,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
                                (int64_t{peer} * part + place)));
     if (wave != 0) {
       put<PACKS, ACCESS>(mine, peer_inbox + send_at);
-      mine = take<PACKS, ACCESS>(self_inbox + take_at);
+      mine = take<PACKS, ACCESS>(self_inbox + take_at, args.rounds);
     }
     met[peer][lane] = mine;
   }
@@ -240,7 +275,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     V sum = sendable<PACKS>(sum_ranks<DTYPE, WORLD, PACKS>(met, lane));
     if (wave != 0) {
       put<PACKS, ACCESS>(sum, peer_inbox + gather + send_at);
-      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at);
+      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at, args.rounds);
     }
     *(reinterpret_cast<Unaligned*>(output_ptr) +
       (int64_t{peer} * part + place)) = sum;

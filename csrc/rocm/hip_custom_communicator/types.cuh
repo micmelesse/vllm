@@ -185,6 +185,11 @@ struct SymmetricMemory {
   // one-shot's, then step_blocks of the two-shot's. A kernel has its own
   // because it re-arms its own regions alone.
   uint32_t* lamport_rounds = nullptr;
+  // What a kernel of the arm reads when a poll has spun long, two 64-bit
+  // values before its rounds: the abort flag's address and the limit in
+  // ticks. They are not arguments: a poll that names an argument for its
+  // limit measured 0.15 us a call slower without ever reading it.
+  static constexpr int64_t kLamportRoundsHeader = 4;  // in rounds
   char* const* simple_push_inbox_ptr_array = nullptr;
   char* const* simple_pull_inbox_ptr_array = nullptr;
 
