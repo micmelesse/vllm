@@ -60,6 +60,18 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   // The block's last step, the Lamport leaves' alone: read by the first,
   // advanced by the recv.
   uint32_t last_step = kStepNotRead;
+  // Lamport: the kernel's arguments its leaves use, named here so that their
+  // loads are issued at once with the range's. Loaded where each is first
+  // used, a thread waited for them four times before its first send (643,
+  // 409, 355 and 304 cycles at 8 tokens).
+  if constexpr (PROTOCOL == Protocol::lamport) {
+    const LamportBuffers& buffers = protocol_buffers.lamport;
+    asm volatile("" ::"r"(input_ptr), "r"(input_stride_n), "r"(output_ptr),
+                 "r"(buffers.rank), "r"(buffers.inbox.own),
+                 "r"(buffers.inbox.stride_slot), "r"(buffers.inbox.stride_m),
+                 "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
+                 "r"(buffers.steps.stride_block));
+  }
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
@@ -114,6 +126,18 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   // The block's last step, the Lamport leaves' alone: read by the first,
   // advanced by the recvs.
   uint32_t last_step = kStepNotRead;
+  // Lamport: the kernel's arguments its leaves use, named here so that their
+  // loads are issued at once with the range's. Loaded where each is first
+  // used, a thread waited for them four times before its first send (643,
+  // 409, 355 and 304 cycles at 8 tokens).
+  if constexpr (PROTOCOL == Protocol::lamport) {
+    const LamportBuffers& buffers = protocol_buffers.lamport;
+    asm volatile("" ::"r"(input_ptr), "r"(input_stride_n), "r"(output_ptr),
+                 "r"(buffers.rank), "r"(buffers.inbox.own),
+                 "r"(buffers.inbox.stride_slot), "r"(buffers.inbox.stride_m),
+                 "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
+                 "r"(buffers.steps.stride_block));
+  }
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
