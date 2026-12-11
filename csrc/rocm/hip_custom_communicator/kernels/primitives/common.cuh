@@ -53,13 +53,11 @@ DINLINE uint32_t lamport_step(LamportBuffers& protocol_buffers) {
   // read above is then no code. Left in, its load made the compiler wait for
   // every memory operation before the leaf's first poll, the sends before
   // it among them: 2,360 cycles a SIMD thread.
-  __builtin_assume(protocol_buffers.step != kStepNotRead);
   return protocol_buffers.step;
 }
 
 // The step a leaf leaves the next.
 DINLINE void lamport_step_set(LamportBuffers& protocol_buffers, uint32_t step) {
-  __builtin_assume(step != kStepNotRead);
   protocol_buffers.step = step;
 }
 
