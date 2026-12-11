@@ -128,6 +128,16 @@ __device__ __forceinline__ Words<PACKS> take(const Words<PACKS>* at,
     }
     return got;
   }
+  // ACCESS & 8192: the leaves' poll. Every thread's pack is loaded again each
+  // turn until the whole SIMD thread has its packs.
+  if constexpr (ACCESS & 8192) {
+    for (;;) {
+      got = __builtin_nontemporal_load(at);
+      asm volatile("" ::: "memory");
+      if (__builtin_amdgcn_ballot_w64(absent<PACKS>(got)) == 0) break;
+    }
+    return got;
+  }
   uint64_t t0 = 0;
   for (bool timed = false;;) {
     bool missing;
@@ -354,6 +364,9 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
 //    512  the round is read and written at system scope;
 //   1024  SIMD thread w deals with rank w on every rank, not rank + w;
 //   2048  a thread's packs lie at every other place of the inbox.
+//   4096  the inbox is laid out as the leaves': a row of 2048 bytes a block;
+//   8192  the poll is the leaves': every thread's pack loaded again each turn
+//         until the SIMD thread has all of its packs.
 struct Pad {
   uint64_t v[29];
   int far;
@@ -396,11 +409,25 @@ __device__ __forceinline__ void two_shot_body(
   const int64_t bank = args.bank_packs / PACKS;
   const int64_t share = bank / WORLD;
   const int64_t gather = share / 8;
-  V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]) + 6 * gather;
-  V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]) + 6 * gather;
-  const int64_t send_at = round * bank + rank * share + place * spread;
-  const int64_t take_at = round * bank + peer * share + place * spread;
-  const int64_t rearm_at = rearm * bank + peer * share + place * spread;
+  const int64_t region = (ACCESS & 4096) ? 0 : 6 * gather;
+  V* const self_inbox = reinterpret_cast<V*>(args.inbox[rank]) + region;
+  V* const peer_inbox = reinterpret_cast<V*>(args.inbox[peer]) + region;
+  int64_t send_at = round * bank + rank * share + place * spread;
+  int64_t take_at = round * bank + peer * share + place * spread;
+  int64_t rearm_at = rearm * bank + peer * share + place * spread;
+  int64_t second = gather;
+  // ACCESS & 4096: the leaves' inbox. A writer's slot holds three banks of
+  // 1024 rows of 2048 bytes, a row a block: its first half the
+  // reduce-scatter's 64 packs, its second the all-gather's.
+  if constexpr (ACCESS & 4096) {
+    constexpr int64_t kRow = 2048 / sizeof(V), kBank = 1024 * kRow,
+                      kSlot = kLamportBanks * kBank;
+    const int64_t in_bank = int64_t{blockIdx.x} * kRow + lane;
+    send_at = rank * kSlot + round * kBank + in_bank;
+    take_at = peer * kSlot + round * kBank + in_bank;
+    rearm_at = peer * kSlot + rearm * kBank + in_bank;
+    second = kRow / 2;
+  }
 
   // THE REDUCE-SCATTER
   if (active) {
@@ -420,12 +447,12 @@ __device__ __forceinline__ void two_shot_body(
   if (active) {
     V sum = sendable<PACKS>(sum_ranks<DTYPE, WORLD, PACKS>(met, lane));
     if (moves) {
-      put<PACKS, ACCESS>(sum, peer_inbox + gather + send_at);
-      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at, args.rounds,
+      put<PACKS, ACCESS>(sum, peer_inbox + second + send_at);
+      sum = take<PACKS, ACCESS>(self_inbox + second + take_at, args.rounds,
                                 gave_up);
       if constexpr (ACCESS & 128)
         __builtin_nontemporal_store(all_absent<PACKS>(),
-                                    self_inbox + gather + rearm_at);
+                                    self_inbox + second + rearm_at);
     }
     *(reinterpret_cast<Unaligned*>(output_ptr) +
       (int64_t{peer} * part + place)) = sum;
@@ -435,7 +462,7 @@ __device__ __forceinline__ void two_shot_body(
     if (moves) {
       __builtin_nontemporal_store(all_absent<PACKS>(), self_inbox + rearm_at);
       __builtin_nontemporal_store(all_absent<PACKS>(),
-                                  self_inbox + gather + rearm_at);
+                                  self_inbox + second + rearm_at);
     }
   }
   if (threadIdx.x == 0) {

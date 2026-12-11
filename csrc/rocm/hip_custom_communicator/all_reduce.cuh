@@ -181,6 +181,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
       launch_arm.template operator()<1, 1 + 512>();
       launch_arm.template operator()<1, 1 + 1024>();
       launch_arm.template operator()<1, 1 + 2048>();
+      launch_arm.template operator()<1, 1 + 4096>();
+      launch_arm.template operator()<1, 1 + 8192>();
+      launch_arm.template operator()<1, 1 + 64 + 4096 + 8192>();
       launch_arm.template operator()<1, 1 + 64 + 128>();
       launch_arm
           .template operator()<1, 1 + 64 + 128 + 256 + 512 + 1024 + 2048>();
