@@ -703,6 +703,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       }
       const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
       __builtin_memcpy(mine[r][p], &raw, sizeof(raw));
+      common::lamport_loaded(raw);
     }
   asm volatile("" ::: "memory");
   __builtin_amdgcn_sched_barrier(0);
