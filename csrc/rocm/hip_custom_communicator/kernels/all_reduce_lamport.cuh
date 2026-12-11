@@ -20,12 +20,14 @@
 // its pack), so the host launches 0 and 1 alone. (The launch bound was a
 // knob and changed nothing; it is 1.)
 //
-// THE PROTOCOL, its own, not the leaves': a bank a round (the block's first
-// step slot modulo the banks, read by thread 0 and shared through shared
-// memory, advanced by one a launch); a pack is absent while any 16-bit half
-// of it is 0xffff, and a sent pack never has one; a position has one writer
-// and one reader; the reader re-arms last round's bank at the end. There is
-// no time limit and no abort yet.
+// THE PROTOCOL, its own, not the leaves': a bank a round (a kernel's own
+// count a block, this rank's alone, read by thread 0 and shared through
+// shared memory, advanced by one a launch; a kernel has its own because it
+// re-arms its own regions alone: with one count for both, a one-shot after
+// two-shots read the bank its last launch had left written); a pack is absent
+// while any 16-bit half of it is 0xffff, and a sent pack never has one; a
+// position has one writer and one reader; the reader re-arms last round's bank
+// at the end. There is no time limit and no abort yet.
 //
 // MEMORY: a bank of the whole inbox is cut into a share a writer; its first
 // three quarters hold the one-shot's positions, then an eighth the
@@ -42,7 +44,7 @@ using namespace primitives::constants;
 template <int WORLD>
 struct Args {
   char* inbox[WORLD];  // each rank's
-  uint32_t* steps;     // block 0's slots, kStepWaves a block
+  uint32_t* rounds;    // this kernel's, a block each, this rank's alone
   int64_t bank_packs;  // packs in a bank of an inbox
   int rank;
   int packs;  // the tensor's
@@ -146,11 +148,10 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   using Unaligned = V __attribute__((aligned(2)));
   __shared__ uint32_t s_round;
   __shared__ V met[WORLD][64];
-  uint32_t* const round_at = args.steps + int64_t{blockIdx.x} * kStepWaves;
+  uint32_t* const round_at = args.rounds + blockIdx.x;
   if (threadIdx.x == 0) s_round = *round_at;
   __syncthreads();
-  const uint32_t step = s_round;
-  const uint32_t round = step % kLamportBanks;
+  const uint32_t round = s_round;
   const uint32_t rearm = (round + 2) % kLamportBanks;
 
   const int wave =
@@ -186,8 +187,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     *(reinterpret_cast<Unaligned*>(output_ptr) + place) =
         sum_ranks<DTYPE, WORLD, PACKS>(met, lane);
   }
-  if (threadIdx.x < kStepWaves)
-    round_at[threadIdx.x] = step == kLastStep ? 3u : step + 1u;
+  if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
 }
 
 // The caller gives a tensor of WORLD parts, a part a multiple of PACKS packs.
@@ -200,11 +200,10 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   using Unaligned = V __attribute__((aligned(2)));
   __shared__ uint32_t s_round;
   __shared__ V met[WORLD][64];
-  uint32_t* const round_at = args.steps + int64_t{blockIdx.x} * kStepWaves;
+  uint32_t* const round_at = args.rounds + blockIdx.x;
   if (threadIdx.x == 0) s_round = *round_at;
   __syncthreads();
-  const uint32_t step = s_round;
-  const uint32_t round = step % kLamportBanks;
+  const uint32_t round = s_round;
   const uint32_t rearm = (round + 2) % kLamportBanks;
 
   const int wave =
@@ -253,8 +252,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     __builtin_nontemporal_store(all_absent<PACKS>(),
                                 self_inbox + gather + rearm_at);
   }
-  if (threadIdx.x < kStepWaves)
-    round_at[threadIdx.x] = step == kLastStep ? 3u : step + 1u;
+  if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
 }
 
 }  // namespace hip_custom_communicator::kernels::all_reduce_lamport

@@ -147,8 +147,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
       return common::error_code(Error::not_built);
     arm::Args<8> args{};
     for (int r = 0; r < 8; ++r) args.inbox[r] = s.symmetric.lamport_inboxes[r];
-    args.steps = s.steps + static_cast<int>(Protocol::lamport) * s.step_blocks *
-                               kStepWaves;
+    args.rounds = s.symmetric.lamport_rounds + (two_shot ? s.step_blocks : 0);
     args.bank_packs = s.symmetric.lamport_bytes / 48;
     args.rank = s.rank;
     args.packs = static_cast<int>(packs);
