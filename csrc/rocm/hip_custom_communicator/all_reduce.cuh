@@ -173,6 +173,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     launch_arm.template operator()<1, 1>();
     launch_arm.template operator()<1, 4>();
     launch_arm.template operator()<1, 5>();
+    launch_arm.template operator()<1, 9>();
+    launch_arm.template operator()<1, 17>();
     launch_arm.template operator()<2, 0>();
     launch_arm.template operator()<4, 0>();
     if (!launched) return common::error_code(Error::not_built);

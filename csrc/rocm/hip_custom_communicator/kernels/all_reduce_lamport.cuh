@@ -92,10 +92,42 @@ __device__ __forceinline__ Words<PACKS> sendable(Words<PACKS> v) {
 // absent the SIMD thread reads the abort flag and the clock, and traps on
 // the flag or past the limit. The flag's address and the limit are read
 // then, from the two 64-bit values before the kernel's rounds.
+//
+// ACCESS & 8 or & 16: a limit counted in turns, with no clock and no flag to
+// read. Bursts of kTurnsABurst turns; after a burst that leaves a pack absent
+// the SIMD thread counts the burst against the limit (the header's ticks: a
+// turn is taken for no shorter than a tick, so the limit is late, never
+// early) and past it gives up: `gave_up` is set and the pack returned is
+// whatever was read. The kernel answers for it at its end.
+constexpr uint32_t kTurnsABurst = 1u << 16;
 template <int PACKS, int ACCESS>
 __device__ __forceinline__ Words<PACKS> take(const Words<PACKS>* at,
-                                             const uint32_t* rounds) {
+                                             const uint32_t* rounds,
+                                             bool& gave_up) {
   Words<PACKS> got;
+  if constexpr (ACCESS & (8 | 16)) {
+    for (uint64_t bursts = 0;;) {
+      bool missing;
+      uint32_t turns = 0;
+      do {
+        asm volatile("" ::: "memory");
+        if constexpr (ACCESS & 2)
+          got = *(const __attribute__((address_space(1))) Words<PACKS>*)(at);
+        else
+          got = __builtin_nontemporal_load(at);
+        missing = absent<PACKS>(got);
+        ++turns;
+      } while (missing && turns < kTurnsABurst);
+      if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
+      const uint64_t limit =
+          (reinterpret_cast<const uint64_t*>(rounds) - 2)[1] / kTurnsABurst;
+      if (++bursts > limit) {
+        gave_up = true;
+        break;
+      }
+    }
+    return got;
+  }
   uint64_t t0 = 0;
   for (bool timed = false;;) {
     bool missing;
@@ -173,6 +205,24 @@ __device__ __forceinline__ Words<PACKS> all_absent() {
   return v;
 }
 
+// What a kernel does at its end for a poll that gave up: with ACCESS & 8 it
+// traps; with ACCESS & 16 it sets the abort flag and returns, for the host
+// to find.
+template <int ACCESS>
+__device__ __forceinline__ void answer_for(bool gave_up,
+                                           const uint32_t* rounds) {
+  if constexpr (ACCESS & 8) {
+    if (gave_up) __builtin_trap();
+  } else if constexpr (ACCESS & 16) {
+    if (gave_up) {
+      uint32_t* const status = reinterpret_cast<uint32_t*>(
+          (reinterpret_cast<const uint64_t*>(rounds) - 2)[0]);
+      __scoped_atomic_store_n(status + static_cast<int>(StatusField::abort), 1u,
+                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+}
+
 // The caller gives positions that are whole threads: a multiple of PACKS.
 template <typename DTYPE, int WORLD, int PACKS, int ACCESS>
 __global__ void __launch_bounds__(WORLD * 64, 1)
@@ -188,6 +238,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   __syncthreads();
   const uint32_t round = s_round;
   const uint32_t rearm = (round + 2) % kLamportBanks;
+  bool gave_up = false;
 
   const int wave =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) / 64);
@@ -208,8 +259,9 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     if (wave != 0) {
       put<PACKS, ACCESS>(mine,
                          peer_inbox + round * bank + rank * share + place);
-      mine = take<PACKS, ACCESS>(
-          self_inbox + round * bank + peer * share + place, args.rounds);
+      mine =
+          take<PACKS, ACCESS>(self_inbox + round * bank + peer * share + place,
+                              args.rounds, gave_up);
     }
     met[peer][lane] = mine;
   }
@@ -223,6 +275,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
         sum_ranks<DTYPE, WORLD, PACKS>(met, lane);
   }
   if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
+  answer_for<ACCESS>(gave_up, args.rounds);
 }
 
 // The caller gives a tensor of WORLD parts, a part a multiple of PACKS packs.
@@ -240,6 +293,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   __syncthreads();
   const uint32_t round = s_round;
   const uint32_t rearm = (round + 2) % kLamportBanks;
+  bool gave_up = false;
 
   const int wave =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) / 64);
@@ -264,7 +318,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
                                (int64_t{peer} * part + place)));
     if (wave != 0) {
       put<PACKS, ACCESS>(mine, peer_inbox + send_at);
-      mine = take<PACKS, ACCESS>(self_inbox + take_at, args.rounds);
+      mine = take<PACKS, ACCESS>(self_inbox + take_at, args.rounds, gave_up);
     }
     met[peer][lane] = mine;
   }
@@ -275,7 +329,8 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     V sum = sendable<PACKS>(sum_ranks<DTYPE, WORLD, PACKS>(met, lane));
     if (wave != 0) {
       put<PACKS, ACCESS>(sum, peer_inbox + gather + send_at);
-      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at, args.rounds);
+      sum = take<PACKS, ACCESS>(self_inbox + gather + take_at, args.rounds,
+                                gave_up);
     }
     *(reinterpret_cast<Unaligned*>(output_ptr) +
       (int64_t{peer} * part + place)) = sum;
@@ -288,6 +343,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
                                 self_inbox + gather + rearm_at);
   }
   if (threadIdx.x == 0) *round_at = (round + 1) % kLamportBanks;
+  answer_for<ACCESS>(gave_up, args.rounds);
 }
 
 }  // namespace hip_custom_communicator::kernels::all_reduce_lamport
