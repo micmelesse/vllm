@@ -538,6 +538,15 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           ? 0
           : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = protocol_buffers.rank;
+  // A debug build's checks: this rank's slot, and the block's row and step
+  // slots, exist.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox.size_slot ||
+       static_cast<int>(blockIdx.x) >=
+           protocol_buffers.inbox.size_m / kLamportBanks ||
+       static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
+    common::report_error(__FILE__, __LINE__);
 
   // The block's step (STEPS), read once a launch by the block's first thread
   // and handed to the others through shared memory; the leaves after the
