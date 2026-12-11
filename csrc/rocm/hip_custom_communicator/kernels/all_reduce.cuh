@@ -657,7 +657,11 @@ struct LamportTwoShotArgs {
   int rank;
   int packs;  // the tensor's
 };
-template <typename DTYPE, int WORLD>
+// PARTS_TOGETHER: where a pack lies in an inbox. false the leaves' place (a
+// block's row of its bank, the writers' slots side by side in it); true a
+// writer's packs of a bank one after another (the bank cut into WORLD
+// regions, a writer's each, a pack at its place in the part).
+template <typename DTYPE, int WORLD, bool PARTS_TOGETHER>
 __global__ void __launch_bounds__(WORLD * 64, 1)
     lamport_two_shot(const DTYPE* __restrict__ input_ptr,
                      DTYPE* __restrict__ output_ptr,
@@ -694,16 +698,18 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   const uint32_t first = last == kLastStep ? 3u : last + 1u;
   const uint32_t second = first == kLastStep ? 3u : first + 1u;
 
+  const uint32_t bank_bytes = args.bank_rows * args.row_bytes;
+  const uint32_t writer_bytes =
+      PARTS_TOGETHER ? bank_bytes / WORLD : args.slot_bytes;
   char* const self_inbox = args.inbox[__builtin_amdgcn_readfirstlane(self)] +
-                           int64_t{peer} * args.slot_bytes;
-  char* const peer_inbox = args.inbox[peer] + int64_t{self} * args.slot_bytes;
-  const uint32_t col = static_cast<uint32_t>(lane) * uint32_t{sizeof(W)};
-  const uint32_t at_first =
-      (blockIdx.x + first % kLamportBanks * args.bank_rows) * args.row_bytes +
-      col;
-  const uint32_t at_second =
-      (blockIdx.x + second % kLamportBanks * args.bank_rows) * args.row_bytes +
-      col;
+                           int64_t{peer} * writer_bytes;
+  char* const peer_inbox = args.inbox[peer] + int64_t{self} * writer_bytes;
+  const uint32_t in_bank =
+      PARTS_TOGETHER ? static_cast<uint32_t>(pos) * uint32_t{sizeof(W)}
+                     : blockIdx.x * args.row_bytes +
+                           static_cast<uint32_t>(lane) * uint32_t{sizeof(W)};
+  const uint32_t at_first = first % kLamportBanks * bank_bytes + in_bank;
+  const uint32_t at_second = second % kLamportBanks * bank_bytes + in_bank;
   uint32_t* const abort_at = args.abort_at;
   const uint64_t timeout_ticks = args.timeout_ticks;
 

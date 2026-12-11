@@ -217,9 +217,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   }
   // A TIMING ARM: tile 472 of the Lamport two-shot at 8 rows of 64 is the
   // kernel with its own arguments (kernels' lamport_two_shot).
-  if (two_shot && protocol == Protocol::lamport && tile_n == 472 &&
-      block_x == 64 && block_y == 8 && s.world == 8 && contiguous &&
-      !quantize_int4) {
+  if (two_shot && protocol == Protocol::lamport &&
+      (tile_n == 472 || tile_n == 464) && block_x == 64 && block_y == 8 &&
+      s.world == 8 && contiguous && !quantize_int4) {
     const auto& b = protocol_buffers->lamport;
     const int64_t total = input_size_m * input_size_n;
     kernels::all_reduce::LamportTwoShotArgs<8> args{};
@@ -242,16 +242,21 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
       return common::error_code(Error::not_built);
     const dim3 lean_grid(static_cast<unsigned>(grid_x), 1, 1);
     const dim3 lean_block(512, 1, 1);
-    if (dtype == at::ScalarType::BFloat16)
-      kernels::all_reduce::lamport_two_shot<c10::BFloat16, 8>
+    const auto launch_own = [&]<typename T, bool TOGETHER>() {
+      kernels::all_reduce::lamport_two_shot<T, 8, TOGETHER>
           <<<lean_grid, lean_block, 0, stream>>>(
-              static_cast<const c10::BFloat16*>(input_ptr),
-              static_cast<c10::BFloat16*>(output_ptr), args);
+              static_cast<const T*>(input_ptr), static_cast<T*>(output_ptr),
+              args);
+    };
+    const bool bf16 = dtype == at::ScalarType::BFloat16;
+    if (tile_n == 464 && bf16)
+      launch_own.template operator()<c10::BFloat16, true>();
+    else if (tile_n == 464)
+      launch_own.template operator()<c10::Half, true>();
+    else if (bf16)
+      launch_own.template operator()<c10::BFloat16, false>();
     else
-      kernels::all_reduce::lamport_two_shot<c10::Half, 8>
-          <<<lean_grid, lean_block, 0, stream>>>(
-              static_cast<const c10::Half*>(input_ptr),
-              static_cast<c10::Half*>(output_ptr), args);
+      launch_own.template operator()<c10::Half, false>();
     if (hipGetLastError() != hipSuccess)
       return common::error_code(Error::hip_failed);
     return std::nullopt;
