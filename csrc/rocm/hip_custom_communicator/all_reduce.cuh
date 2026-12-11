@@ -217,9 +217,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   }
   // A TIMING ARM: tile 472 of the Lamport two-shot at 8 rows of 64 is the
   // kernel with its own arguments (kernels' lamport_two_shot).
-  if (two_shot && protocol == Protocol::lamport &&
-      (tile_n == 472 || tile_n == 464 || tile_n == 456) && block_x == 64 &&
-      block_y == 8 && s.world == 8 && contiguous && !quantize_int4) {
+  if (two_shot && protocol == Protocol::lamport && tile_n <= 472 &&
+      tile_n >= 424 && tile_n % 8 == 0 && block_x == 64 && block_y == 8 &&
+      s.world == 8 && contiguous && !quantize_int4) {
     const auto& b = protocol_buffers->lamport;
     const int64_t total = input_size_m * input_size_n;
     kernels::all_reduce::LamportTwoShotArgs<8> args{};
@@ -239,7 +239,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     args.packs = static_cast<int>(total / 8);
     const int64_t part = (args.packs + 7) / 8;
     if (total % 8 != 0 || grid_x * 64 < part ||
-        (tile_n == 456 && total % 64 != 0))
+        (tile_n <= 456 && total % 64 != 0))
       return common::error_code(Error::not_built);
     const dim3 lean_grid(static_cast<unsigned>(grid_x), 1, 1);
     const dim3 lean_block(512, 1, 1);
@@ -250,16 +250,23 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
               args);
     };
     const bool bf16 = dtype == at::ScalarType::BFloat16;
-    if (tile_n == 456 && bf16)
-      kernels::all_reduce::lamport_two_shot_reference<c10::BFloat16, 8>
+    const auto launch_reference = [&]<typename T, int V>() {
+      kernels::all_reduce::lamport_two_shot_reference<T, 8, V>
           <<<lean_grid, lean_block, 0, stream>>>(
-              static_cast<const c10::BFloat16*>(input_ptr),
-              static_cast<c10::BFloat16*>(output_ptr), args);
-    else if (tile_n == 456)
-      kernels::all_reduce::lamport_two_shot_reference<c10::Half, 8>
-          <<<lean_grid, lean_block, 0, stream>>>(
-              static_cast<const c10::Half*>(input_ptr),
-              static_cast<c10::Half*>(output_ptr), args);
+              static_cast<const T*>(input_ptr), static_cast<T*>(output_ptr),
+              args);
+    };
+    if (tile_n <= 456 && !bf16) return common::error_code(Error::not_built);
+    if (tile_n == 456)
+      launch_reference.template operator()<c10::BFloat16, 0>();
+    else if (tile_n == 448)
+      launch_reference.template operator()<c10::BFloat16, 1>();
+    else if (tile_n == 440)
+      launch_reference.template operator()<c10::BFloat16, 2>();
+    else if (tile_n == 432)
+      launch_reference.template operator()<c10::BFloat16, 3>();
+    else if (tile_n == 424)
+      launch_reference.template operator()<c10::BFloat16, 4>();
     else if (tile_n == 464 && bf16)
       launch_own.template operator()<c10::BFloat16, true>();
     else if (tile_n == 464)

@@ -808,7 +808,13 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
 // a bank a round, a bank cut into a reduce-scatter and an all-gather region a
 // writer, last round's bank re-armed at the end, no time limit. The round is
 // the block's first step slot modulo the banks, advanced by one.
-template <typename DTYPE, int WORLD>
+// VARIANT, one step each from it toward the fused body: 1 a poll the SIMD
+// thread leaves together (a ballot) that looks at the abort flag and the
+// clock every 256 turns; 2 what a poll read re-armed at once, not last
+// round's bank at the end; 3 SIMD thread w dealing with rank w; 4 the round
+// read by every thread of its SIMD thread's slot at system scope, and stored
+// so, with no barrier for it.
+template <typename DTYPE, int WORLD, int VARIANT>
 __global__ void __launch_bounds__(WORLD * 64, 1)
     lamport_two_shot_reference(const DTYPE* __restrict__ input_ptr,
                                DTYPE* __restrict__ output_ptr,
@@ -821,17 +827,24 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
   __shared__ W met[WORLD][kWave];
   uint32_t* const round_at =
       args.steps + int64_t{blockIdx.x} * args.steps_stride_block;
-  if (threadIdx.x == 0) s_round = *round_at;
-  __syncthreads();
-  const uint32_t step = s_round;
-  const uint32_t round = step % kLamportBanks;
-  const uint32_t rearm = (round + 2) % kLamportBanks;
-
   const int wave =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) / kWave);
   const int lane = static_cast<int>(threadIdx.x) % kWave;
+  uint32_t step;
+  if constexpr (VARIANT == 4) {
+    step = __builtin_amdgcn_readfirstlane(__scoped_atomic_load_n(
+        round_at + int64_t{wave} * args.steps_stride_wave, __ATOMIC_RELAXED,
+        __MEMORY_SCOPE_SYSTEM));
+  } else {
+    if (threadIdx.x == 0) s_round = *round_at;
+    __syncthreads();
+    step = s_round;
+  }
+  const uint32_t round = step % kLamportBanks;
+  const uint32_t rearm = (round + 2) % kLamportBanks;
   const int rank = args.rank;
-  const int peer = (rank + wave) % WORLD;
+  const int peer = VARIANT == 3 ? wave : (rank + wave) % WORLD;
+  const bool remote = VARIANT == 3 ? peer != rank : wave != 0;
   const int part = (args.packs + WORLD - 1) / WORLD;
   const int pos = static_cast<int>(blockIdx.x) * kWave + lane;
   const bool active = pos < part;
@@ -856,16 +869,40 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     for (int j = 0; j < 4; ++j) v[j] ^= mask(v[j]);
     return v;
   };
-  auto poll = [&](const V* at) {
+  auto poll = [&](V* at) {
     V got;
-    uint32_t waits;
-    do {
-      asm volatile("" ::: "memory");
-      got = __builtin_nontemporal_load(at);
-      waits = 0;
+    if constexpr (VARIANT == 1) {
+      uint64_t t0 = 0;
+      for (uint32_t n = 1;; ++n) {
+        asm volatile("" ::: "memory");
+        got = __builtin_nontemporal_load(at);
+        uint32_t waits = 0;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
-    } while (waits != 0);
+        for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+        if (__builtin_amdgcn_ballot_w64(waits != 0) == 0) break;
+        if ((n & 255u) != 0) continue;
+        if (n == 256u) t0 = wall_clock64();
+        const bool aborted =
+            __scoped_atomic_load_n(args.abort_at, __ATOMIC_RELAXED,
+                                   __MEMORY_SCOPE_SYSTEM) != 0;
+        if (__builtin_amdgcn_ballot_w64(aborted) != 0 ||
+            wall_clock64() - t0 > args.timeout_ticks)
+          __builtin_trap();
+      }
+    } else {
+      uint32_t waits;
+      do {
+        asm volatile("" ::: "memory");
+        got = __builtin_nontemporal_load(at);
+        waits = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) waits |= mask(got[j]);
+      } while (waits != 0);
+    }
+    if constexpr (VARIANT == 2) {
+      const V sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+      __builtin_nontemporal_store(sentinel, at);
+    }
     return got;
   };
 
@@ -875,7 +912,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
                      input_ptr + (int64_t{peer} * part + pos) * kPackElems,
                      sizeof(mine));
     mine = canonical(mine);
-    if (wave != 0) {
+    if (remote) {
       __builtin_nontemporal_store(mine, peer_inbox + send_off);
       mine = poll(self_inbox + recv_off);
     }
@@ -900,7 +937,7 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
     V sum;
     __builtin_memcpy(&sum, out, sizeof(sum));
     sum = canonical(sum);
-    if (wave != 0) {
+    if (remote) {
       __builtin_nontemporal_store(sum, peer_inbox + gather + send_off);
       sum = poll(self_inbox + gather + recv_off);
     }
@@ -908,16 +945,23 @@ __global__ void __launch_bounds__(WORLD * 64, 1)
                      &sum, sizeof(sum));
   }
 
-  if (wave != 0) {
+  if (VARIANT != 2 && remote) {
     const V sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
     const int64_t rearm_off = rearm * bank_packs + peer * region + pos;
     __builtin_nontemporal_store(sentinel, self_inbox + rearm_off);
     __builtin_nontemporal_store(sentinel, self_inbox + gather + rearm_off);
   }
   // Every step slot of the block, so the leaves' kernels find one step.
-  if (threadIdx.x < kStepWaves)
-    round_at[int64_t{threadIdx.x} * args.steps_stride_wave] =
-        step == kLastStep ? 3u : step + 1u;
+  const uint32_t next = step == kLastStep ? 3u : step + 1u;
+  if constexpr (VARIANT == 4) {
+    __scoped_atomic_store_n(round_at + int64_t{wave} * args.steps_stride_wave,
+                            next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    if (wave == 0 && lane >= WORLD && lane < kStepWaves)
+      __scoped_atomic_store_n(round_at + int64_t{lane} * args.steps_stride_wave,
+                              next, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  } else if (threadIdx.x < kStepWaves) {
+    round_at[int64_t{threadIdx.x} * args.steps_stride_wave] = next;
+  }
 }
 
 template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
