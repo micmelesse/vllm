@@ -7,6 +7,7 @@
 #include "common.h"
 #include "constants.cuh"
 #include "kernels/all_reduce.cuh"
+#include "kernels/all_reduce_lamport.cuh"
 
 namespace hip_custom_communicator::all_reduce {
 
@@ -126,6 +127,60 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
                           output_stride_m == n * output_stride_n;
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
+
+  // A TIMING ARM: tile_m 2 names the Lamport kernels with their own knobs
+  // (kernels/all_reduce_lamport.cuh): a block 8 SIMD threads of 64, tile_n /
+  // 512 packs a thread, waves_per_eu the launch bound, the grid covering the
+  // positions. bf16, 8 ranks, a contiguous tensor of whole parts.
+  if (protocol == Protocol::lamport && tile_m == 2) {
+    namespace arm = kernels::all_reduce_lamport;
+    const int64_t total = m * n;
+    const int64_t packs = total / 8;
+    const int64_t per_thread = tile_n / 512;
+    if (s.world != 8 || dtype != at::ScalarType::BFloat16 || int4_config ||
+        input_stride_m != n || output_stride_m != n || total % 64 != 0 ||
+        block_x != 64 || block_y != 8 || tile_n % 512 != 0 ||
+        grid_x > s.step_blocks ||
+        grid_x * 64 * per_thread < (two_shot ? packs / 8 : packs) ||
+        (two_shot ? packs / 8 > s.symmetric.lamport_bytes / 48 / 8 / 8
+                  : packs > s.symmetric.lamport_bytes / 48 / 8 / 4 * 3))
+      return common::error_code(Error::not_built);
+    arm::Args<8> args{};
+    for (int r = 0; r < 8; ++r) args.inbox[r] = s.symmetric.lamport_inboxes[r];
+    args.steps = s.steps + static_cast<int>(Protocol::lamport) * s.step_blocks *
+                               kStepWaves;
+    args.bank_packs = s.symmetric.lamport_bytes / 48;
+    args.rank = s.rank;
+    args.packs = static_cast<int>(packs);
+    const dim3 arm_grid(static_cast<unsigned>(grid_x), 1, 1);
+    const dim3 arm_block(512, 1, 1);
+    const auto in = static_cast<const c10::BFloat16*>(input_ptr);
+    const auto out = static_cast<c10::BFloat16*>(output_ptr);
+    bool launched = false;
+    const auto launch_arm = [&]<int PACKS, int EU>() {
+      if (per_thread != PACKS || waves_per_eu != EU) return;
+      if (two_shot)
+        arm::two_shot<c10::BFloat16, 8, PACKS, EU>
+            <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
+      else
+        arm::one_shot<c10::BFloat16, 8, PACKS, EU>
+            <<<arm_grid, arm_block, 0, stream>>>(in, out, args);
+      launched = true;
+    };
+    launch_arm.template operator()<1, 1>();
+    launch_arm.template operator()<2, 1>();
+    launch_arm.template operator()<4, 1>();
+    launch_arm.template operator()<1, 2>();
+    launch_arm.template operator()<2, 2>();
+    launch_arm.template operator()<4, 2>();
+    launch_arm.template operator()<1, 4>();
+    launch_arm.template operator()<2, 4>();
+    launch_arm.template operator()<4, 4>();
+    if (!launched) return common::error_code(Error::not_built);
+    if (hipGetLastError() != hipSuccess)
+      return common::error_code(Error::hip_failed);
+    return std::nullopt;
+  }
 
   // The message a block sends a round, in elements: the two-shot's tile
   // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
