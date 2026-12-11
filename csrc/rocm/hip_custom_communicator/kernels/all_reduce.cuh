@@ -641,6 +641,159 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
+// A TIMING ARM. The Lamport two-shot of a contiguous tensor as a kernel of its
+// own, with its own arguments and no other's: the fused body (a block WORLD
+// SIMD threads, SIMD thread y dealing with rank y, a thread a pack of each
+// part, its block's and lane's place in it), the inboxes' addresses given, no
+// table read, one thread index. The protocol is the leaves'.
+template <int WORLD>
+struct LamportTwoShotArgs {
+  char* inbox[WORLD];  // each rank's
+  uint32_t* steps;     // block 0's slots
+  uint32_t* abort_at;
+  uint64_t timeout_ticks;
+  uint32_t steps_stride_block, steps_stride_wave;  // in slots
+  uint32_t slot_bytes, row_bytes, bank_rows;
+  int rank;
+  int packs;  // the tensor's
+};
+template <typename DTYPE, int WORLD>
+__global__ void __launch_bounds__(WORLD * 64, 1)
+    lamport_two_shot(const DTYPE* __restrict__ input_ptr,
+                     DTYPE* __restrict__ output_ptr,
+                     LamportTwoShotArgs<WORLD> args) {
+  static_assert(sizeof(DTYPE) == 2 && WORLD <= kStepWaves);
+  constexpr int kWave = 64;
+  constexpr int kPackElems = 16 / static_cast<int>(sizeof(DTYPE));
+  using W = raw_t<16>;
+  __shared__ W met[WORLD][kWave];
+
+  const int thread = static_cast<int>(threadIdx.x);
+  const int peer = __builtin_amdgcn_readfirstlane(thread / kWave);
+  const int lane = thread % kWave;
+  const int self = args.rank;
+  const int packs = args.packs;
+  const int part = (packs + WORLD - 1) / WORLD;
+  const int pos = static_cast<int>(blockIdx.x) * kWave + lane;
+  const int n_peer = peer * part + pos;
+  const int n_self = self * part + pos;
+  const bool in_peer = pos < part && n_peer < packs;
+  const bool in_self = pos < part && n_self < packs;
+
+  // The input's pack of the peer's part and the SIMD thread's step, asked for
+  // together.
+  W mine = *(const __attribute__((address_space(1)))
+             W*)(input_ptr +
+                 int64_t{n_peer < packs ? n_peer : packs - 1} * kPackElems);
+  uint32_t* const block_steps =
+      args.steps + int64_t{blockIdx.x} * args.steps_stride_block;
+  uint32_t* const step_at =
+      block_steps + int64_t{peer} * args.steps_stride_wave;
+  const uint32_t last = __builtin_amdgcn_readfirstlane(
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM));
+  const uint32_t first = last == kLastStep ? 3u : last + 1u;
+  const uint32_t second = first == kLastStep ? 3u : first + 1u;
+
+  char* const self_inbox = args.inbox[__builtin_amdgcn_readfirstlane(self)] +
+                           int64_t{peer} * args.slot_bytes;
+  char* const peer_inbox = args.inbox[peer] + int64_t{self} * args.slot_bytes;
+  const uint32_t col = static_cast<uint32_t>(lane) * uint32_t{sizeof(W)};
+  const uint32_t at_first =
+      (blockIdx.x + first % kLamportBanks * args.bank_rows) * args.row_bytes +
+      col;
+  const uint32_t at_second =
+      (blockIdx.x + second % kLamportBanks * args.bank_rows) * args.row_bytes +
+      col;
+  uint32_t* const abort_at = args.abort_at;
+  const uint64_t timeout_ticks = args.timeout_ticks;
+
+  auto canonical = [](W w) {
+    uint16_t h[kPackElems];
+    __builtin_memcpy(h, &w, sizeof(h));
+#pragma unroll
+    for (int i = 0; i < kPackElems; ++i)
+      if (h[i] == kLamportEmpty) h[i] = 0x7fff;
+    __builtin_memcpy(&w, h, sizeof(w));
+    return w;
+  };
+  auto take = [&](uint32_t where, bool waits) {
+    W got;
+    uint64_t t0 = 0;
+    for (uint32_t n = 1;; ++n) {
+      uint32_t a = where;
+      asm volatile("" : "+v"(a));
+      got = __builtin_nontemporal_load(
+          (const __attribute__((address_space(1))) W*)(self_inbox + a));
+      asm volatile("" ::: "memory");
+      uint16_t h[kPackElems];
+      __builtin_memcpy(h, &got, sizeof(h));
+      bool empty = false;
+#pragma unroll
+      for (int i = 0; i < kPackElems; ++i) empty |= h[i] == kLamportEmpty;
+      if (__builtin_amdgcn_ballot_w64(waits & empty) == 0) break;
+      if ((n & 255u) != 0) continue;
+      if (n == 256u) t0 = wall_clock64();
+      const bool aborted = __scoped_atomic_load_n(abort_at, __ATOMIC_RELAXED,
+                                                  __MEMORY_SCOPE_SYSTEM) != 0;
+      if (__builtin_amdgcn_ballot_w64(aborted) != 0 ||
+          wall_clock64() - t0 > timeout_ticks)
+        __builtin_trap();
+    }
+    W cleared;
+    __builtin_memset(&cleared, 0xff, sizeof(cleared));
+    if (waits)
+      __builtin_nontemporal_store(
+          cleared, (__attribute__((address_space(1))) W*)(self_inbox + where));
+    return got;
+  };
+
+  if (peer != self) {
+    if (in_peer)
+      __builtin_nontemporal_store(
+          canonical(mine),
+          (__attribute__((address_space(1))) W*)(peer_inbox + at_first));
+    mine = take(at_first, in_self);
+  }
+  if (in_self) met[peer][lane] = mine;
+  __syncthreads();
+
+  W sum = mine;
+  if (in_self) {
+    DTYPE out[kPackElems];
+#pragma unroll
+    for (int j = 0; j < kPackElems; ++j) {
+      float acc = 0.f;
+#pragma unroll
+      for (int r = 0; r < WORLD; ++r) {
+        DTYPE copy[kPackElems];
+        __builtin_memcpy(copy, &met[r][lane], sizeof(copy));
+        acc = r == 0 ? static_cast<float>(copy[j])
+                     : acc + static_cast<float>(copy[j]);
+      }
+      out[j] = static_cast<DTYPE>(acc);
+    }
+    __builtin_memcpy(&sum, out, sizeof(sum));
+    sum = canonical(sum);
+  }
+
+  if (peer != self) {
+    if (in_self)
+      __builtin_nontemporal_store(
+          sum, (__attribute__((address_space(1))) W*)(peer_inbox + at_second));
+    sum = take(at_second, in_peer);
+  }
+  if (in_peer)
+    *(__attribute__((address_space(1)))
+      W*)(output_ptr + int64_t{n_peer} * kPackElems) = sum;
+
+  __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
+                          __MEMORY_SCOPE_SYSTEM);
+  if (peer == 0 && lane >= WORLD && lane < kStepWaves)
+    __scoped_atomic_store_n(
+        block_steps + int64_t{lane} * args.steps_stride_wave, second,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+}
+
 template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
           typename DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,

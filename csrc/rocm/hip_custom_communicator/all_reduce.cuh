@@ -215,6 +215,47 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
+  // A TIMING ARM: tile 472 of the Lamport two-shot at 8 rows of 64 is the
+  // kernel with its own arguments (kernels' lamport_two_shot).
+  if (two_shot && protocol == Protocol::lamport && tile_n == 472 &&
+      block_x == 64 && block_y == 8 && s.world == 8 && contiguous &&
+      !quantize_int4) {
+    const auto& b = protocol_buffers->lamport;
+    const int64_t total = input_size_m * input_size_n;
+    kernels::all_reduce::LamportTwoShotArgs<8> args{};
+    for (int r = 0; r < 8; ++r) args.inbox[r] = s.symmetric.lamport_inboxes[r];
+    args.steps = b.steps.ptr;
+    args.abort_at =
+        b.status.ptr +
+        static_cast<int64_t>(kernels::primitives::types::StatusField::abort) *
+            b.status.stride_field;
+    args.timeout_ticks = b.timeout_ticks;
+    args.steps_stride_block = static_cast<uint32_t>(b.steps.stride_block);
+    args.steps_stride_wave = static_cast<uint32_t>(b.steps.stride_wave);
+    args.slot_bytes = static_cast<uint32_t>(b.inbox.stride_slot * 2);
+    args.row_bytes = static_cast<uint32_t>(b.inbox.stride_m * 2);
+    args.bank_rows = static_cast<uint32_t>(b.inbox.size_m / kLamportBanks);
+    args.rank = b.rank;
+    args.packs = static_cast<int>(total / 8);
+    const int64_t part = (args.packs + 7) / 8;
+    if (total % 8 != 0 || grid_x * 64 < part)
+      return common::error_code(Error::not_built);
+    const dim3 lean_grid(static_cast<unsigned>(grid_x), 1, 1);
+    const dim3 lean_block(512, 1, 1);
+    if (dtype == at::ScalarType::BFloat16)
+      kernels::all_reduce::lamport_two_shot<c10::BFloat16, 8>
+          <<<lean_grid, lean_block, 0, stream>>>(
+              static_cast<const c10::BFloat16*>(input_ptr),
+              static_cast<c10::BFloat16*>(output_ptr), args);
+    else
+      kernels::all_reduce::lamport_two_shot<c10::Half, 8>
+          <<<lean_grid, lean_block, 0, stream>>>(
+              static_cast<const c10::Half*>(input_ptr),
+              static_cast<c10::Half*>(output_ptr), args);
+    if (hipGetLastError() != hipSuccess)
+      return common::error_code(Error::hip_failed);
+    return std::nullopt;
+  }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(

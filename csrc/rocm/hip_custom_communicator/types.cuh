@@ -178,6 +178,9 @@ struct SymmetricMemory {
   uint32_t* const* simple_pull_counters_ptr_array = nullptr;
   char* const* unfenced_ptr_array = nullptr;
   char* const* lamport_ptr_array = nullptr;
+  // A TIMING ARM: the Lamport inboxes' addresses on the host as well, for a
+  // kernel that takes them as arguments.
+  char* lamport_inboxes[8] = {};
   char* const* simple_push_inbox_ptr_array = nullptr;
   char* const* simple_pull_inbox_ptr_array = nullptr;
 
