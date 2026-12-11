@@ -686,6 +686,34 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = protocol_buffers.rank;
 
+  // Each of the row's ranks' part of the range, read where it lies in the
+  // tensor: before the step, so that the loads are on their way while the
+  // block's first thread reads it. This rank's own part is sent nowhere:
+  // recv_reduce_send reads it from the input.
+  Words mine[kRanks][kPacks];
+#pragma unroll
+  for (int c = 0; c < kRanks; ++c) {
+    const int r = y * kRanks + c;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+#pragma unroll
+      for (int j = 0; j < kWords; ++j) mine[c][p][j] = 0;
+      const int col = lane + p * BLOCK_X;
+      if (r != self && col < packs) {
+        const int n = r * (slice / kPackElems) + col;
+        const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+        const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+        const DTYPE* at = input_ptr + e * input_stride_n;
+        if (input_stride_m != int64_t{size_n} * input_stride_n) {
+          const int64_t row = e / size_n;
+          at = input_ptr + row * input_stride_m +
+               (e - row * size_n) * input_stride_n;
+        }
+        mine[c][p] = *reinterpret_cast<const Unaligned*>(at);
+      }
+    }
+  }
+
   // The block's step (STEPS), read once a launch by the block's first thread
   // and handed to the others through shared memory; the leaves after the
   // first have it from the op, in `last_step`. The buffers are only read: a
@@ -712,9 +740,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                            int64_t{step % kLamportBanks} * int64_t{bank_rows}) *
                           row_bytes;
 
-  // Each of the row's ranks its part of the range, to this rank's slot of
-  // its inbox. This rank's own part is sent nowhere: recv_reduce_send reads
-  // it from the input.
+  // Each part to this rank's slot of its rank's inbox.
 #pragma unroll
   for (int c = 0; c < kRanks; ++c) {
     const int r = y * kRanks + c;
@@ -726,28 +752,19 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int p = 0; p < kPacks; ++p) {
       const int col = lane + p * BLOCK_X;
       if (col < packs) {
-        const int n = r * (slice / kPackElems) + col;
-        const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
-        const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
-        const DTYPE* at = input_ptr + e * input_stride_n;
-        if (input_stride_m != int64_t{size_n} * input_stride_n) {
-          const int64_t row = e / size_n;
-          at = input_ptr + row * input_stride_m +
-               (e - row * size_n) * input_stride_n;
-        }
-        Words mine = *reinterpret_cast<const Unaligned*>(at);
+        Words sent = mine[c][p];
         // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both
         // NaN.
 #pragma unroll
         for (int j = 0; j < kWords; ++j) {
-          const uint32_t w = mine[j];
+          const uint32_t w = sent[j];
           uint32_t m = 0;
           if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
           if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-          mine[j] = w ^ m;
+          sent[j] = w ^ m;
         }
         // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
-        *(__attribute__((address_space(1))) Words*)(to + col) = mine;
+        *(__attribute__((address_space(1))) Words*)(to + col) = sent;
       }
     }
   }
