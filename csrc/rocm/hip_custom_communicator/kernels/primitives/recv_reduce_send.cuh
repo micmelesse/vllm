@@ -1365,8 +1365,11 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   }
 
   // This rank's inbox, its address scalar, at the slots of this row's writers.
-  const int writer =
-      common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank) * kRanks;
+  const int y =
+      BLOCK_Y == 1
+          ? 0
+          : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int writer = y * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
@@ -1478,7 +1481,8 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
     __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[writer + c][tid], into[c], sizeof(into[c]));
+      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
+                       sizeof(into[c]));
     __syncthreads();
 #pragma unroll
     for (int c = 0; c < WORLD; ++c)
@@ -1522,7 +1526,7 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
     // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
     if constexpr (BLOCK_Y > 1)
       if (r / (WORLD / BLOCK_Y) !=
-          common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank))
+          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
         continue;
     char* const slot = protocol_buffers.inbox.ptrs[r] + self_slot_bytes;
 #pragma unroll

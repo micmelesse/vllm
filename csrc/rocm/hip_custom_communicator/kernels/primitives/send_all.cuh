@@ -349,7 +349,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
     // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
     if constexpr (BLOCK_Y > 1)
       if (r / (WORLD / BLOCK_Y) !=
-          common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank))
+          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
         continue;
     char* const slot = protocol_buffers.inbox.ptrs[r] + slot_bytes;
 #pragma unroll
