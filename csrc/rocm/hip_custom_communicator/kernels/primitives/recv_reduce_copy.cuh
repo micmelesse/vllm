@@ -548,20 +548,18 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
 
-  // The block's step (STEPS), read once a launch: each SIMD thread reads its
-  // own slot of the block's, so none waits at a barrier for the block's
-  // first thread (664 cycles at 8 tokens). The leaves after the first have
-  // it from the op, in `last_step`. The buffers are only read: a leaf that
-  // wrote them had them kept in memory (3.5 us a call).
-  static_assert(BLOCK_X * BLOCK_Y / WAVE_SIZE <= kStepWaves,
-                "a block's SIMD threads have their step slots");
+  // The block's step (STEPS), read once a launch by the block's first thread
+  // and handed to the others through shared memory; the leaves after the
+  // first have it from the op, in `last_step`. The buffers are only read: a
+  // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    const int wave = __builtin_amdgcn_readfirstlane(
-        static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
-    last_step = __builtin_amdgcn_readfirstlane(
-        protocol_buffers.steps
-            .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
-                 int64_t{wave} * protocol_buffers.steps.stride_wave]);
+    __shared__ uint32_t held;
+    if (threadIdx.x == 0 && threadIdx.y == 0)
+      held =
+          protocol_buffers.steps
+              .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
+    __syncthreads();
+    last_step = held;
   }
   const uint32_t last = last_step;
   // This tile's step, and its row of each writer's slot: the block's row in
