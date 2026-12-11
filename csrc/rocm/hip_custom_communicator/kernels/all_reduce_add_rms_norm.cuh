@@ -130,7 +130,8 @@ DINLINE void two_shot(
         offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
-        m, n, protocol_buffers, inputs_buffer, offset, count);
+        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
+        output_stride_n, m, n, protocol_buffers, inputs_buffer, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
               WAVE_SIZE, PACK_BYTES, false, TAIL>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
