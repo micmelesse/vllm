@@ -1,0 +1,681 @@
+#pragma once
+
+// A one-shot's first step: every peer the block's whole chunk.
+// One function a protocol (send_all_<protocol>), each all of its protocol: the
+// wait, where the chunk's pieces are, the pieces moved, the post. The public
+// function only picks the protocol's.
+
+#include "common.cuh"
+#include "constants.cuh"
+#include "types.cuh"
+
+#ifndef DINLINE
+  #define DINLINE __device__ __forceinline__
+#endif
+
+namespace hip_custom_communicator::kernels::primitives::send_all {
+
+using namespace types;
+using namespace constants;
+// The phase posted: the block's waves meet, then one more to each peer's tail
+// (COUNTERS), a lane a peer. The caller's stores have landed before the call.
+template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
+DINLINE void post(BUFFERS& protocol_buffers) {
+  const int self = protocol_buffers.rank;
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  if constexpr (kWaves > 1) __syncthreads();
+  if (tid < WORLD) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+        (static_cast<int>(blockIdx.x) >= protocol_buffers.counters.size_block ||
+         self >= protocol_buffers.counters.size_peer))
+      common::report_error(__FILE__, __LINE__);
+    // Rank tid's entry of the table, each lane its own: every entry is read as
+    // a scalar and a lane keeps its rank's.
+    uint64_t counters_of_lane = 0;
+#pragma unroll
+    for (int entry = 0; entry < WORLD; ++entry) {
+      const uint64_t address = reinterpret_cast<uint64_t>(
+          ((CountersTable)protocol_buffers.counters.ptr_array)[entry]);
+      const uint64_t scalar =
+          (static_cast<uint64_t>(
+               static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
+                   static_cast<uint32_t>(address >> 32))))
+           << 32) |
+          static_cast<uint32_t>(
+              __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address)));
+      counters_of_lane = entry == 0 || tid == entry ? scalar : counters_of_lane;
+    }
+    uint32_t* const theirs = reinterpret_cast<uint32_t*>(
+        (char*)reinterpret_cast<__attribute__((address_space(1))) char*>(
+            counters_of_lane));
+    (void)__scoped_atomic_fetch_add(
+        theirs +
+            static_cast<int64_t>(Counter::tail) *
+                protocol_buffers.counters.stride_kind +
+            int64_t{blockIdx.x} * protocol_buffers.counters.stride_block +
+            int64_t{self} * protocol_buffers.counters.stride_peer,
+        1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+// The max of a value over each group of four lanes (lanes 4g to 4g + 3), in
+// each of them. Two rounds: each lane with the other of its pair (0 with 1, 2
+// with 3), then each pair with the other pair (0 with 2, 1 with 3).
+DINLINE uint32_t group_max(uint32_t value) {
+  uint32_t most = value;
+  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                       static_cast<int>(most), 0xb1, 0xf, 0xf, false)));
+  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
+                       static_cast<int>(most), 0x4e, 0xf, 0xf, false)));
+  return most;
+}
+
+// An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
+// from the input (INT4: quantized once), to every rank, at this rank's slot of
+// its inbox, at the block's own row, in the bank of the tile's step: the next
+// after the one the block's last tile left, read from the wave's slot (STEPS).
+// Half of each line is the data, half its row's step: the data is the signal,
+// so nothing is posted.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
+                int64_t input_stride_n, int size_m, int size_n,
+                LlBuffers& protocol_buffers, int offset, int count) {
+  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kRows = 1;
+  constexpr int kThreadsM = 1;
+  constexpr int kThreadsN = BLOCK_X;
+  constexpr int kPackElems =
+      kTilePackElems<Protocol::ll, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+  constexpr int kPacks =
+      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+  using V = vec<DTYPE, kPackElems>;
+  constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
+                             ? 1
+                             : sizeof(V) / kLinePayloadBytes;
+  static_assert((QUANTIZE_INT4 ? kPackElems == kInt4Group / kInt4GroupPacks
+                               : sizeof(V) <= kLinePayloadBytes ||
+                                     sizeof(V) % kLinePayloadBytes == 0) &&
+                    kLines >= 1 && kLines <= 2 && sizeof(u32x4) == kLineBytes,
+                "a pack is one or two lines, an INT4 pack a word of 8 values");
+  constexpr int kLineScale = kLineBytes / kLinePayloadBytes;
+  constexpr int64_t kElemBytes = QUANTIZE_INT4 ? 2 : int64_t{sizeof(DTYPE)};
+  (void)count;
+
+  // The phase's tile, loaded (and quantized once, to every rank).
+  const int rows = TILE_M;
+  const int cols = min(kTileN, count - 0);
+  DTYPE mine[kRows][kPacks][kPackElems];
+  // This thread's packs of the piece, read where the range lies in the tensor,
+  // row-major (a pack past the range's end reads the range's last).
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+    const int n =
+        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+    const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+    const DTYPE* at = input_ptr + e * input_stride_n;
+    if (input_stride_m != int64_t{size_n} * input_stride_n) {
+      const int64_t row = e / size_n;
+      at = input_ptr + row * input_stride_m +
+           (e - row * size_n) * input_stride_n;
+    }
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(mine[0][p], &raw, sizeof(raw));
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  [[maybe_unused]] uint32_t payload[kRows][kPacks], scales[kRows][kPacks];
+  if constexpr (QUANTIZE_INT4) {
+#pragma unroll
+    for (int i = 0; i < kRows; ++i)
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        // The group is this pack and its three neighbours': four lanes.
+        const uint32_t extreme =
+            group_max(common::quantization_extreme(mine[i][p]));
+        const uint32_t scale_bits = common::quantization_scale(extreme);
+        payload[i][p] = common::quantize(mine[i][p], scale_bits);
+        scales[i][p] = scale_bits;
+      }
+  }
+
+  // This rank's slot in each receiver's inbox.
+  const int self = protocol_buffers.rank;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
+    common::report_error(__FILE__, __LINE__);
+  const int inbox_m = protocol_buffers.inbox.size_m;
+  const int bank_rows = inbox_m / kLlBanks;
+  const uint32_t half =
+      static_cast<uint32_t>(protocol_buffers.inbox.stride_m * kElemBytes);
+  const int64_t slot_bytes = int64_t{self} *
+                             protocol_buffers.inbox.stride_slot * kElemBytes *
+                             kLineScale;
+
+  // This wave's step (STEPS), and the tile's: the next after the one the
+  // block's last tile left (CONNECTION, types.cuh), of each row that exists.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
+    common::report_error(__FILE__, __LINE__);
+  uint32_t* const step_at =
+      protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+      int64_t{wave} * protocol_buffers.steps.stride_wave;
+  const uint32_t last =
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
+  const int clip_m = offs_m + rows;
+  uint32_t flags[kRows];
+#pragma unroll
+  for (int i = 0; i < kRows; ++i) {
+    const int row =
+        offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+    // Left in a vector register: a readfirstlane is convergent, so a send to
+    // each rank would keep its own, the sends' stores could not share a
+    // branch, and each rank's address load would wait in its own.
+    flags[i] = row < clip_m ? (last == kLastStep ? 3u : last + 1u) : last;
+  }
+
+  // Every rank.
+#pragma unroll
+  for (int r = 0; r < WORLD; ++r) {
+    // A block of BLOCK_Y rows of threads sends to r from the row that receives
+    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
+    if constexpr (BLOCK_Y > 1)
+      if (r / (WORLD / BLOCK_Y) !=
+          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
+        continue;
+    // One peer for the wave: its memory's address is scalar.
+    const int owner = __builtin_amdgcn_readfirstlane(r);
+    char* const slot = ((InboxTable)protocol_buffers.inbox
+                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+                       slot_bytes;
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      const int row_in =
+          offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+      if (!(kRows == 1 && kThreadsM == 1) && row_in >= clip_m) continue;
+      const int row =
+          row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
+        common::report_error(__FILE__, __LINE__);
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int col = tid % kThreadsN + p * kThreadsN;
+        // A lane past the tile stores nothing: recv_reduce_copy waits on the
+        // tile's lanes alone, and a lane clamped onto the last pack wrote that
+        // line with its own wave's flag, so a wave a step behind tore a later
+        // step's line (block 256 at tile 512: a whole wave past the tile;
+        // 2026-12-03).
+        if (col >= cols / kPackElems) continue;
+        uint32_t words[2 * kLines] = {};
+        if constexpr (QUANTIZE_INT4) {
+          words[0] = payload[i][p];
+          words[1] = scales[i][p];
+        } else {
+          __builtin_memcpy(words, mine[i][p], sizeof(V));
+        }
+        uint32_t at = static_cast<uint32_t>(row) * half * kLineScale +
+                      static_cast<uint32_t>(col) * uint32_t{kLineBytes};
+        asm volatile("" : "+v"(at));
+#pragma unroll
+        for (int h = 0; h < kLines; ++h)
+          __builtin_nontemporal_store(
+              // The flag is in both 8-byte halves, so a reader that sees both
+              // has the whole line.
+              u32x4{words[2 * h], flags[i], words[2 * h + 1], flags[i]},
+              (global_u32x4*)(slot + at + h * half));
+      }
+    }
+  }
+}
+
+// A Lamport one-shot send_all: the phase's tile (a block's one, `first`),
+// loaded from the input, to every rank, at this rank's slot of its inbox, at
+// the block's own row, in the bank of the tile's step: the next after the one
+// the block's last tile left, read from the wave's slot (STEPS). Each pack
+// goes whole, a sentinel element made 0x7fff: the data is the signal, so
+// nothing is posted.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
+                     int64_t input_stride_n, int size_m, int size_n,
+                     LamportBuffers& protocol_buffers, int offset, int count) {
+  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
+  static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
+                "the sentinel is a 2-byte NaN");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kRows = 1;
+  constexpr int kThreadsM = 1;
+  constexpr int kThreadsN = BLOCK_X;
+  constexpr int kPackElems =
+      kTilePackElems<Protocol::lamport, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kPacks =
+      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  constexpr int kHalves = sizeof(V) / 2;
+  (void)count;
+
+  // The phase's tile, loaded.
+  const int rows = TILE_M;
+  const int cols = min(kTileN, count - 0);
+  DTYPE mine[kRows][kPacks][kPackElems];
+  // This thread's packs of the piece, read where the range lies in the tensor,
+  // row-major (a pack past the range's end reads the range's last).
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+    const int n =
+        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+    const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+    const DTYPE* at = input_ptr + e * input_stride_n;
+    if (input_stride_m != int64_t{size_n} * input_stride_n) {
+      const int64_t row = e / size_n;
+      at = input_ptr + row * input_stride_m +
+           (e - row * size_n) * input_stride_n;
+    }
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(mine[0][p], &raw, sizeof(raw));
+  }
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  // This rank's slot in each receiver's inbox.
+  const int self = protocol_buffers.rank;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
+    common::report_error(__FILE__, __LINE__);
+  const int inbox_m = protocol_buffers.inbox.size_m;
+  const int bank_rows = inbox_m / kLamportBanks;
+  const uint32_t row_bytes = static_cast<uint32_t>(
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  const int64_t slot_bytes = int64_t{self} *
+                             protocol_buffers.inbox.stride_slot *
+                             int64_t{sizeof(DTYPE)};
+
+  // This wave's step (STEPS), and the tile's: the next after the one the
+  // block's last tile left (CONNECTION, types.cuh), of each row that exists.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
+    common::report_error(__FILE__, __LINE__);
+  uint32_t* const step_at =
+      protocol_buffers.steps.ptr +
+      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+      int64_t{wave} * protocol_buffers.steps.stride_wave;
+  const uint32_t last =
+      __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
+  const int clip_m = offs_m + rows;
+  uint32_t flags[kRows];
+#pragma unroll
+  for (int i = 0; i < kRows; ++i) {
+    const int row =
+        offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+    // Left in a vector register: a readfirstlane is convergent, so a send to
+    // each rank would keep its own, the sends' stores could not share a
+    // branch, and each rank's address load would wait in its own.
+    flags[i] = row < clip_m ? (last == kLastStep ? 3u : last + 1u) : last;
+  }
+
+  // Every rank.
+#pragma unroll
+  for (int r = 0; r < WORLD; ++r) {
+    // A block of BLOCK_Y rows of threads sends to r from the row that receives
+    // its copy (recv_reduce_copy's rows): row r / (WORLD / BLOCK_Y).
+    if constexpr (BLOCK_Y > 1)
+      if (r / (WORLD / BLOCK_Y) !=
+          __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
+        continue;
+    // One peer for the wave: its memory's address is scalar.
+    const int owner = __builtin_amdgcn_readfirstlane(r);
+    char* const slot = ((InboxTable)protocol_buffers.inbox
+                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+                       slot_bytes;
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      const int row_in =
+          offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+      if (!(kRows == 1 && kThreadsM == 1) && row_in >= clip_m) continue;
+      const int row =
+          row_in + static_cast<int>(flags[i] % kLamportBanks) * bank_rows;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
+        common::report_error(__FILE__, __LINE__);
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int col = tid % kThreadsN + p * kThreadsN;
+        if (col >= cols / kPackElems) continue;
+        uint16_t h[kHalves];
+        __builtin_memcpy(h, mine[i][p], sizeof(h));
+#pragma unroll
+        for (int e = 0; e < kHalves; ++e)
+          if (h[e] == kLamportEmpty) h[e] = 0x7fff;
+        W w;
+        __builtin_memcpy(&w, h, sizeof(w));
+        uint32_t at = static_cast<uint32_t>(row) * row_bytes +
+                      static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+        asm volatile("" : "+v"(at));
+        __builtin_nontemporal_store(
+            w, (__attribute__((address_space(1))) W*)(slot + at));
+      }
+    }
+  }
+}
+
+// A simple_push one-shot send_all: each of the phase's tiles, loaded from the
+// input, into every rank's inbox at this rank's slot, at the row of the
+// block's k-th tile of the phase, in the next step's bank, one receiver a
+// wave; then the phase posted, one added to every peer's counters (their tail
+// from this rank, COUNTERS), once, however many tiles the block had.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
+                         int64_t input_stride_n, int size_m, int size_n,
+                         SimplePushBuffers& protocol_buffers, int offset,
+                         int count) {
+  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
+                "a simple_push tile is an exact one of one row");
+  static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
+  static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kThreadsN = BLOCK_X;
+  constexpr int kPackElems =
+      kTilePackElems<Protocol::simple_push, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kPacks =
+      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
+    common::report_error(__FILE__, __LINE__);
+  const int tid = static_cast<int>(threadIdx.x);
+  // The range's pieces: kTileN elements each, an inbox row each.
+  const int tiles = (count + kTileN - 1) / kTileN;
+  const int per_phase = protocol_buffers.inbox.size_m;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    common::report_error(__FILE__, __LINE__);
+
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then the waits'.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
+    common::report_error(__FILE__, __LINE__);
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps.ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+            int64_t{wave} * protocol_buffers.steps.stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
+  const uint32_t next = protocol_buffers.step + 1u;
+  // The block's own region (REGIONS) in it.
+  const int64_t region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
+      static_cast<int64_t>(next % kSimpleBanks) *
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int64_t slot_offset = region + int64_t{self} *
+                                           protocol_buffers.inbox.stride_slot *
+                                           int64_t{sizeof(DTYPE)};
+  const uint32_t row_bytes = static_cast<uint32_t>(
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+
+  // The phase's tiles.
+  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      common::report_error(__FILE__, __LINE__);
+    const int cols = min(kTileN, count - tile * kTileN);
+    DTYPE mine[1][kPacks][kPackElems];
+    // This thread's packs of the piece, read where the range lies in the
+    // tensor, row-major (a pack past the range's end reads the range's last).
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+      const int n = tile * kTileN / kPackElems +
+                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+      const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+      const DTYPE* at = input_ptr + e * input_stride_n;
+      if (input_stride_m != int64_t{size_n} * input_stride_n) {
+        const int64_t row = e / size_n;
+        at = input_ptr + row * input_stride_m +
+             (e - row * size_n) * input_stride_n;
+      }
+      const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+      __builtin_memcpy(mine[0][p], &raw, sizeof(raw));
+    }
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    // Every rank, one for the wave: its memory's address is scalar.
+#pragma unroll
+    for (int r = 0; r < WORLD; ++r) {
+      const int owner = __builtin_amdgcn_readfirstlane(r);
+      char* const slot =
+          ((InboxTable)protocol_buffers.inbox
+               .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
+          slot_offset;
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int col = tid % kThreadsN + p * kThreadsN;
+        if (col >= cols / kPackElems) continue;
+        W w;
+        __builtin_memcpy(&w, mine[0][p], sizeof(w));
+        uint32_t at = static_cast<uint32_t>(k) * row_bytes +
+                      static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+        asm volatile("" : "+v"(at));
+        *(__attribute__((address_space(1))) W*)(slot + at) = w;
+      }
+    }
+  }
+
+  // The phase posted: the block's stores landed (the inboxes are uncached, so
+  // a store that landed is in memory: the post needs no release), then one
+  // more to each peer's tail, a lane a peer. The receivers' wait advances the
+  // step.
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+}
+
+// A simple_pull one-shot send_all: each of the phase's tiles, loaded from the
+// input, into this rank's own inbox, a copy at every receiver's slot (a
+// connection a pair of ranks, NCCL's), at the row of the block's k-th tile of
+// the phase, in the next step's bank; then the phase posted, once.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
+                         int64_t input_stride_n, int size_m, int size_n,
+                         SimplePullBuffers& protocol_buffers, int offset,
+                         int count) {
+  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
+                "a simple_pull tile is an exact one of one row");
+  static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
+  static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
+                "the compiler's wave is not the one handed");
+#endif
+  constexpr int kThreadsN = BLOCK_X;
+  constexpr int kPackElems =
+      kTilePackElems<Protocol::simple_pull, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kPacks =
+      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+  using V = vec<DTYPE, kPackElems>;
+  using W = raw_t<sizeof(V)>;
+  const int self = protocol_buffers.rank;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (self < 0 || self >= protocol_buffers.inbox.size_slot))
+    common::report_error(__FILE__, __LINE__);
+  const int tid = static_cast<int>(threadIdx.x);
+  // The range's pieces: kTileN elements each, an inbox row each.
+  const int tiles = (count + kTileN - 1) / kTileN;
+  const int per_phase = protocol_buffers.inbox.size_m;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+    common::report_error(__FILE__, __LINE__);
+
+  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // the wave's slot once a launch, then the waits'.
+  constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
+  static_assert(kWaves >= 1 && kWaves <= kStepWaves,
+                "a block's waves have their steps");
+  static_assert(WORLD <= WAVE_SIZE, "a peer a lane of the first wave");
+  const int wave = __builtin_amdgcn_readfirstlane(
+      static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
+       protocol_buffers.steps.size_wave != kStepWaves))
+    common::report_error(__FILE__, __LINE__);
+  if (protocol_buffers.step == 0)
+    protocol_buffers.step = __scoped_atomic_load_n(
+        protocol_buffers.steps.ptr +
+            int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
+            int64_t{wave} * protocol_buffers.steps.stride_wave,
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // The tiles' rows, in the next step's bank; the Simple step wraps plainly.
+  const uint32_t next = protocol_buffers.step + 1u;
+  // The block's own region (REGIONS) in it.
+  const int64_t region =
+      int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
+      static_cast<int64_t>(next % kSimpleBanks) *
+          protocol_buffers.inbox.stride_bank;
+  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int64_t slot_bytes =
+      protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
+  const uint32_t row_bytes = static_cast<uint32_t>(
+      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  // This rank's own inbox: its address is scalar.
+  char* const output =
+      static_cast<char*>(
+          ((InboxTable)protocol_buffers.inbox
+               .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
+      region;
+
+  // The phase's tiles.
+  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      common::report_error(__FILE__, __LINE__);
+    const int cols = min(kTileN, count - tile * kTileN);
+    DTYPE mine[1][kPacks][kPackElems];
+    // This thread's packs of the piece, read where the range lies in the
+    // tensor, row-major (a pack past the range's end reads the range's last).
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
+      const int n = tile * kTileN / kPackElems +
+                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+      const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+      const DTYPE* at = input_ptr + e * input_stride_n;
+      if (input_stride_m != int64_t{size_n} * input_stride_n) {
+        const int64_t row = e / size_n;
+        at = input_ptr + row * input_stride_m +
+             (e - row * size_n) * input_stride_n;
+      }
+      const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+      __builtin_memcpy(mine[0][p], &raw, sizeof(raw));
+    }
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    // A copy at every reader's slot.
+#pragma unroll
+    for (int reader = 0; reader < WORLD; ++reader) {
+      char* const slot = output + int64_t{reader} * slot_bytes;
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        const int col = tid % kThreadsN + p * kThreadsN;
+        if (col >= cols / kPackElems) continue;
+        W w;
+        __builtin_memcpy(&w, mine[0][p], sizeof(w));
+        uint32_t at = static_cast<uint32_t>(k) * row_bytes +
+                      static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+        asm volatile("" : "+v"(at));
+        *(__attribute__((address_space(1))) W*)(slot + at) = w;
+      }
+    }
+  }
+
+  // The phase posted: the block's stores landed, then one more to each peer's
+  // tail, a lane a peer. The readers' wait advances the step.
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
+}
+
+// A one-shot's send_all, a phase of it: the block's tiles first, first +
+// grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n input, a
+// Simple phase a chunk's rows of them, an LL or Lamport phase one), each
+// loaded and sent whole to every rank, by PROTOCOL's leaf. A Simple phase is
+// then posted once; LL's and Lamport's data is its own signal. The step is
+// advanced by the readers' recv_reduce_copy, not here.
+template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
+          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          int PACK_BYTES>
+DINLINE void send_all(const DTYPE* input_ptr, int64_t input_stride_m,
+                      int64_t input_stride_n, int size_m, int size_n,
+                      ProtocolBuffers& protocol_buffers, int offset,
+                      int count) {
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
+    common::report_error(__FILE__, __LINE__);
+  if constexpr (PROTOCOL == Protocol::ll)
+    ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
+       PACK_BYTES>(input_ptr, input_stride_m, input_stride_n, size_m, size_n,
+                   protocol_buffers.ll, offset, count);
+  else if constexpr (PROTOCOL == Protocol::lamport)
+    lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
+            WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
+                                   size_m, size_n, protocol_buffers.lamport,
+                                   offset, count);
+  else if constexpr (PROTOCOL == Protocol::simple_push)
+    simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
+                WAVE_SIZE, PACK_BYTES>(
+        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
+        protocol_buffers.simple_push, offset, count);
+  else if constexpr (PROTOCOL == Protocol::simple_pull)
+    simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
+                WAVE_SIZE, PACK_BYTES>(
+        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
+        protocol_buffers.simple_pull, offset, count);
+  else
+    static_assert(false, "a protocol with no send_all");
+}
+
+}  // namespace hip_custom_communicator::kernels::primitives::send_all

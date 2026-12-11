@@ -9,6 +9,7 @@ from pathlib import Path
 
 FIELDS = (
     "algorithm",
+    "protocol",
     "block_x",
     "block_y",
     "block_z",
@@ -27,28 +28,35 @@ WEIGHT_DTYPE = "f32"
 CPP_TYPES = {"f16": "c10::Half", "bf16": "c10::BFloat16", "f32": "float"}
 SCALAR_TYPES = {"f16": "Half", "bf16": "BFloat16", "f32": "Float"}
 QUANTIZATIONS = {"exact": "Quantization::exact", "int4": "Quantization::int4"}
-ALGORITHM_ENUMS = {
-    "all_reduce": "AllReduceAlgorithm",
-    "all_reduce_add_rms_norm": "AllReduceAddRmsNormKernelAlgorithm",
-    "all_reduce_add_attn_res_rms_norm": "AllReduceAddAttnResRmsNormAlgorithm",
-    "add_rms_norm": "AddRmsNormAlgorithm",
-    "add_attn_res_rms_norm": "AddAttnResRmsNormAlgorithm",
+PROTOCOLS = {
+    "simple": "kernels::primitives::types::Protocol::simple",
+    "ll": "kernels::primitives::types::Protocol::ll",
+    "lamport": "kernels::primitives::types::Protocol::lamport",
+    "simple_push": "kernels::primitives::types::Protocol::simple_push",
+    "simple_pull": "kernels::primitives::types::Protocol::simple_pull",
 }
-SPLIT_ROWS = {
-    "all_reduce_add_rms_norm": "add_rms_norm",
-    "all_reduce_add_attn_res_rms_norm": "add_attn_res_rms_norm",
+KERNELS = (
+    "all_reduce",
+    "all_reduce_add_rms_norm",
+    "all_reduce_add_attn_res_rms_norm",
+)
+# Each kernel's table of instances, by the name its host file reads: shared
+# in the host's constants, or the file's own.
+TABLE_NAMES = {
+    "all_reduce": "kAllReduceInstances",
+    "all_reduce_add_rms_norm": "kInstances",
+    "all_reduce_add_attn_res_rms_norm": "kInstances",
 }
 TEMPLATE_ARGS = {
-    "all_reduce": "algorithm quantize_int4 T world tile_m tile_n block_x wave_size "
-    "pack_bytes waves_per_eu contiguous tail",
-    "all_reduce_add_rms_norm": "algorithm residual quantize_int4 T W world tile_m "
-    "tile_n block_x wave_size pack_bytes waves_per_eu chunked tail",
-    "all_reduce_add_attn_res_rms_norm": "algorithm quantize_int4 T world tile_m "
-    "tile_n tile_k block_x wave_size pack_bytes waves_per_eu chunked tail",
-    "add_rms_norm": "residual T W tile_m tile_n block_x wave_size pack_bytes "
-    "waves_per_eu chunked",
-    "add_attn_res_rms_norm": "T tile_m tile_n tile_k block_x wave_size "
-    "pack_bytes waves_per_eu chunked",
+    "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
+    "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
+    "all_reduce_add_rms_norm": "algorithm protocol residual quantize_int4 T W world "
+    "tile_m "
+    "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail zero_copy",
+    "all_reduce_add_attn_res_rms_norm": "algorithm protocol quantize_int4 T world "
+    "tile_m "
+    "tile_n tile_k block_x block_y wave_size pack_bytes waves_per_eu chunked tail "
+    "zero_copy",
 }
 HEADERS = (
     "kernels/all_reduce.cuh",
@@ -69,6 +77,7 @@ class Command:
 class Build:
     kernel: str
     algorithm: str
+    protocol: str
     block_x: int
     block_y: int
     block_z: int
@@ -81,7 +90,8 @@ class Build:
 
     def file_name(self) -> str:
         return (
-            f"hip_custom_communicator_{self.kernel}_{self.algorithm}__{self.block_x}x"
+            f"hip_custom_communicator_{self.kernel}_{self.algorithm}_{self.protocol}__"
+            f"{self.block_x}x"
             f"{self.block_y}x{self.block_z}_w{self.waves_per_eu}_t{self.tile_m}x"
             f"{self.tile_n}x{self.tile_k}_{self.quantization}_p{self.pack_bytes}.hip"
         )
@@ -98,12 +108,14 @@ class Instance:
     tail: bool
     quantize_int4: bool
     residual: bool
+    zero_copy: bool
     wave_size: int = WAVE_SIZE
 
     def template(self) -> str:
         b = self.build
         value = {
-            "algorithm": f"{ALGORITHM_ENUMS[b.kernel]}::{b.algorithm}",
+            "algorithm": f"kernels::{b.kernel}::Algorithm::{b.algorithm}",
+            "protocol": PROTOCOLS[b.protocol],
             "quantize_int4": str(self.quantize_int4).lower(),
             "T": CPP_TYPES[self.dtype],
             "W": CPP_TYPES[self.weight_dtype],
@@ -112,6 +124,7 @@ class Instance:
             "tile_n": str(b.tile_n),
             "tile_k": str(b.tile_k),
             "block_x": str(b.block_x),
+            "block_y": str(b.block_y),
             "wave_size": str(self.wave_size),
             "pack_bytes": str(b.pack_bytes),
             "waves_per_eu": str(b.waves_per_eu),
@@ -119,9 +132,10 @@ class Instance:
             "chunked": str(self.chunked).lower(),
             "tail": str(self.tail).lower(),
             "residual": str(self.residual).lower(),
+            "zero_copy": str(self.zero_copy).lower(),
         }
         args = ", ".join(value[a] for a in TEMPLATE_ARGS[b.kernel].split())
-        return f"{b.kernel}<{args}>"
+        return f"kernels::{b.kernel}::{b.kernel}<{args}>"
 
 
 @dataclass(frozen=True)
@@ -142,25 +156,7 @@ def parse_args(argv: list[str]) -> Command:
 
 
 def config_builds(config: dict) -> list[Build]:
-    if not str(config["algorithm"]).endswith("_split"):
-        return [Build(config["kernel"], *(config[f] for f in FIELDS))]
-    body = {**config, "algorithm": config["algorithm"].removesuffix("_split")}
-    second = SPLIT_ROWS[config["kernel"]]
-    fields = {
-        f: config.get(f"{second}_{f}", 1)
-        for f in FIELDS
-        if f not in ("algorithm", "quantization")
-    }
-    return [
-        Build("all_reduce", *(body[f] for f in FIELDS)),
-        Build(
-            second,
-            *(
-                {**fields, "algorithm": "rows", "quantization": "exact"}[f]
-                for f in FIELDS
-            ),
-        ),
-    ]
+    return [Build(config["kernel"], *(config[f] for f in FIELDS))]
 
 
 def parse_table(path: Path) -> dict[str, list[Build]]:
@@ -169,7 +165,7 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
             kernel = config["kernel"]
-            if kernel not in ALGORITHM_ENUMS:
+            if kernel not in KERNELS:
                 raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
             for build in config_builds(config):
                 if (
@@ -177,6 +173,69 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                     and build.tile_k != 1
                 ):
                     raise SystemExit(f"{path}: {arch}: {build}: its kernel has no K")
+                if (
+                    "protocol" not in TEMPLATE_ARGS[build.kernel].split()
+                    and build.protocol != "simple"
+                ):
+                    raise SystemExit(
+                        f"{path}: {arch}: {build}: its kernel runs only simple"
+                    )
+                # Simple is gone from the kernels that take a protocol: their
+                # stages synchronize in send and recv.
+                if (
+                    "protocol" in TEMPLATE_ARGS[build.kernel].split()
+                    and build.protocol == "simple"
+                ):
+                    raise SystemExit(f"{path}: {arch}: {build}: Simple is gone")
+                # Rows of threads, each a peer's sends and receives, are the
+                # one-shot's on LL or Lamport, in whole waves; every other
+                # kernel is one row.
+                if build.block_y != 1 and (
+                    "block_y" not in TEMPLATE_ARGS[build.kernel].split()
+                    or build.algorithm != "one_shot"
+                    or build.protocol == "simple"
+                    or build.block_y not in WORLDS
+                    or build.block_x % WAVE_SIZE != 0
+                ):
+                    raise SystemExit(
+                        f"{path}: {arch}: {build}: its kernel is one row of threads"
+                    )
+                if build.block_z != 1:
+                    raise SystemExit(f"{path}: {arch}: {build}: no block_z")
+                # simple_push and simple_pull are the exact one-shot's and
+                # two-shot's so far and the fused norms' one-shots and columns
+                # two-shots, one row of whole waves.
+                moved = {
+                    "all_reduce": ("one_shot", "two_shot"),
+                    "all_reduce_add_rms_norm": (
+                        "one_shot",
+                        "two_shot",
+                    ),
+                    "all_reduce_add_attn_res_rms_norm": (
+                        "one_shot",
+                        "two_shot",
+                    ),
+                }
+                # INT4 so far: the two-shots.
+                moved_int4 = {
+                    ("all_reduce", "two_shot"),
+                    ("all_reduce_add_rms_norm", "two_shot"),
+                    ("all_reduce_add_attn_res_rms_norm", "two_shot"),
+                }
+                if build.protocol in ("simple_push", "simple_pull") and (
+                    build.algorithm not in moved.get(build.kernel, ())
+                    or (
+                        build.quantization != "exact"
+                        and (build.kernel, build.algorithm) not in moved_int4
+                    )
+                    or build.block_y != 1
+                    or build.tile_m != 1
+                    or build.block_x % WAVE_SIZE != 0
+                ):
+                    raise SystemExit(
+                        f"{path}: {arch}: {build}: {build.protocol} is not "
+                        "this kernel's, or not exact and one row, yet"
+                    )
                 if build not in builds:
                     builds.append(build)
     return out
@@ -189,27 +248,43 @@ def instances(build: Build) -> list[Instance]:
     plain = build.kernel == "all_reduce"
     tails = ((True, True), (False, True)) if int4 else ((False, int4),)
     residuals = (True, False) if "residual" in params else (False,)
+    # An exact two-shot reads its peers' registered inputs where they are
+    # when captured (ZERO_COPY), so it has a zero-copy twin: the plain one's
+    # simple_pull, and a fused one's first shot by either Simple protocol. The
+    # host picks it, the table does not (nothing tuned differs).
+    zero_copies = (
+        (False, True)
+        if two_shot
+        and build.quantization == "exact"
+        and build.protocol
+        in (("simple_pull",) if plain else ("simple_push", "simple_pull"))
+        else (False,)
+    )
     out: list[Instance] = []
     for dtype in DTYPES:
         for world in WORLDS if "world" in params else (0,):
+            if world % build.block_y != 0:
+                continue
             for weight in (dtype, WEIGHT_DTYPE) if "W" in params else (dtype,):
                 for contiguous in (True, False) if plain and two_shot else (False,):
                     for chunked in (False,) if plain else (True, False):
                         for tail, quantize_int4 in tails:
                             for residual in residuals:
-                                out.append(
-                                    Instance(
-                                        build,
-                                        world,
-                                        dtype,
-                                        weight,
-                                        contiguous,
-                                        chunked,
-                                        tail,
-                                        quantize_int4,
-                                        residual,
+                                for zero_copy in zero_copies:
+                                    out.append(
+                                        Instance(
+                                            build,
+                                            world,
+                                            dtype,
+                                            weight,
+                                            contiguous,
+                                            chunked,
+                                            tail,
+                                            quantize_int4,
+                                            residual,
+                                            zero_copy,
+                                        )
                                     )
-                                )
     return out
 
 
@@ -224,7 +299,7 @@ def write(path: Path, text: str) -> None:
 
 
 def emit(generated: list[Generated], out: Path) -> None:
-    out_dir = out.parent
+    out_dir = out
     rows: dict[str, list[Instance]] = {}
     held: dict[str, str] = {}
     files: list[tuple[Build, list[Instance]]] = []
@@ -242,52 +317,67 @@ def emit(generated: list[Generated], out: Path) -> None:
             if asdict(g.build) not in manifest.setdefault(name, []):
                 manifest[name].append(asdict(g.build))
 
-    tables = [
-        GENERATED,
-        "// Each kernel's instance table, a row for every compiled instance.",
-        "",
-    ]
-    for kernel, kernel_rows in rows.items():
-        name = "k" + "".join(w.capitalize() for w in kernel.split("_")) + "Instances"
-        tables.append(f"inline const Instance<{ALGORITHM_ENUMS[kernel]}> {name}[] = {{")
-        for i in kernel_rows:
-            b = i.build
-            tables.append(
-                f"    {{.algorithm = {ALGORITHM_ENUMS[kernel]}::{b.algorithm}, "
-                f".block_x = {b.block_x}, .block_y = {b.block_y}, "
-                f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
-                f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, .tile_k = {b.tile_k}, "
-                f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
-                f".wave_size = {i.wave_size}, "
-                f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
-                f".contiguous = {str(i.contiguous).lower()}, "
-                f".chunked = {str(i.chunked).lower()}, "
-                f".tail = {str(i.tail).lower()}, "
-                f".quantize_int4 = {str(i.quantize_int4).lower()}, "
-                f".residual = {str(i.residual).lower()},\n"
-                f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+    # Each kernel's instance table, a row for every compiled instance, in the
+    # host file that reads it: all_reduce's is the host's constants' (open
+    # reads it too), a fused op's is its own file's. A kernel the table builds
+    # nothing of still has its (empty) table, for the API's lookup.
+    for kernel in KERNELS:
+        name = TABLE_NAMES[kernel]
+        table = [
+            GENERATED,
+            (
+                f"static_assert(kPackBytes == {PACK_BYTES}, "
+                "\"builds.py's widest pack is not the host's\");"
+            ),
+            "static_assert(kWorlds == std::array<int, 3>{"
+            + ", ".join(map(str, WORLDS))
+            + "}, \"builds.py's worlds are not the host's\");",
+            "static_assert(kDtypes == std::array<at::ScalarType, 2>{"
+            + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
+            + "}, \"builds.py's dtypes are not the host's\");",
+            "",
+        ]
+        kernel_rows = rows.get(kernel, [])
+        if not kernel_rows:
+            table.append(
+                f"inline const std::array<Instance<kernels::{kernel}::Algorithm>, 0> "
+                f"{name}{{}};"
             )
-        tables += ["};", ""]
-    write(out, "\n".join(tables))
+        else:
+            table.append(
+                f"inline const Instance<kernels::{kernel}::Algorithm> {name}[] = {{"
+            )
+            for i in kernel_rows:
+                b = i.build
+                table.append(
+                    f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
+                    f".protocol = {PROTOCOLS[b.protocol]}, "
+                    f".block_x = {b.block_x}, .block_y = {b.block_y}, "
+                    f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
+                    f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, "
+                    f".tile_k = {b.tile_k}, "
+                    f".quantization = {QUANTIZATIONS[b.quantization]}, "
+                    f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
+                    f".wave_size = {i.wave_size}, "
+                    f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
+                    f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
+                    f".contiguous = {str(i.contiguous).lower()}, "
+                    f".chunked = {str(i.chunked).lower()}, "
+                    f".tail = {str(i.tail).lower()}, "
+                    f".quantize_int4 = {str(i.quantize_int4).lower()}, "
+                    f".residual = {str(i.residual).lower()}, "
+                    f".zero_copy = {str(i.zero_copy).lower()},\n"
+                    f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                )
+            table.append("};")
+        write(
+            out_dir / f"hip_custom_communicator_{kernel}_builds.inc",
+            "\n".join(table) + "\n",
+        )
 
-    declared = [
-        GENERATED,
-        "// Every kernel instance, compiled in its build's own file; declared here so",
-        "// the host instantiates none.",
-        (
-            f"static_assert(kPackBytes == {PACK_BYTES}, \"builds.py's widest pack "
-            "is not the host's\");"
-        ),
-        "static_assert(kWorlds == std::array<int, 3>{"
-        + ", ".join(map(str, WORLDS))
-        + "}, \"builds.py's worlds are not the host's\");",
-        "static_assert(kDtypes == std::array<at::ScalarType, 2>{"
-        + ", ".join(f"at::ScalarType::{SCALAR_TYPES[d]}" for d in DTYPES)
-        + "}, \"builds.py's dtypes are not the host's\");",
-        "",
-    ]
+    # Every kernel instance, compiled in its build's own file, is declared in
+    # its kernel's file (its namespace), so no includer instantiates one.
+    declared: dict[str, list[str]] = {kernel: [GENERATED] for kernel in KERNELS}
     for build, compiled in files:
         body = [
             f"{GENERATED} {build}",
@@ -306,11 +396,15 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
         ]
         write(out_dir / build.file_name(), "\n".join(body))
-        declared += [
+        declared[build.kernel] += [
             f"extern template __global__ decltype({i.template()}) {i.template()};"
             for i in compiled
         ]
-    write(out_dir / "hip_custom_communicator_instances.inc", "\n".join(declared) + "\n")
+    for kernel, lines in declared.items():
+        write(
+            out_dir / f"hip_custom_communicator_{kernel}_instances.inc",
+            "\n".join(lines) + "\n",
+        )
     write(
         out_dir / "hip_custom_communicator_instances.txt",
         "".join(build.file_name() + "\n" for build, _ in files),

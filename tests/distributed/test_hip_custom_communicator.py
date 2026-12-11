@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import get_args
+
 import pytest
 import ray
 import torch
@@ -11,7 +13,9 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormConfig,
     AllReduceAddRmsNormConfig,
     AllReduceConfig,
+    Build,
     HipCustomCommunicator,
+    Protocol,
 )
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
@@ -38,18 +42,12 @@ NUM_BLOCKS = 4
 INT4_RELATIVE_RMS = 0.02
 INT4_ROW_RELATIVE_RMS = 0.1
 TP_SIZES = [2, 4, 8]
-REFUSED_AT_SIZE = (
-    "staging_too_small",
-    "partials_too_small",
-    "unfenced_too_small",
-    "grid_not_resident",
-    "launch_out_of_range",
-)
 QUANTIZATIONS = ["exact", "int4"]
 
 
-def _on_ranks(monkeypatch, tp_size, quantization, body):
-    """Run `body(comm, group, device, rank)` on every rank of a TP group."""
+def _on_ranks(monkeypatch, tp_size, quantization, body, input_table_slots=None):
+    """Run `body(comm, group, device, rank)` on every rank of a TP group, the
+    communicator opened with that many input table slots."""
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
 
@@ -76,6 +74,7 @@ def _on_ranks(monkeypatch, tp_size, quantization, body):
                 max_rows=MAX_TOKENS,
                 max_cols=HIDDEN,
                 quantization=quantization,
+                input_table_slots=input_table_slots,
             )
             assert not comm.disabled, comm.lifecycle
             try:
@@ -106,6 +105,58 @@ def _int4_sum(xs, config):
     return summed
 
 
+def _inspect(comm):
+    """This rank's Lamport inbox, the protocols' steps, simple_push's and
+    simple_pull's counters and the status record, as views. Module-level, so
+    ray ships the test's body without torch.ops."""
+    return torch.ops._rocm_C.hip_custom_communicator_inspect(comm.state.handle)
+
+
+def _check_state(comm, group, where):
+    """What every launch must leave, once every rank's has ended: this rank's
+    Lamport inbox all the sentinel (whatever was written was read and
+    re-armed); each protocol's steps, a slot a block and wave, at one step a
+    block (whatever the launch's block size) and equal on every rank; and each
+    Simple protocol's counters, tail and head for every block and peer, at that
+    block's step (every round posted was read); and no wait given up (a block
+    that gives up ends without its stores). Read between two barriers, so no
+    rank's next launch posts into what is read."""
+    torch.accelerator.synchronize()
+    dist.barrier(group=group.cpu_group)
+    inbox, steps, write_counters, read_counters, status = (
+        t.clone() for t in _inspect(comm)
+    )
+    counters = torch.stack([write_counters, read_counters])
+    torch.accelerator.synchronize()
+    dist.barrier(group=group.cpu_group)
+    fields = ("abort", "state", "where", "rank", "block", "peer", "count", "want")
+    assert int(status[1]) == 0, (
+        where,
+        "a wait given up",
+        dict(zip(fields, status.tolist())),
+    )
+    assert bool((inbox == 0xFF).all()), (where, "inbox armed")
+    assert torch.equal(steps, steps[:, :, :1].expand_as(steps)), (
+        where,
+        "a block's waves at different steps",
+    )
+    got = [torch.empty_like(steps) for _ in range(comm.arguments.world)]
+    dist.all_gather(got, steps.contiguous(), group=group.device_group)
+    for r, other in enumerate(got):
+        assert torch.equal(other, got[0]), (where, "steps differ on rank", r)
+    blocks = steps.shape[1]
+    for t, protocol in enumerate(("simple_push", "simple_pull")):
+        step = steps[2 + t][:, :1].expand(blocks, counters.shape[3])
+        # sync posts the step to tail; head is unused.
+        for k, kind in enumerate(("tail",)):
+            assert torch.equal(counters[t][k][:blocks], step), (
+                where,
+                protocol,
+                kind,
+                "counters off their block's step",
+            )
+
+
 def _compare(got, want, config, where, exact=False):
     """For an INT4 config, close to the format's own answer, overall and in each
     row; otherwise equal, or close."""
@@ -121,14 +172,32 @@ def _compare(got, want, config, where, exact=False):
         assert torch.equal(got, want), (where, config)
     else:
         torch.testing.assert_close(
-            got, want, atol=2e-2, rtol=2e-2, msg=str((where, config))
+            got, want, atol=2e-2, rtol=2e-2, msg=lambda m: f"{(where, config)}\n{m}"
         )
 
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
+    # The input space: the rows (NUM_TOKENS, a part whole and cut), the dtype
+    # (DTYPES), and the config: the table's pick for the shape, each algorithm
+    # and protocol's config nearest the shape, and every build of the table
+    # that no input picks, as the table holds it. The width is pinned at
+    # HIDDEN, the model's. Left out: a build whose block has rows of threads at
+    # a world its rows do not divide, which the host refuses by name
+    # (test_hip_custom_communicator_refusal). Every case runs: a refusal fails
+    # the test.
     def body(comm, group, device, rank):
+        world = comm.arguments.world
+        q = comm.arguments.quantization
+        builds: dict[Build, AllReduceConfig] = {}
+        for c in comm.state.tuned_table.configs:
+            if (
+                c.kernel == "all_reduce"
+                and c.quantization == q
+                and world % c.block_y == 0
+            ):
+                builds.setdefault(Build.of(c), c)
         for rows in NUM_TOKENS:
             for dtype in DTYPES:
                 xs = [
@@ -139,31 +208,36 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                         generator=torch.Generator(device=device).manual_seed(r),
                         device=device,
                     ).to(dtype)
-                    for r in range(comm.arguments.world)
+                    for r in range(world)
                 ]
                 x = xs[rank]
                 summed = x.clone()
                 dist.all_reduce(summed, group=group.device_group)
                 assert comm.should_allreduce(x)
 
-                q = comm.arguments.quantization
-                forced = [
-                    comm.kernel_config("all_reduce", a, rows, HIDDEN, q)
+                nearest = [
+                    comm.kernel_config("all_reduce", a, p, rows, HIDDEN, q)
                     for a in AllReduceConfig.algorithms
+                    for p in get_args(Protocol)
                 ]
-                for config in [None, *(c for c in forced if c is not None)]:
-                    try:
-                        got = comm.all_reduce(x, config=config)
-                    except RuntimeError as e:
-                        if config is None or not str(e).startswith(REFUSED_AT_SIZE):
-                            raise
-                        continue
+                forced = dict.fromkeys(
+                    [*(c for c in nearest if c is not None), *builds.values()]
+                )
+                first: dict[str, torch.Tensor] = {}
+                for config in [None, *forced]:
+                    got = comm.all_reduce(x, config=config)
                     used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
                     if used.quantization == "int4":
                         want = _int4_sum(xs, used).to(dtype)
                     else:
                         want = summed
+                    _check_state(comm, group, (rows, dtype, used))
                     _compare(got, want, used, (rows, dtype), exact=True)
+                    # A one-shot's bits are its build's alone: every one-shot
+                    # at the shape answers with the same.
+                    if used.algorithm == "one_shot":
+                        same = first.setdefault(used.quantization, got)
+                        assert torch.equal(got, same), (rows, dtype, used)
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
 
@@ -203,9 +277,10 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
                     q = comm.arguments.quantization
                     forced = [
                         comm.kernel_config(
-                            "all_reduce_add_rms_norm", a, rows, HIDDEN, q
+                            "all_reduce_add_rms_norm", a, p, rows, HIDDEN, q
                         )
                         for a in AllReduceAddRmsNormConfig.algorithms
+                        for p in get_args(Protocol)
                     ]
                     for config in [None, *(c for c in forced if c is not None)]:
                         got = comm.all_reduce_add_rms_norm(
@@ -287,9 +362,10 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
                 q = comm.arguments.quantization
                 forced = [
                     comm.kernel_config(
-                        "all_reduce_add_attn_res_rms_norm", a, rows, HIDDEN, q
+                        "all_reduce_add_attn_res_rms_norm", a, p, rows, HIDDEN, q
                     )
                     for a in AllReduceAddAttnResRmsNormConfig.algorithms
+                    for p in get_args(Protocol)
                 ]
                 for config in [None, *(c for c in forced if c is not None)]:
                     got_blocks = blocks.clone()
@@ -553,6 +629,174 @@ def test_hip_custom_communicator_capture(monkeypatch, tp_size, quantization):
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
+def test_all_reduce_capture(monkeypatch, tp_size, quantization):
+    """Many graphs captured on one communicator each replay to the eager call's
+    answer, bit for bit, and to the sum. The all-reduce on its own: its captured
+    launches can be zero-copy (a simple_pull exact two-shot reads its peers'
+    registered inputs, InputTables), its eager ones never. At each shape the
+    tuned pick and the simple_pull two-shot forced; shapes repeated, and every
+    other graph freed with its inputs after its replays, so the caching
+    allocator hands a later capture an earlier one's addresses while the kept
+    graphs hold theirs; one input twice in a graph. Every graph replays on new
+    input twice when captured and again at the end, after all the captures. The
+    fault (2026-08-19): ranks that skipped recording an address they had seen
+    recorded different counts, and the exchange after the capture paired the
+    wrong handles."""
+
+    def body(comm, group, device, rank):
+        world = comm.arguments.world
+        q = comm.arguments.quantization
+        dtype = torch.bfloat16
+        kept = []
+        seed = captured = 0
+        for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
+            forced = comm.kernel_config(
+                "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, q
+            )
+            for config in [None, *([forced] if forced is not None else [])]:
+                used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
+                x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+                y = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+                comm.all_reduce(x.normal_(), config=config)
+                graph = torch.cuda.CUDAGraph()
+                with comm.capture(), torch.cuda.graph(graph):
+                    out_x = comm.all_reduce(x, config=config)
+                    out_again = comm.all_reduce(x, config=config)
+                    out_y = comm.all_reduce(y, config=config)
+                for _ in range(2):
+                    seed += 1
+                    xs = [
+                        torch.randn(
+                            (rows, HIDDEN),
+                            generator=torch.Generator(device=device).manual_seed(
+                                seed * world + r
+                            ),
+                            device=device,
+                        ).to(dtype)
+                        for r in range(world)
+                    ]
+                    x.copy_(xs[rank])
+                    y.copy_(xs[(rank + 1) % world])
+                    graph.replay()
+                    torch.accelerator.synchronize()
+                    where = (rows, used, "captured")
+                    _check_state(comm, group, where)
+                    want_x = comm.all_reduce(x, config=config)
+                    want_y = comm.all_reduce(y, config=config)
+                    _check_state(comm, group, (rows, used, "eager"))
+                    assert torch.equal(out_x, want_x), where
+                    assert torch.equal(out_again, want_x), where
+                    assert torch.equal(out_y, want_y), where
+                    if used.quantization == "int4":
+                        summed = _int4_sum(xs, used).to(dtype)
+                    else:
+                        # The exact sum, rounded once: the kernel sums in float
+                        # and rounds once, where RCCL rounds its partial sums
+                        # (at TP 4 a bf16 step of a partial is about 0.03).
+                        summed = torch.stack([t.float() for t in xs]).sum(0)
+                        summed = summed.to(dtype)
+                    _compare(out_x, summed, used, where)
+                captured += 1
+                if captured % 2 == 0:
+                    kept.append((graph, x, y, out_x, out_again, out_y, config, used))
+                del graph, x, y, out_x, out_again, out_y
+
+        for graph, x, y, out_x, out_again, out_y, config, used in kept:
+            x.normal_()
+            y.normal_()
+            graph.replay()
+            torch.accelerator.synchronize()
+            where = (tuple(x.shape), used, "replayed after every capture")
+            _check_state(comm, group, where)
+            want_x = comm.all_reduce(x, config=config)
+            want_y = comm.all_reduce(y, config=config)
+            assert torch.equal(out_x, want_x), where
+            assert torch.equal(out_again, want_x), where
+            assert torch.equal(out_y, want_y), where
+
+    _on_ranks(monkeypatch, tp_size, quantization, body)
+
+
+@pytest.mark.parametrize("tp_size", TP_SIZES)
+def test_hip_custom_communicator_boundedness(monkeypatch, tp_size):
+    """What the communicator holds is bounded by the graphs that are live,
+    however many it has captured. The resource: the input tables' slots
+    (InputTables), a slot a captured zero-copy launch, which the graph that
+    captured it owns until it is freed. Opened with 8 slots; a graph here takes
+    3 (a simple_pull exact two-shot, three times).
+
+    The cycle, run far past the limit: 20 graphs, each captured, replayed to
+    the sum and freed, 60 launches through 8 slots. A slot that leaked would
+    stop it at the third graph with tables_full.
+    The limit itself: two live graphs hold 6 slots, so a third is refused,
+    tables_full, and the communicator still serves; with the two freed, a
+    graph captures and replays again.
+    The fault (2026-12-09): a slot was never given back, so a process that
+    captured many graphs (a bench of candidates) ran out at 2^18."""
+    slots, launches = 8, 3
+
+    def body(comm, group, device, rank):
+        world = comm.arguments.world
+        dtype = torch.bfloat16
+        rows = 136
+        config = comm.kernel_config(
+            "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, "exact"
+        )
+        assert config is not None
+        seed = 0
+
+        def captured():
+            x = torch.empty((rows, HIDDEN), dtype=dtype, device=device)
+            graph = torch.cuda.CUDAGraph()
+            with comm.capture(graph), torch.cuda.graph(graph):
+                outs = [comm.all_reduce(x, config=config) for _ in range(launches)]
+            return graph, x, outs
+
+        def replayed(graph, x, outs, where):
+            nonlocal seed
+            seed += 1
+            xs = [
+                torch.randn(
+                    (rows, HIDDEN),
+                    generator=torch.Generator(device=device).manual_seed(
+                        seed * world + r
+                    ),
+                    device=device,
+                ).to(dtype)
+                for r in range(world)
+            ]
+            x.copy_(xs[rank])
+            graph.replay()
+            torch.accelerator.synchronize()
+            _check_state(comm, group, where)
+            summed = torch.stack([t.float() for t in xs]).sum(0).to(dtype)
+            for out in outs:
+                _compare(out, summed, config, where)
+
+        comm.all_reduce(
+            torch.empty((rows, HIDDEN), dtype=dtype, device=device).normal_(),
+            config=config,
+        )
+        for turn in range(20):
+            graph, x, outs = captured()
+            replayed(graph, x, outs, ("the cycle", turn))
+            del graph, x, outs
+
+        kept = [captured(), captured()]
+        assert len(kept) * launches <= slots < (len(kept) + 1) * launches
+        with pytest.raises(RuntimeError, match="^tables_full"):
+            captured()
+        for graph, x, outs in kept:
+            replayed(graph, x, outs, "live at the limit")
+        del kept, graph, x, outs
+        graph, x, outs = captured()
+        replayed(graph, x, outs, "after the limit")
+
+    _on_ranks(monkeypatch, tp_size, "exact", body, input_table_slots=slots)
+
+
+@pytest.mark.parametrize("tp_size", TP_SIZES)
+@pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization):
     """Outputs must not depend on what their memory held before."""
 
@@ -577,80 +821,77 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                 qk_weight = torch.empty(cols, dtype=dtype, device=device)
                 qk_weight.normal_(mean=0.0, std=0.1, generator=g)
 
-                for variant, op, algorithms in [
-                    ("all_reduce", "all_reduce", AllReduceConfig.algorithms),
+                for variant, op, config_type in [
+                    ("all_reduce", "all_reduce", AllReduceConfig),
                     (
                         "rms_norm",
                         "all_reduce_add_rms_norm",
-                        AllReduceAddRmsNormConfig.algorithms,
+                        AllReduceAddRmsNormConfig,
                     ),
                     (
                         "add_rms_norm",
                         "all_reduce_add_rms_norm",
-                        AllReduceAddRmsNormConfig.algorithms,
+                        AllReduceAddRmsNormConfig,
                     ),
                     (
                         "attn_res",
                         "all_reduce_add_attn_res_rms_norm",
-                        AllReduceAddAttnResRmsNormConfig.algorithms,
+                        AllReduceAddAttnResRmsNormConfig,
                     ),
                     (
                         "attn_res_block_write",
                         "all_reduce_add_attn_res_rms_norm",
-                        AllReduceAddAttnResRmsNormConfig.algorithms,
+                        AllReduceAddAttnResRmsNormConfig,
                     ),
                 ]:
                     q = comm.arguments.quantization
                     forced = [
-                        comm.kernel_config(op, a, rows, cols, q) for a in algorithms
+                        comm.kernel_config(op, a, p, rows, cols, q)
+                        for a in config_type.algorithms
+                        for p in get_args(Protocol)
                     ]
                     for config in [None, *(c for c in forced if c is not None)]:
                         answers = []
                         for fill in [float("nan"), 1e4]:
                             poison = [torch.full_like(x, fill) for _ in range(4)]
                             del poison
-                            try:
-                                if variant == "all_reduce":
-                                    got = [comm.all_reduce(x, config=config)]
-                                elif variant == "rms_norm":
-                                    got = [
-                                        comm.all_reduce_add_rms_norm(
-                                            x, weight, EPS, config=config
-                                        )
-                                    ]
-                                elif variant == "add_rms_norm":
-                                    got = list(
-                                        comm.all_reduce_add_rms_norm(
-                                            x,
-                                            weight,
-                                            EPS,
-                                            residual=residual,
-                                            config=config,
-                                        )
+                            if variant == "all_reduce":
+                                got = [comm.all_reduce(x, config=config)]
+                            elif variant == "rms_norm":
+                                got = [
+                                    comm.all_reduce_add_rms_norm(
+                                        x, weight, EPS, config=config
                                     )
-                                else:
-                                    with_prefix = variant == "attn_res"
-                                    written = blocks.clone()
-                                    got = [
+                                ]
+                            elif variant == "add_rms_norm":
+                                got = list(
+                                    comm.all_reduce_add_rms_norm(
+                                        x,
+                                        weight,
+                                        EPS,
+                                        residual=residual,
+                                        config=config,
+                                    )
+                                )
+                            else:
+                                with_prefix = variant == "attn_res"
+                                written = blocks.clone()
+                                got = [
+                                    written,
+                                    *comm.all_reduce_add_attn_res_rms_norm(
+                                        x,
+                                        prefix if with_prefix else None,
                                         written,
-                                        *comm.all_reduce_add_attn_res_rms_norm(
-                                            x,
-                                            prefix if with_prefix else None,
-                                            written,
-                                            weight,
-                                            qk_weight,
-                                            weight,
-                                            NUM_BLOCKS,
-                                            -1 if with_prefix else NUM_BLOCKS,
-                                            ATTN_RES_EPS,
-                                            EPS,
-                                            config=config,
-                                        ),
-                                    ]
-                            except RuntimeError as e:
-                                if not str(e).startswith(REFUSED_AT_SIZE):
-                                    raise
-                                break
+                                        weight,
+                                        qk_weight,
+                                        weight,
+                                        NUM_BLOCKS,
+                                        -1 if with_prefix else NUM_BLOCKS,
+                                        ATTN_RES_EPS,
+                                        EPS,
+                                        config=config,
+                                    ),
+                                ]
                             answers.append([t.clone() for t in got])
                         torch.accelerator.synchronize()
                         where = (variant, config, rows, cols)
@@ -682,6 +923,16 @@ def test_hip_custom_communicator_refusal(monkeypatch):
             assert torch.equal(comm.all_reduce(x), want)
 
         x = torch.ones(4, HIDDEN, dtype=torch.bfloat16, device=device)
+        # A block of 8 rows of threads at world 2: the rows share the peers
+        # evenly, so the host refuses rows that do not divide the world.
+        rows_of_threads = next(
+            c
+            for c in comm.state.tuned_table.configs
+            if c.kernel == "all_reduce" and c.block_y == 8 and c.quantization == "exact"
+        )
+        with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
+            comm.all_reduce(x, config=rows_of_threads)
+
         want = x.clone()
         dist.all_reduce(want, group=group.device_group)
         graph = torch.cuda.CUDAGraph()
