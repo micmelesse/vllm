@@ -49,14 +49,25 @@ DINLINE uint32_t lamport_step(LamportBuffers& protocol_buffers) {
     __syncthreads();
     protocol_buffers.step = held;
   }
+  // A step is never kStepNotRead, and the compiler is told: a later leaf's
+  // read above is then no code. Left in, its load made the compiler wait for
+  // every memory operation before the leaf's first poll, the sends before
+  // it among them: 2,360 cycles a SIMD thread.
+  __builtin_assume(protocol_buffers.step != kStepNotRead);
   return protocol_buffers.step;
+}
+
+// The step a leaf leaves the next.
+DINLINE void lamport_step_set(LamportBuffers& protocol_buffers, uint32_t step) {
+  __builtin_assume(step != kStepNotRead);
+  protocol_buffers.step = step;
 }
 
 // The step a kernel's last leaf leaves the block: kept in the buffers, and
 // written to every slot of the block by its first threads, a lane a slot.
 DINLINE void lamport_step_store(LamportBuffers& protocol_buffers,
                                 uint32_t step) {
-  protocol_buffers.step = step;
+  lamport_step_set(protocol_buffers, step);
   if (threadIdx.y == 0 && threadIdx.x < static_cast<uint32_t>(kStepWaves))
     *(protocol_buffers.steps.ptr +
       int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +

@@ -1494,7 +1494,7 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   // The step advanced a tile (CONNECTION: the block's next tile starts from
   // this one's): this wave's slot, and wave 0 the slots of the waves the block
   // does not have (a lane each: no wave reads them in this launch).
-  protocol_buffers.step = flags[0];
+  common::lamport_step_set(protocol_buffers, flags[0]);
 
   // Summed in float, in rank order, rounded once.
   DTYPE sum[kRows][kPacks][kPackElems];
@@ -1553,15 +1553,9 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
         uint32_t to = static_cast<uint32_t>(row) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(to));
-        // A plain store to a peer, not a non-temporal one: 0.35 to 0.5 us a
-        // call. This rank's own inbox is polled with non-temporal loads, so
-        // its own part goes there with a non-temporal store: a plain one
-        // would sit in the cache the load goes around.
-        if (r == protocol_buffers.rank)
-          __builtin_nontemporal_store(
-              w, (__attribute__((address_space(1))) W*)(slot + to));
-        else
-          *(__attribute__((address_space(1))) W*)(slot + to) = w;
+        // A plain store, not a non-temporal one: 0.35 to 0.5 us a call. (This
+        // rank's own part with a non-temporal one measured slower.)
+        *(__attribute__((address_space(1))) W*)(slot + to) = w;
       }
     }
   }
