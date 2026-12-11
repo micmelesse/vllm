@@ -1412,6 +1412,17 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   // in AITER's kernels. Every limit measured cost 0.15 to 0.35 us a call.
   W got[kRanks][kRows][kPacks];
   bool empty[kRanks][kRows][kPacks];
+  // This rank's own packs, from the leaf before (common::lamport_own): they
+  // cross no inbox, so the row that has them polls for nothing of its own.
+#pragma unroll
+  for (int c = 0; c < kRanks; ++c)
+    if (writer + c == protocol_buffers.rank)
+#pragma unroll
+      for (int i = 0; i < kRows; ++i)
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+          got[c][i][p] = common::lamport_own<BLOCK_X, kPacks,
+                                             W>()[(tid % BLOCK_X) * kPacks + p];
   for (;;) {
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
@@ -1419,6 +1430,8 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
       for (int i = 0; i < kRows; ++i)
 #pragma unroll
         for (int p = 0; p < kPacks; ++p) {
+          // This rank's own pack is not in the inbox.
+          if (writer + c == protocol_buffers.rank) continue;
           uint32_t a = static_cast<uint32_t>(c) * slot_bytes + at[i][p];
           asm volatile("" : "+v"(a));
           got[c][i][p] = __builtin_nontemporal_load(
@@ -1472,7 +1485,7 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p)
-        if (waits[i][p])
+        if (waits[i][p] && writer + c != protocol_buffers.rank)
           __builtin_nontemporal_store(
               cleared,
               (__attribute__((address_space(1)))
@@ -1555,7 +1568,13 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
         asm volatile("" : "+v"(to));
         // A plain store, not a non-temporal one: 0.35 to 0.5 us a call. (This
         // rank's own part with a non-temporal one measured slower.)
-        *(__attribute__((address_space(1))) W*)(slot + to) = w;
+        // This rank's own pack crosses no inbox: the next leaf's same thread
+        // takes it from shared memory (common::lamport_own).
+        if (r == protocol_buffers.rank)
+          common::lamport_own<BLOCK_X, kPacks, W>()[(tid % BLOCK_X) * kPacks +
+                                                    p] = w;
+        else
+          *(__attribute__((address_space(1))) W*)(slot + to) = w;
       }
     }
   }

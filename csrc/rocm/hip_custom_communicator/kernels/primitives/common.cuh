@@ -34,6 +34,18 @@ using namespace constants;
   __builtin_amdgcn_endpgm();
 }
 
+// A RANK'S OWN PACKS, FROM A LEAF TO THE NEXT: a block's shared memory, a
+// place a thread and pack. A sending leaf puts there what it would send to
+// its own rank, and the same thread of the receiving leaf after it takes it:
+// no inbox, no poll and no re-arm for a rank's own part, as AITER's kernels.
+// Through its own inbox the arm's two-shot measured 0.57 us a call slower at
+// 8 tokens and 0.17 at 30.
+template <int BLOCK_X, int PACKS, typename W>
+DINLINE W* lamport_own() {
+  __shared__ W own[BLOCK_X * PACKS];
+  return own;
+}
+
 // LAMPORT'S STEP OF A BLOCK (STEPS), once a launch: the block's first thread
 // reads it and every thread takes it from shared memory; the leaves after the
 // first have it in the buffers. A step read by every SIMD thread at system

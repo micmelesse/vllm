@@ -604,6 +604,17 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   // in AITER's kernels. Every limit measured cost 0.15 to 0.35 us a call.
   W got[kRanks][kRows][kPacks];
   bool empty[kRanks][kRows][kPacks];
+  // This rank's own packs, from the leaf before (common::lamport_own): they
+  // cross no inbox, so the row that has them polls for nothing of its own.
+#pragma unroll
+  for (int c = 0; c < kRanks; ++c)
+    if (writer + c == protocol_buffers.rank)
+#pragma unroll
+      for (int i = 0; i < kRows; ++i)
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+          got[c][i][p] = common::lamport_own<BLOCK_X, kPacks,
+                                             W>()[(tid % BLOCK_X) * kPacks + p];
   for (;;) {
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
@@ -611,6 +622,8 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       for (int i = 0; i < kRows; ++i)
 #pragma unroll
         for (int p = 0; p < kPacks; ++p) {
+          // This rank's own pack is not in the inbox.
+          if (writer + c == protocol_buffers.rank) continue;
           uint32_t a = static_cast<uint32_t>(c) * slot_bytes + at[i][p];
           asm volatile("" : "+v"(a));
           got[c][i][p] = __builtin_nontemporal_load(
@@ -664,7 +677,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
     for (int i = 0; i < kRows; ++i)
 #pragma unroll
       for (int p = 0; p < kPacks; ++p)
-        if (waits[i][p])
+        if (waits[i][p] && writer + c != protocol_buffers.rank)
           __builtin_nontemporal_store(
               cleared,
               (__attribute__((address_space(1)))

@@ -377,7 +377,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         asm volatile("" : "+v"(at));
         // A plain store, not a non-temporal one: 0.35 to 0.5 us a call. (This
         // rank's own part with a non-temporal one measured slower.)
-        *(__attribute__((address_space(1))) W*)(slot + at) = w;
+        // This rank's own pack crosses no inbox: the next leaf's same thread
+        // takes it from shared memory (common::lamport_own).
+        if (r == protocol_buffers.rank)
+          common::lamport_own<BLOCK_X, kPacks, W>()[(tid % BLOCK_X) * kPacks +
+                                                    p] = w;
+        else
+          *(__attribute__((address_space(1))) W*)(slot + at) = w;
       }
     }
   }
