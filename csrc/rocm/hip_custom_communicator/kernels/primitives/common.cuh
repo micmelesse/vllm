@@ -34,20 +34,6 @@ using namespace constants;
   __builtin_amdgcn_endpgm();
 }
 
-// A LOAD WAITED FOR WHERE IT IS ISSUED: the value is used here, so the
-// compiler waits for it here. A send stores under a branch of the lanes the
-// tile has; with the load first used inside that branch, the path around it
-// still had the load outstanding, and the compiler then waited for every
-// memory operation before the next write of the load's register: the recv's
-// first poll was issued only after the sends had completed (2,360 cycles a
-// SIMD thread at 8 tokens, 4,100 at 60).
-template <typename RAW>
-DINLINE void lamport_loaded(const RAW& raw) {
-  uint32_t first;
-  __builtin_memcpy(&first, &raw, sizeof(first));
-  asm volatile("" : : "v"(first));
-}
-
 // LAMPORT'S STEP OF A BLOCK (STEPS), once a launch: the block's first thread
 // reads it and every thread takes it from shared memory; the leaves after the
 // first have it in the buffers. A step read by every SIMD thread at system
