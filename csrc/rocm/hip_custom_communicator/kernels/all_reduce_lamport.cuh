@@ -14,8 +14,11 @@
 //   SIMD thread  64 threads.
 //   thread       PACKS positions, one after another, as one value.
 // ACCESS is how the inboxes are written and read: 0 non-temporal stores and
-// loads (AITER's), 1 plain stores, 2 plain loads, 3 both plain. (The launch
-// bound was a knob and changed nothing; it is 1.)
+// loads (AITER's), 1 plain stores, 2 plain loads, 3 both plain. Measured:
+// plain stores are 0.35 to 0.5 us a call faster at every token count; with
+// plain loads the bench stopped at its first point (a poll that never sees
+// its pack), so the host launches 0 and 1 alone. (The launch bound was a
+// knob and changed nothing; it is 1.)
 //
 // THE PROTOCOL, its own, not the leaves': a bank a round (the block's first
 // step slot modulo the banks, read by thread 0 and shared through shared

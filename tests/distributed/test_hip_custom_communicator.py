@@ -242,6 +242,66 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
     _on_ranks(monkeypatch, tp_size, quantization, body)
 
 
+def test_all_reduce_lamport_arm_correctness(monkeypatch):
+    # A TIMING ARM's check (kernels/all_reduce_lamport.cuh): both kernels, with
+    # non-temporal and with plain stores, at token counts of the operational
+    # profile, each launched more times than there are banks. The answer is
+    # every rank's input summed in fp32 in rank order and rounded once: equal
+    # bits, for whole numbers and for values whose sum rounds.
+    def body(comm, group, device, rank):
+        world = comm.arguments.world
+        for rows in [4, 5, 8, 16, 30, 60]:
+            total = rows * HIDDEN // 8
+            for kind in ["whole", "normal"]:
+                xs = []
+                for r in range(world):
+                    g = torch.Generator(device=device).manual_seed(1000 * rows + r)
+                    if kind == "whole":
+                        v = torch.randint(
+                            -8, 8, (rows, HIDDEN), generator=g, device=device
+                        )
+                    else:
+                        v = torch.randn((rows, HIDDEN), generator=g, device=device)
+                    xs.append(v.to(torch.bfloat16))
+                want = xs[0].float()
+                for v in xs[1:]:
+                    want = want + v.float()
+                want = want.to(torch.bfloat16)
+                x = xs[rank]
+                for algorithm in ["one_shot", "two_shot"]:
+                    positions = total if algorithm == "one_shot" else total // world
+                    for access in [0, 1]:
+                        config = AllReduceConfig(
+                            algorithm=algorithm,
+                            protocol="lamport",
+                            grid_x=-(-positions // 64),
+                            grid_y=1,
+                            grid_z=1,
+                            block_x=64,
+                            block_y=8,
+                            block_z=1,
+                            waves_per_eu=access + 1,
+                            tile_m=2,
+                            tile_n=512,
+                            quantization="exact",
+                            pack_bytes=16,
+                            chunk_size=0,
+                        )
+                        for launch in range(7):
+                            got = comm.all_reduce(x, config=config)
+                            torch.accelerator.synchronize()
+                            assert torch.equal(got, want), (
+                                rows,
+                                kind,
+                                algorithm,
+                                access,
+                                launch,
+                                (got != want).sum().item(),
+                            )
+
+    _on_ranks(monkeypatch, 8, "exact", body)
+
+
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization):
