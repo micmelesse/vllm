@@ -124,20 +124,24 @@ inline std::optional<LamportBuffers> layout_lamport_buffers(
       blocks > m.lamport_blocks)
     return std::nullopt;
   const int64_t row = m.unfenced_slot_bytes / e;
-  return LamportBuffers{
-      s.rank,
-      {m.lamport_ptr_array, s.world, kLamportBanks * m.lamport_blocks * row,
-       row, int64_t{1}, s.world,
-       static_cast<int>(kLamportBanks * m.lamport_blocks),
-       static_cast<int>(row)},
-      {s.steps +
-           static_cast<int>(Protocol::lamport) * s.step_blocks * kStepWaves,
-       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
-       kStepWaves},
-      {s.status_device, int64_t{1}, kStatusFields},
-      s.timeout_ticks,
-      // The block's step: none until the launch's first leaf reads it.
-      kStepNotRead};
+  LamportBuffers buffers{};
+  buffers.rank = s.rank;
+  for (int r = 0; r < s.world; ++r)
+    buffers.inbox.ptrs[r] = m.lamport_inboxes[r];
+  buffers.inbox.own = m.lamport_inboxes[s.rank];
+  buffers.inbox.stride_slot = kLamportBanks * m.lamport_blocks * row;
+  buffers.inbox.stride_m = row;
+  buffers.inbox.stride_n = 1;
+  buffers.inbox.size_slot = s.world;
+  buffers.inbox.size_m = static_cast<int>(kLamportBanks * m.lamport_blocks);
+  buffers.inbox.size_n = static_cast<int>(row);
+  buffers.steps = {s.steps + static_cast<int>(Protocol::lamport) *
+                                 s.step_blocks * kStepWaves,
+                   int64_t{kStepWaves}, int64_t{1},
+                   static_cast<int>(s.step_blocks), kStepWaves};
+  // The block's step: none until the launch's first leaf reads it.
+  buffers.step = kStepNotRead;
+  return buffers;
 }
 
 // simple_push's: fixed regions (REGIONS), a block's own in each of

@@ -178,6 +178,9 @@ struct SymmetricMemory {
   uint32_t* const* simple_pull_counters_ptr_array = nullptr;
   char* const* unfenced_ptr_array = nullptr;
   char* const* lamport_ptr_array = nullptr;
+  // Every rank's Lamport inbox, on the host as well: a launch's buffers carry
+  // the addresses by value (LamportBuffers).
+  char* lamport_inboxes[kernels::primitives::types::kMaxWorld] = {};
   char* const* simple_push_inbox_ptr_array = nullptr;
   char* const* simple_pull_inbox_ptr_array = nullptr;
 

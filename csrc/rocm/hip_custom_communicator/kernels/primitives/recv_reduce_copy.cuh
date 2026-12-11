@@ -542,16 +542,8 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
-  uint32_t* const block_steps =
-      protocol_buffers.steps.ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
-  uint32_t* const step_at =
-      block_steps + int64_t{wave} * protocol_buffers.steps.stride_wave;
-  // Read once a launch: the leaves after the first have it in the buffers.
-  if (protocol_buffers.step == kStepNotRead)
-    protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                                   __MEMORY_SCOPE_SYSTEM);
-  const uint32_t last = protocol_buffers.step;
+  (void)wave;
+  const uint32_t last = common::lamport_step(protocol_buffers);
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
@@ -575,12 +567,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
   const int self = protocol_buffers.rank;
-  const void* const inbox =
-      __builtin_constant_p(protocol_buffers.inbox.ptr_array_size) &&
-              protocol_buffers.inbox.ptr_array_size == 1
-          ? protocol_buffers.inbox.ptr_array[0]
-          : ((InboxTable)protocol_buffers.inbox
-                 .ptr_array)[__builtin_amdgcn_readfirstlane(self)];
+  const void* const inbox = protocol_buffers.inbox.own;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot;
   const int inbox_m = protocol_buffers.inbox.size_m;
   char* const from = const_cast<char*>(reinterpret_cast<const char*>(inbox)) +
@@ -702,15 +689,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   // does not have (a lane each: no wave reads them in this launch).
   const uint32_t advanced = flags[0];
   protocol_buffers.step = advanced;
-  __scoped_atomic_store_n(step_at, advanced, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
-  if constexpr (kWaves < kStepWaves) {
-    const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
-    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
-      __scoped_atomic_store_n(
-          block_steps + int64_t{lane} * protocol_buffers.steps.stride_wave,
-          advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  common::lamport_step_store(protocol_buffers, advanced);
 
   // Summed in float, in rank order, rounded once, and stored.
   DTYPE sum[kRows][kPacks][kPackElems];

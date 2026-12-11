@@ -326,15 +326,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
-  uint32_t* const step_at =
-      protocol_buffers.steps.ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
-      int64_t{wave} * protocol_buffers.steps.stride_wave;
-  // Read once a launch: the leaves after the first have it in the buffers.
-  if (protocol_buffers.step == kStepNotRead)
-    protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                                   __MEMORY_SCOPE_SYSTEM);
-  const uint32_t last = protocol_buffers.step;
+  (void)wave;
+  const uint32_t last = common::lamport_step(protocol_buffers);
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
@@ -360,9 +353,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         continue;
     // One peer for the wave: its memory's address is scalar.
     const int owner = __builtin_amdgcn_readfirstlane(r);
-    char* const slot = ((InboxTable)protocol_buffers.inbox
-                            .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
-                       slot_bytes;
+    char* const slot = protocol_buffers.inbox.ptrs[r] + slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
       const int row_in =

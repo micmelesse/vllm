@@ -693,16 +693,8 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       (static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
-  uint32_t* const block_steps =
-      protocol_buffers.steps.ptr +
-      int64_t{blockIdx.x} * protocol_buffers.steps.stride_block;
-  uint32_t* const step_at =
-      block_steps + int64_t{wave} * protocol_buffers.steps.stride_wave;
-  // Read once a launch: the leaves after the first have it in the buffers.
-  if (protocol_buffers.step == kStepNotRead)
-    protocol_buffers.step = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                                   __MEMORY_SCOPE_SYSTEM);
-  const uint32_t last = protocol_buffers.step;
+  (void)wave;
+  const uint32_t last = common::lamport_step(protocol_buffers);
   const int tid = static_cast<int>(threadIdx.x);
   const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
   const int clip_m = offs_m + rows;
@@ -726,12 +718,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
   const int self = protocol_buffers.rank;
-  const void* const inbox =
-      __builtin_constant_p(protocol_buffers.inbox.ptr_array_size) &&
-              protocol_buffers.inbox.ptr_array_size == 1
-          ? protocol_buffers.inbox.ptr_array[0]
-          : ((InboxTable)protocol_buffers.inbox
-                 .ptr_array)[__builtin_amdgcn_readfirstlane(self)];
+  const void* const inbox = protocol_buffers.inbox.own;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot;
   const int inbox_m = protocol_buffers.inbox.size_m;
   char* const from = const_cast<char*>(reinterpret_cast<const char*>(inbox)) +
@@ -834,45 +821,26 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
               cleared,
               (__attribute__((address_space(1)))
                W*)(from + static_cast<uint32_t>(c) * slot_bytes + at[i][p]));
-  if constexpr (BLOCK_Y > 1) {
-    __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
-#pragma unroll
-    for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
-                       sizeof(into[c]));
-    __syncthreads();
-#pragma unroll
-    for (int c = 0; c < WORLD; ++c)
-      __builtin_memcpy(copies[c], exchanged[c][tid], sizeof(copies[c]));
-    // Read before any row writes the next phase's.
-    __syncthreads();
-  }
+  // Rows of threads: each row has its writers' sums and writes those parts.
+  // A copy needs no other row's, so nothing is exchanged and no row waits.
 
   // The step advanced a tile (CONNECTION: the block's next tile starts from
   // this one's): this wave's slot, and wave 0 the slots of the waves the block
   // does not have (a lane each: no wave reads them in this launch).
   const uint32_t advanced = flags[0];
   protocol_buffers.step = advanced;
-  __scoped_atomic_store_n(step_at, advanced, __ATOMIC_RELAXED,
-                          __MEMORY_SCOPE_SYSTEM);
-  if constexpr (kWaves < kStepWaves) {
-    const int lane = static_cast<int>(threadIdx.x) % WAVE_SIZE;
-    if (wave == 0 && lane >= kWaves && lane < kStepWaves)
-      __scoped_atomic_store_n(
-          block_steps + int64_t{lane} * protocol_buffers.steps.stride_wave,
-          advanced, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  }
+  common::lamport_step_store(protocol_buffers, advanced);
 
-  // Rank c's sum is part c of the range: this thread's packs of it, written
-  // where the part lies in the tensor, row-major; a pack past the part or the
-  // range's end is not written.
+  // Writer c's sum is that rank's part of the range: this thread's packs of it,
+  // written where the part lies in the tensor, row-major; a pack past the part
+  // or the range's end is not written.
 #pragma unroll
-  for (int c = 0; c < WORLD; ++c)
+  for (int c = 0; c < kRanks; ++c)
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int in_part = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
-      const int n = c * (slice / kPackElems) + in_part;
+      const int n = (writer + c) * (slice / kPackElems) + in_part;
       if (in_part >= cols / kPackElems || n >= count / kPackElems) continue;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       DTYPE* to = output_ptr + e * output_stride_n;
@@ -882,7 +850,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
              (e - row * size_n) * output_stride_n;
       }
       Raw raw;
-      __builtin_memcpy(&raw, copies[c][0][p], sizeof(raw));
+      __builtin_memcpy(&raw, into[c][0][p], sizeof(raw));
       *(__attribute__((address_space(1))) Raw*)(to) = raw;
     }
 }
