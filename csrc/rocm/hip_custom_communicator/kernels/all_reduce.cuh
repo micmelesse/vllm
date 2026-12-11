@@ -166,11 +166,13 @@ DINLINE void two_shot_lamport_peer_a_row(
            buffers.inbox.ptr_array)[__builtin_amdgcn_readfirstlane(peer)] +
       int64_t{self} * buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
   auto uniform = [](uint64_t v) {
-    const uint64_t lo =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
-    const uint64_t hi =
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
-    return reinterpret_cast<char*>(hi << 32 | lo);
+    uint32_t half[2];
+    __builtin_memcpy(half, &v, sizeof(half));
+    half[0] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(half[0]));
+    half[1] = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(half[1]));
+    char* at;
+    __builtin_memcpy(&at, half, sizeof(at));
+    return at;
   };
   char* const self_inbox =
       kTableByVector
