@@ -1365,10 +1365,6 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
   }
 
   // This rank's inbox, its address scalar, at the slots of this row's writers.
-  const int y =
-      BLOCK_Y == 1
-          ? 0
-          : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int writer =
       common::lamport_row_group<WORLD, BLOCK_Y>(protocol_buffers.rank) * kRanks;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
