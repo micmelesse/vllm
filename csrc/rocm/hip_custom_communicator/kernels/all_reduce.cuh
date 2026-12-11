@@ -80,8 +80,9 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 // count, from the grid). 1 to 4 the tensor cut once into WORLD parts and a
 // thread's pack its block's and lane's place in each, no grid read, no
 // division by it and no stride test (the launch's blocks must cover a part,
-// of a contiguous tensor): 1 and 4 that alone; 2 the step stored by the row's
-// first lane alone; 3 as 2 and the step loaded by it alone.
+// of a contiguous tensor): 1 and 4 that alone; 2 the two inbox addresses read
+// from their table by vector loads issued with the input's, so one wait
+// covers all; 3 as 2 with the step a plain load.
 template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int WAVE_SIZE,
           int VARIANT>
 DINLINE void two_shot_lamport_peer_a_row(
@@ -100,8 +101,8 @@ DINLINE void two_shot_lamport_peer_a_row(
   const int self = buffers.rank;
   constexpr bool kWhole = VARIANT >= 1;
   constexpr bool kStrided = VARIANT < 1;
-  constexpr bool kOneStores = VARIANT == 2 || VARIANT == 3;
-  constexpr bool kOneLoads = VARIANT == 3;
+  constexpr bool kTableByVector = VARIANT == 2 || VARIANT == 3;
+  constexpr bool kPlainStepLoad = VARIANT == 3;
   const int peer = y;
   const int lane = static_cast<int>(threadIdx.x);
   const int packs = count / kPackElems;
@@ -118,14 +119,19 @@ DINLINE void two_shot_lamport_peer_a_row(
   const bool in_peer = pos < reach && n_peer < packs;
   const bool in_self = pos < reach && n_self < packs;
 
-  char* const self_inbox_early =
-      ((InboxTable)
-           buffers.inbox.ptr_array)[__builtin_amdgcn_readfirstlane(self)] +
-      int64_t{peer} * buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
-  char* const peer_inbox_early =
-      ((InboxTable)
-           buffers.inbox.ptr_array)[__builtin_amdgcn_readfirstlane(peer)] +
-      int64_t{self} * buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
+  // An entry of the inbox table by a vector load: in flight with the input.
+  auto entry = [&](int r) {
+    uint32_t off = static_cast<uint32_t>(r) * uint32_t{sizeof(char*)};
+    asm volatile("" : "+v"(off));
+    return *(const __attribute__((address_space(1)))
+             uint64_t*)(reinterpret_cast<const char*>(buffers.inbox.ptr_array) +
+                        off);
+  };
+  uint64_t self_entry = 0, peer_entry = 0;
+  if constexpr (kTableByVector) {
+    self_entry = entry(self);
+    peer_entry = entry(peer);
+  }
   // The input's pack of the peer's part, and the row's step: asked for
   // together, before any store.
   const int pack = n_peer < packs ? n_peer : packs - 1;
@@ -140,10 +146,11 @@ DINLINE void two_shot_lamport_peer_a_row(
       buffers.steps.ptr + int64_t{blockIdx.x} * buffers.steps.stride_block;
   uint32_t* const step_at =
       block_steps + int64_t{y} * buffers.steps.stride_wave;
-  uint32_t step_read = 0;
-  if (!kOneLoads || lane == 0)
-    step_read = __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
-                                       __MEMORY_SCOPE_SYSTEM);
+  const uint32_t step_read =
+      kPlainStepLoad
+          ? *(const __attribute__((address_space(1))) uint32_t*)(step_at)
+          : __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED,
+                                   __MEMORY_SCOPE_SYSTEM);
   const uint32_t last = __builtin_amdgcn_readfirstlane(step_read);
   const uint32_t first = last == kLastStep ? 3u : last + 1u;
   const uint32_t second = first == kLastStep ? 3u : first + 1u;
@@ -158,10 +165,23 @@ DINLINE void two_shot_lamport_peer_a_row(
       ((InboxTable)
            buffers.inbox.ptr_array)[__builtin_amdgcn_readfirstlane(peer)] +
       int64_t{self} * buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
-  char* const self_inbox = self_inbox_late;
-  char* const peer_inbox = peer_inbox_late;
-  (void)self_inbox_early;
-  (void)peer_inbox_early;
+  auto uniform = [](uint64_t v) {
+    const uint64_t lo =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
+    const uint64_t hi =
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
+    return reinterpret_cast<char*>(hi << 32 | lo);
+  };
+  char* const self_inbox =
+      kTableByVector
+          ? uniform(self_entry) + int64_t{peer} * buffers.inbox.stride_slot *
+                                      int64_t{sizeof(DTYPE)}
+          : self_inbox_late;
+  char* const peer_inbox =
+      kTableByVector
+          ? uniform(peer_entry) + int64_t{self} * buffers.inbox.stride_slot *
+                                      int64_t{sizeof(DTYPE)}
+          : peer_inbox_late;
   const uint32_t row_bytes =
       static_cast<uint32_t>(buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
   const uint32_t bank_rows =
@@ -274,9 +294,8 @@ DINLINE void two_shot_lamport_peer_a_row(
 
   // The step advanced two (CONNECTION): this row's slot, and row 0 the slots
   // of the SIMD threads the block does not have.
-  if (!kOneStores || lane == 0)
-    __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
-                            __MEMORY_SCOPE_SYSTEM);
+  __scoped_atomic_store_n(step_at, second, __ATOMIC_RELAXED,
+                          __MEMORY_SCOPE_SYSTEM);
   if (y == 0 && lane >= WORLD && lane < kStepWaves)
     __scoped_atomic_store_n(
         block_steps + int64_t{lane} * buffers.steps.stride_wave, second,
