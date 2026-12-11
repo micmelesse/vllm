@@ -1528,8 +1528,6 @@ DINLINE void lamport(int size_m, int size_n, LamportBuffers& protocol_buffers,
       if (r / (WORLD / BLOCK_Y) !=
           __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
         continue;
-    // One peer for the wave: its memory's address is scalar.
-    const int owner = __builtin_amdgcn_readfirstlane(r);
     char* const slot = protocol_buffers.inbox.ptrs[r] + self_slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {

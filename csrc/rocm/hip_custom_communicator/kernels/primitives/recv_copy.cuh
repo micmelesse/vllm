@@ -717,7 +717,6 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       writer + kRanks > protocol_buffers.inbox.size_slot)
     common::report_error(__FILE__, __LINE__);
-  const int self = protocol_buffers.rank;
   const void* const inbox = protocol_buffers.inbox.own;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot;
   const int inbox_m = protocol_buffers.inbox.size_m;

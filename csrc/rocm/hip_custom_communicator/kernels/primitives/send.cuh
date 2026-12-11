@@ -756,8 +756,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       if (r / (WORLD / BLOCK_Y) !=
           __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y)))
         continue;
-    // One peer for the wave: its memory's address is scalar.
-    const int owner = __builtin_amdgcn_readfirstlane(r);
     char* const slot = protocol_buffers.inbox.ptrs[r] + slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
