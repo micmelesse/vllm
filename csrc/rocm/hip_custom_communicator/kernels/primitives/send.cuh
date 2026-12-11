@@ -649,7 +649,8 @@ template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
-                     LamportBuffers& protocol_buffers, int offset, int count) {
+                     const LamportBuffers& protocol_buffers,
+                     uint32_t& last_step, int offset, int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0, "a row of threads has whole ranks");
   static_assert(BLOCK_X % WAVE_SIZE == 0 && BLOCK_X >= kStepWaves,
@@ -687,18 +688,18 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The block's step (STEPS), read once a launch by the block's first thread
   // and handed to the others through shared memory; the leaves after the
-  // first have it in the buffers.
-  if (protocol_buffers.step == kStepNotRead) {
+  // first have it from the op, in `last_step`. The buffers are only read: a
+  // leaf that wrote them had them kept in memory (3.5 us a call).
+  if (last_step == kStepNotRead) {
     __shared__ uint32_t held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
       held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    protocol_buffers.step = held;
+    last_step = held;
   }
-  __builtin_assume(protocol_buffers.step != kStepNotRead);
-  const uint32_t last = protocol_buffers.step;
+  const uint32_t last = last_step;
   // This tile's step, and its row of each writer's slot: the block's row in
   // the step's bank (CONNECTION, types.cuh).
   const uint32_t step = last == kLastStep ? 3u : last + 1u;
@@ -715,10 +716,9 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // its inbox. This rank's own part is sent nowhere: recv_reduce_send reads
   // it from the input.
 #pragma unroll
-  for (int r = 0; r < WORLD; ++r) {
-    if (r / kRanks != y || r == self) continue;
-    // Rank r's inbox, r a constant here: an address picked by a run-time
-    // rank put the buffers in memory (13 stores and 3.5 us a call).
+  for (int c = 0; c < kRanks; ++c) {
+    const int r = y * kRanks + c;
+    if (r == self) continue;
     char* const inbox = protocol_buffers.inbox.ptrs[r];
     Words* const to =
         reinterpret_cast<Words*>(inbox + int64_t{self} * slot_bytes + in_slot);
@@ -761,11 +761,15 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
           bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
-DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
-                  int64_t input_stride_n, int size_m, int size_n,
-                  ProtocolBuffers& protocol_buffers, int offset, int count) {
+DINLINE void send(
+    const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
+    int size_m, int size_n, ProtocolBuffers& protocol_buffers,
+    // The block's last step, kStepNotRead before a launch's first leaf: a
+    // Lamport leaf reads and advances it; the others leave it.
+    uint32_t& last_step, int offset, int count) {
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
     common::report_error(__FILE__, __LINE__);
+  if constexpr (PROTOCOL != Protocol::lamport) (void)last_step;
   static_assert(!ZERO_COPY || PROTOCOL == Protocol::simple_push ||
                     PROTOCOL == Protocol::simple_pull,
                 "ZERO_COPY is a Simple protocol's");
@@ -777,7 +781,8 @@ DINLINE void send(const DTYPE* input_ptr, int64_t input_stride_m,
   if constexpr (PROTOCOL == Protocol::lamport)
     lamport<QUANTIZE_INT4, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
             PACK_BYTES>(input_ptr, input_stride_m, input_stride_n, size_m,
-                        size_n, protocol_buffers.lamport, offset, count);
+                        size_n, protocol_buffers.lamport, last_step, offset,
+                        count);
   else if constexpr (PROTOCOL == Protocol::simple_push)
     simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
                 CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
