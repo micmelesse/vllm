@@ -31,21 +31,20 @@ enum class Algorithm {
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, int BYTES_PER_THREAD>
 DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                       int64_t input_stride_n, int input_size_m,
                       int input_size_n, DTYPE* output_ptr,
                       int64_t output_stride_m, int64_t output_stride_n,
                       ProtocolBuffers& protocol_buffers, int chunk_size_m) {
-  // THE BRIDGE (docs/plans/configs_from_the_leaves.md, step 3): Lamport's
-  // knob from the flat config's fields, until the host passes it (step 4). A
-  // Lamport build is a wave a peer, exact, 16-byte packs; the other protocols
-  // do not read it.
-  constexpr int kBytesPerThread = TILE_N * int{sizeof(DTYPE)} / BLOCK_X;
+  // Lamport's knob, the bytes a thread moves of a part (the host's, from the
+  // config); the other protocols do not read it. A Lamport build is a wave a
+  // peer, exact, 16-byte packs.
+  constexpr int kBytesPerThread = BYTES_PER_THREAD;
   static_assert(PROTOCOL != Protocol::lamport ||
                     (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
                      BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
-                     kBytesPerThread % 16 == 0),
+                     kBytesPerThread > 0 && kBytesPerThread % 16 == 0),
                 "a Lamport build is a wave a peer of whole packs");
   // THE CHUNKING. A step carries as many elements as the block's inbox slot
   // holds (its rows of kTileN; LL and Lamport: one row), or fewer so that
@@ -99,7 +98,8 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
+          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
+          int BYTES_PER_THREAD>
 DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                       int64_t input_stride_n, int input_size_m,
                       int input_size_n, DTYPE* output_ptr,
@@ -107,15 +107,14 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                       ProtocolBuffers& protocol_buffers,
                       const InputsBuffer& inputs_buffer, int chunk_size_m) {
   static_assert(PROTOCOL != Protocol::ll, "LL has no two-shot");
-  // THE BRIDGE (docs/plans/configs_from_the_leaves.md, step 3): Lamport's
-  // knob from the flat config's fields, until the host passes it (step 4). A
-  // Lamport build is a wave a peer, exact, 16-byte packs; the other protocols
-  // do not read it.
-  constexpr int kBytesPerThread = TILE_N * int{sizeof(DTYPE)} / BLOCK_X;
+  // Lamport's knob, the bytes a thread moves of a part (the host's, from the
+  // config); the other protocols do not read it. A Lamport build is a wave a
+  // peer, exact, 16-byte packs.
+  constexpr int kBytesPerThread = BYTES_PER_THREAD;
   static_assert(PROTOCOL != Protocol::lamport ||
                     (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
                      BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
-                     kBytesPerThread % 16 == 0),
+                     kBytesPerThread > 0 && kBytesPerThread % 16 == 0),
                 "a Lamport build is a wave a peer of whole packs");
 
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
@@ -182,7 +181,7 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
 template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
           typename DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
-          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY, int BYTES_PER_THREAD>
 __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
     all_reduce(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
                int64_t input_stride_n, int input_size_m, int input_size_n,
@@ -197,16 +196,18 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
                 "zero-copy is the two-shot's");
   if constexpr (ALGORITHM == Algorithm::one_shot)
     one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        output_ptr, output_stride_m, output_stride_n, protocol_buffers,
-        chunk_size_m);
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
+             BYTES_PER_THREAD>(input_ptr, input_stride_m, input_stride_n,
+                               input_size_m, input_size_n, output_ptr,
+                               output_stride_m, output_stride_n,
+                               protocol_buffers, chunk_size_m);
   else if constexpr (ALGORITHM == Algorithm::two_shot)
     two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        output_ptr, output_stride_m, output_stride_n, protocol_buffers,
-        inputs_buffer, chunk_size_m);
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY,
+             BYTES_PER_THREAD>(input_ptr, input_stride_m, input_stride_n,
+                               input_size_m, input_size_n, output_ptr,
+                               output_stride_m, output_stride_n,
+                               protocol_buffers, inputs_buffer, chunk_size_m);
 }
 
 // The instances the build compiles, each in its build's own file (builds.py):

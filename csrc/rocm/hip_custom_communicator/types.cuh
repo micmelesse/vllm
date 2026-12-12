@@ -85,6 +85,9 @@ struct Instance {
   int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
   Quantization quantization;
   int pack_bytes;
+  // Lamport's knob, the bytes a thread moves of a part; 0 for the protocols
+  // that do not have it.
+  int bytes_per_thread;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
@@ -99,7 +102,7 @@ template <typename T, typename W>
 using AllReduceKernel =
     decltype(&kernels::all_reduce::all_reduce<
              kernels::all_reduce::Algorithm{}, Protocol{}, false, T, 2, 1, 1,
-             64, 1, 64, 16, 1, false, false, false>);
+             64, 1, 64, 16, 1, false, false, false, 0>);
 template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
     decltype(&kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<

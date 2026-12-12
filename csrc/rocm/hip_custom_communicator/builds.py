@@ -49,7 +49,8 @@ TABLE_NAMES = {
 }
 TEMPLATE_ARGS = {
     "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
-    "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy",
+    "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy "
+    "bytes_per_thread",
     "all_reduce_add_rms_norm": "algorithm protocol residual quantize_int4 T W world "
     "tile_m "
     "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail zero_copy",
@@ -87,6 +88,16 @@ class Build:
     tile_k: int
     quantization: str
     pack_bytes: int
+
+    @property
+    def bytes_per_thread(self) -> int:
+        """Lamport's knob, the bytes a thread moves of a part; 0 for the
+        protocols that do not have it. THE BRIDGE (step 4 of
+        docs/plans/configs_from_the_leaves.md): from the flat config's tile
+        and block, 2-byte elements, until the config has the field (step 5)."""
+        if self.protocol != "lamport":
+            return 0
+        return self.tile_n * 2 // self.block_x
 
     def file_name(self) -> str:
         return (
@@ -133,6 +144,7 @@ class Instance:
             "tail": str(self.tail).lower(),
             "residual": str(self.residual).lower(),
             "zero_copy": str(self.zero_copy).lower(),
+            "bytes_per_thread": str(b.bytes_per_thread),
         }
         args = ", ".join(value[a] for a in TEMPLATE_ARGS[b.kernel].split())
         return f"kernels::{b.kernel}::{b.kernel}<{args}>"
@@ -383,7 +395,8 @@ def emit(generated: list[Generated], out: Path) -> None:
                     f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, "
                     f".tile_k = {b.tile_k}, "
                     f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                    f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
+                    f".pack_bytes = {b.pack_bytes}, "
+                    f".bytes_per_thread = {b.bytes_per_thread}, .world = {i.world}, "
                     f".wave_size = {i.wave_size}, "
                     f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
                     f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "

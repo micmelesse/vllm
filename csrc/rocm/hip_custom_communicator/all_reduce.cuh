@@ -48,11 +48,6 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   const int64_t e = input.element_size();
 
   const int64_t m = input_size_m, n = input_size_n;
-  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
-                  static_cast<unsigned>(grid_z));
-  const dim3 block(static_cast<unsigned>(block_x),
-                   static_cast<unsigned>(block_y),
-                   static_cast<unsigned>(block_z));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
 
   kernels::all_reduce::Algorithm algorithm;
@@ -76,6 +71,33 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   if (quantization_name != "exact" && quantization_name != "int4")
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
+
+  // Lamport's launch, derived from its knob, the bytes a thread moves of a
+  // part: a block is a wave a peer, and the grid covers the tensor with a
+  // part a peer a block. THE BRIDGE (step 4 of
+  // docs/plans/configs_from_the_leaves.md): the knob from the flat config's
+  // tile and block, until the config has the field (step 5).
+  int64_t bytes_per_thread = 0;
+  if (protocol == Protocol::lamport) {
+    if (block_x < 1 || tile_n * e % block_x != 0)
+      return common::error_code(Error::not_built);
+    bytes_per_thread = tile_n * e / block_x;
+    if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0)
+      return common::error_code(Error::not_built);
+    block_x = s.device.wave_size;
+    block_y = s.world;
+    block_z = 1;
+    const int64_t part = s.device.wave_size * bytes_per_thread / e;
+    const int64_t range = algorithm == kernels::all_reduce::Algorithm::two_shot
+                              ? s.world * part
+                              : part;
+    grid_x = (m * n + range - 1) / range;
+  }
+  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
+                  static_cast<unsigned>(grid_z));
+  const dim3 block(static_cast<unsigned>(block_x),
+                   static_cast<unsigned>(block_y),
+                   static_cast<unsigned>(block_z));
 
   if (grid_y != 1 || grid_z != 1 || grid_x < 1 ||
       grid_x > s.symmetric.max_blocks)
@@ -178,9 +200,13 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 
   for (const auto& i : kAllReduceInstances)
     if (i.algorithm == algorithm && i.protocol == protocol &&
-        i.block_x == block_x && i.block_y == block_y && i.block_z == block_z &&
-        i.waves_per_eu == waves_per_eu && i.tile_m == tile_m &&
-        i.tile_n == tile_n &&
+        // Lamport's build is its knob's; the others', their tile and block.
+        (protocol == Protocol::lamport
+             ? i.bytes_per_thread == bytes_per_thread
+             : i.block_x == block_x && i.block_y == block_y &&
+                   i.block_z == block_z && i.tile_m == tile_m &&
+                   i.tile_n == tile_n) &&
+        i.waves_per_eu == waves_per_eu &&
         i.quantization ==
             (int4_config ? Quantization::int4 : Quantization::exact) &&
         i.pack_bytes == pack_bytes && i.world == s.world &&
