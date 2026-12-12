@@ -236,14 +236,14 @@ template <typename T, typename W>
 using AllReduceAddRmsNormKernel =
     decltype(&kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<
              kernels::all_reduce_add_rms_norm::Algorithm{}, Protocol{}, false,
-             false, T, W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false>);
+             false, T, W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false, 0>);
 template <typename T, typename W>
 using AllReduceAddAttnResRmsNormKernel =
     decltype(&kernels::all_reduce_add_attn_res_rms_norm::
                  all_reduce_add_attn_res_rms_norm<
                      kernels::all_reduce_add_attn_res_rms_norm::Algorithm{},
                      Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
-                     false, false>);
+                     false, false, 0>);
 
 // The captured inputs' tables (register_graph): a slot a captured zero-copy
 // launch, every rank's address of that launch's input, which the kernel reads
