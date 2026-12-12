@@ -78,8 +78,9 @@ enum class Error : int {
   block_rows_do_not_divide_world = 44,
 };
 
-// An instance of a fused op's Simple case: its algorithm, protocol,
-// quantization and knobs, and what the host picks it by (builds.py).
+// An instance of the AttnRes op's Simple case (not yet a struct a protocol):
+// its algorithm, protocol, quantization and knobs, and what the host picks it
+// by (builds.py).
 template <typename ALGORITHM>
 struct FusedSimpleInstance {
   ALGORITHM algorithm;
@@ -96,6 +97,33 @@ struct FusedSimpleInstance {
   // an exact two-shot (the plain one's simple_pull, a fused one's first
   // shot), picked for a captured launch, not tuned.
   bool zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm's instances, a struct a protocol: its knobs,
+// and what its host picks an instance by (builds.py writes a table of each).
+
+// The all-reduce with RMSNorm on simple_push. An exact two-shot has a
+// zero-copy twin (ZERO_COPY), picked for a captured launch.
+struct AllReduceAddRmsNormSimplePushInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, tail, residual, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on simple_pull. An exact two-shot has a
+// zero-copy twin (ZERO_COPY), picked for a captured launch.
+struct AllReduceAddRmsNormSimplePullInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, tail, residual, zero_copy;
   void* kernel;
 };
 

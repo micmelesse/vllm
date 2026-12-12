@@ -11,7 +11,8 @@ import torch.distributed as dist
 
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.hip_custom_communicator import (
-    AllReduceAddAttnResRmsNormConfig,
+    AllReduceAddAttnResRmsNormAlgorithm,
+    AllReduceAddRmsNormAlgorithm,
     AllReduceAddRmsNormConfig,
     AllReduceAlgorithm,
     AllReduceConfig,
@@ -230,7 +231,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 assert comm.should_allreduce(x)
 
                 nearest = [
-                    comm.kernel_config(kind, a, rows, HIDDEN, q)
+                    comm.all_reduce_kernel_config(kind, a, rows, HIDDEN, q)
                     for kind in get_args(AllReduceConfig)
                     for a in get_args(AllReduceAlgorithm)
                 ]
@@ -290,11 +291,9 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
 
                     q = comm.arguments.quantization
                     forced = [
-                        comm.fused_kernel_config(
-                            "all_reduce_add_rms_norm", a, p, rows, HIDDEN, q
-                        )
-                        for a in AllReduceAddRmsNormConfig.algorithms
-                        for p in get_args(Protocol)
+                        comm.add_rms_norm_kernel_config(kind, a, rows, HIDDEN, q)
+                        for kind in get_args(AllReduceAddRmsNormConfig)
+                        for a in get_args(AllReduceAddRmsNormAlgorithm)
                     ]
                     for config in [None, *(c for c in forced if c is not None)]:
                         got = comm.all_reduce_add_rms_norm(
@@ -375,10 +374,8 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
 
                 q = comm.arguments.quantization
                 forced = [
-                    comm.fused_kernel_config(
-                        "all_reduce_add_attn_res_rms_norm", a, p, rows, HIDDEN, q
-                    )
-                    for a in AllReduceAddAttnResRmsNormConfig.algorithms
+                    comm.add_attn_res_rms_norm_kernel_config(a, p, rows, HIDDEN, q)
+                    for a in get_args(AllReduceAddAttnResRmsNormAlgorithm)
                     for p in get_args(Protocol)
                 ]
                 for config in [None, *(c for c in forced if c is not None)]:
@@ -664,7 +661,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
         kept = []
         seed = captured = 0
         for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
-            forced = comm.kernel_config(
+            forced = comm.all_reduce_kernel_config(
                 AllReduceSimplePullConfig, "two_shot", rows, HIDDEN, q
             )
             for config in [None, *([forced] if forced is not None else [])]:
@@ -753,7 +750,7 @@ def test_hip_custom_communicator_boundedness(monkeypatch, tp_size):
         world = comm.arguments.world
         dtype = torch.bfloat16
         rows = 136
-        config = comm.kernel_config(
+        config = comm.all_reduce_kernel_config(
             AllReduceSimplePullConfig, "two_shot", rows, HIDDEN, "exact"
         )
         assert config is not None
@@ -835,28 +832,12 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                 qk_weight = torch.empty(cols, dtype=dtype, device=device)
                 qk_weight.normal_(mean=0.0, std=0.1, generator=g)
 
-                for variant, op, config_type in [
-                    ("all_reduce", "all_reduce", AllReduceConfig),
-                    (
-                        "rms_norm",
-                        "all_reduce_add_rms_norm",
-                        AllReduceAddRmsNormConfig,
-                    ),
-                    (
-                        "add_rms_norm",
-                        "all_reduce_add_rms_norm",
-                        AllReduceAddRmsNormConfig,
-                    ),
-                    (
-                        "attn_res",
-                        "all_reduce_add_attn_res_rms_norm",
-                        AllReduceAddAttnResRmsNormConfig,
-                    ),
-                    (
-                        "attn_res_block_write",
-                        "all_reduce_add_attn_res_rms_norm",
-                        AllReduceAddAttnResRmsNormConfig,
-                    ),
+                for variant, op in [
+                    ("all_reduce", "all_reduce"),
+                    ("rms_norm", "all_reduce_add_rms_norm"),
+                    ("add_rms_norm", "all_reduce_add_rms_norm"),
+                    ("attn_res", "all_reduce_add_attn_res_rms_norm"),
+                    ("attn_res_block_write", "all_reduce_add_attn_res_rms_norm"),
                 ]:
                     q = comm.arguments.quantization
                     if op == "all_reduce":
@@ -864,15 +845,35 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                             c
                             for kind in get_args(AllReduceConfig)
                             for a in get_args(AllReduceAlgorithm)
-                            if (c := comm.kernel_config(kind, a, rows, cols, q))
+                            if (
+                                c := comm.all_reduce_kernel_config(
+                                    kind, a, rows, cols, q
+                                )
+                            )
+                            is not None
+                        ]
+                    elif op == "all_reduce_add_rms_norm":
+                        forced = [
+                            c
+                            for kind in get_args(AllReduceAddRmsNormConfig)
+                            for a in get_args(AllReduceAddRmsNormAlgorithm)
+                            if (
+                                c := comm.add_rms_norm_kernel_config(
+                                    kind, a, rows, cols, q
+                                )
+                            )
                             is not None
                         ]
                     else:
                         forced = [
                             c
-                            for a in config_type.algorithms
+                            for a in get_args(AllReduceAddAttnResRmsNormAlgorithm)
                             for p in get_args(Protocol)
-                            if (c := comm.fused_kernel_config(op, a, p, rows, cols, q))
+                            if (
+                                c := comm.add_attn_res_rms_norm_kernel_config(
+                                    a, p, rows, cols, q
+                                )
+                            )
                             is not None
                         ]
                     for config in [None, *(c for c in forced if c is not None)]:

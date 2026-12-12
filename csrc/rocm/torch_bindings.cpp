@@ -180,15 +180,25 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hip_custom_communicator_all_reduce_ll", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_ll);
   rocm_ops.def(
-      "hip_custom_communicator_all_reduce_add_rms_norm_simple(int state,"
+      "hip_custom_communicator_all_reduce_add_rms_norm_simple_push(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
-      " Tensor!? residual_output, float eps, str algorithm, str protocol,"
-      " str quantization, int bytes_per_thread, int threads_per_block,"
-      " int chunk_size, int waves_per_eu, int blocks_per_grid) -> int?");
-  rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple",
+      " Tensor!? residual_output, float eps, str algorithm, str quantization,"
+      " int bytes_per_thread, int threads_per_block, int chunk_size,"
+      " int waves_per_eu, int blocks_per_grid) -> int?");
+  rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_push",
                 torch::kCUDA,
                 &hip_custom_communicator::all_reduce_add_rms_norm::
-                    all_reduce_add_rms_norm_simple);
+                    all_reduce_add_rms_norm_simple_push);
+  rocm_ops.def(
+      "hip_custom_communicator_all_reduce_add_rms_norm_simple_pull(int state,"
+      " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
+      " Tensor!? residual_output, float eps, str algorithm, str quantization,"
+      " int bytes_per_thread, int threads_per_block, int chunk_size,"
+      " int waves_per_eu, int blocks_per_grid) -> int?");
+  rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_pull",
+                torch::kCUDA,
+                &hip_custom_communicator::all_reduce_add_rms_norm::
+                    all_reduce_add_rms_norm_simple_pull);
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple(int "
       "state, Tensor input, Tensor? prefix, Tensor blocks, Tensor norm_weight,"
