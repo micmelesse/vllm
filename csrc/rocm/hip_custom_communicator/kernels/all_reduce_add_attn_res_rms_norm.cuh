@@ -76,11 +76,11 @@ DINLINE void one_shot(
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send_all<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-             WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
-                                    m, n, protocol_buffers, last_step, offset,
-                                    count);
+             WAVE_SIZE, PACK_BYTES, 0>(input_ptr, input_stride_m,
+                                       input_stride_n, m, n, protocol_buffers,
+                                       last_step, offset, count);
     recv_reduce_copy<PROTOCOL, false, DTYPE, WORLD, 1, TILE_N, BLOCK_X, BLOCK_Y,
-                     WAVE_SIZE, PACK_BYTES>(
+                     WAVE_SIZE, PACK_BYTES, 0>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, m, n, protocol_buffers, last_step, offset, count);
     // THE OP, on the rows whose last element this chunk held.
@@ -151,16 +151,16 @@ DINLINE void two_shot(
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+         WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY, 0>(
         input_ptr, input_stride_m, input_stride_n, m, n, protocol_buffers,
         last_step, offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY>(
+                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, false, TAIL, ZERO_COPY, 0>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, m, n, protocol_buffers, last_step, inputs_buffer,
         offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, kTileN, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, false, TAIL>(
+              WAVE_SIZE, PACK_BYTES, false, TAIL, 0>(
         output_ptr, output_stride_m, output_stride_n, m, n, protocol_buffers,
         last_step, offset, count);
     // THE OP, on the rows whose last element this chunk held.
@@ -201,14 +201,15 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int block_output_size_n, ProtocolBuffers protocol_buffers,
         InputsBuffer inputs_buffer, int chunk_size_m, int num_blocks, float eps,
         float output_eps) {
-  // The ranks meet inside the primitives (primitives/): a Simple protocol's
-  // or Lamport's. Lamport's leaves move exact values, a range of at most an
-  // inbox row a peer, which the host's chunk (one tile) keeps to.
-  static_assert(PROTOCOL == Protocol::simple_push ||
-                    PROTOCOL == Protocol::simple_pull ||
-                    (PROTOCOL == Protocol::lamport && !QUANTIZE_INT4),
-                "the fused add_attn_res_rms_norm is simple_push, simple_pull "
-                "or an exact lamport");
+  // The ranks meet inside the primitives (primitives/): a Simple protocol's.
+  // Lamport's leaves take its knob (bytes_per_thread) a wave a peer, which
+  // this kernel does not pass yet (docs/plans/configs_from_the_leaves.md):
+  // its calls pass 0, and builds.py builds no fused Lamport config.
+  static_assert(
+      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
+      "the fused add_attn_res_rms_norm is simple_push or simple_pull until it "
+      "passes "
+      "Lamport's knob");
   if constexpr (ALGORITHM == Algorithm::one_shot)
     one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K,
              BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(

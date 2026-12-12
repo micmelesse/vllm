@@ -933,7 +933,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 // posted (the next phase's send_all posts).
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES>
+          int PACK_BYTES, int BYTES_PER_THREAD>
 DINLINE void recv_reduce_copy(
     // The input: Lamport's reads this rank's own copy of the range from it (a
     // rank's own copy crosses no inbox); the others leave it.
@@ -956,14 +956,7 @@ DINLINE void recv_reduce_copy(
        PACK_BYTES>(output_ptr, output_stride_m, output_stride_n, size_m, size_n,
                    protocol_buffers.ll, offset, count);
   else if constexpr (PROTOCOL == Protocol::lamport) {
-    // THE BRIDGE (docs/plans/configs_from_the_leaves.md, steps 1 and 2): the
-    // leaf's knob from the flat config's fields, until the op passes it (step
-    // 3). A Lamport one-shot is a wave a peer, exact, 16-byte packs.
-    static_assert(TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
-                      BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
-                      TILE_N * int{sizeof(DTYPE)} % (BLOCK_X * 16) == 0,
-                  "a Lamport one-shot is a wave a peer of whole packs");
-    lamport<DTYPE, WORLD, TILE_N* int{sizeof(DTYPE)} / BLOCK_X>(
+    lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, size_m, size_n, protocol_buffers.lamport, last_step,
         offset, count);

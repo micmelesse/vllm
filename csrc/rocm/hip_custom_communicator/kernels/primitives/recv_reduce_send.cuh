@@ -1534,7 +1534,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // leaf, then the phase posted once. The wait advances the step.
 template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY, int BYTES_PER_THREAD>
 DINLINE void recv_reduce_send(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
@@ -1563,16 +1563,9 @@ DINLINE void recv_reduce_send(
     (void)output_stride_n;
   }
   if constexpr (PROTOCOL == Protocol::lamport) {
-    // THE BRIDGE (docs/plans/configs_from_the_leaves.md, step 1): the leaf's
-    // knob from the flat config's fields, until the op passes it (step 3). A
-    // Lamport two-shot is a wave a peer, exact, 16-byte packs.
-    static_assert(!QUANTIZE_INT4 && PACK_BYTES == 16 && BLOCK_X == WAVE_SIZE &&
-                      BLOCK_Y == WORLD &&
-                      TILE_N * int{sizeof(DTYPE)} % (BLOCK_X * 16) == 0,
-                  "a Lamport two-shot is a wave a peer of whole packs");
     // Lamport's reads this rank's own part from the input and writes its sum
     // into the output: a rank's own part crosses no inbox.
-    lamport<DTYPE, WORLD, TILE_N* int{sizeof(DTYPE)} / BLOCK_X>(
+    lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, size_m, size_n, protocol_buffers.lamport, last_step,
         offset, count);

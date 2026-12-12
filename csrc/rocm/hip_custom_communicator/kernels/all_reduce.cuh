@@ -37,6 +37,16 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                       int input_size_n, DTYPE* output_ptr,
                       int64_t output_stride_m, int64_t output_stride_n,
                       ProtocolBuffers& protocol_buffers, int chunk_size_m) {
+  // THE BRIDGE (docs/plans/configs_from_the_leaves.md, step 3): Lamport's
+  // knob from the flat config's fields, until the host passes it (step 4). A
+  // Lamport build is a wave a peer, exact, 16-byte packs; the other protocols
+  // do not read it.
+  constexpr int kBytesPerThread = TILE_N * int{sizeof(DTYPE)} / BLOCK_X;
+  static_assert(PROTOCOL != Protocol::lamport ||
+                    (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
+                     BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
+                     kBytesPerThread % 16 == 0),
+                "a Lamport build is a wave a peer of whole packs");
   // THE CHUNKING. A step carries as many elements as the block's inbox slot
   // holds (its rows of kTileN; LL and Lamport: one row), or fewer so that
   // every block has a range. Block b takes ranges b, b + grid, ... of the
@@ -47,9 +57,9 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // Lamport's range is the host's (all_reduce.cuh: this formula, once a
-  // launch): a division by the grid in every thread cost 0.25 us a call.
-  int range = chunk_size_m;
+  // Lamport's range is what a wave moves, a part a peer: a constant, the
+  // host's grid covering the tensor with it.
+  int range = 64 * kBytesPerThread / static_cast<int>(sizeof(DTYPE));
   if constexpr (PROTOCOL != Protocol::lamport) {
     const int spread = ((total + kTileN - 1) / kTileN + grid - 1) / grid;
     range = max(1, min(chunk_size_m, spread)) * kTileN;
@@ -76,11 +86,11 @@ DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
        offset += grid * range) {
     const int count = min(range, total - offset);
     send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+             BLOCK_Y, WAVE_SIZE, PACK_BYTES, kBytesPerThread>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         protocol_buffers, last_step, offset, count);
     recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES>(
+                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, kBytesPerThread>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, input_size_m, input_size_n, protocol_buffers,
         last_step, offset, count);
@@ -97,6 +107,17 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                       ProtocolBuffers& protocol_buffers,
                       const InputsBuffer& inputs_buffer, int chunk_size_m) {
   static_assert(PROTOCOL != Protocol::ll, "LL has no two-shot");
+  // THE BRIDGE (docs/plans/configs_from_the_leaves.md, step 3): Lamport's
+  // knob from the flat config's fields, until the host passes it (step 4). A
+  // Lamport build is a wave a peer, exact, 16-byte packs; the other protocols
+  // do not read it.
+  constexpr int kBytesPerThread = TILE_N * int{sizeof(DTYPE)} / BLOCK_X;
+  static_assert(PROTOCOL != Protocol::lamport ||
+                    (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
+                     BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
+                     kBytesPerThread % 16 == 0),
+                "a Lamport build is a wave a peer of whole packs");
+
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
   // THE CHUNKING. A step carries one part a peer: as many elements as the
   // block's inbox slot holds (its rows of kTileN), or fewer so that every
@@ -109,9 +130,9 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
                     : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // Lamport's range is the host's (all_reduce.cuh: this formula, once a
-  // launch): a division by the grid in every thread cost 0.25 us a call.
-  int range = chunk_size_m;
+  // Lamport's range is what the waves move, a part a peer: a constant, the
+  // host's grid covering the tensor with it.
+  int range = WORLD * 64 * kBytesPerThread / static_cast<int>(sizeof(DTYPE));
   if constexpr (PROTOCOL != Protocol::lamport) {
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
@@ -142,17 +163,17 @@ DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
        offset += grid * range) {
     const int count = min(range, total - offset);
     send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY>(
+         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY, kBytesPerThread>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         protocol_buffers, last_step, offset, count);
     recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
                      BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                     ZERO_COPY>(input_ptr, input_stride_m, input_stride_n,
-                                output_ptr, output_stride_m, output_stride_n,
-                                input_size_m, input_size_n, protocol_buffers,
-                                last_step, inputs_buffer, offset, count);
+                     ZERO_COPY, kBytesPerThread>(
+        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
+        output_stride_n, input_size_m, input_size_n, protocol_buffers,
+        last_step, inputs_buffer, offset, count);
     recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL>(
+              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, kBytesPerThread>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, protocol_buffers, last_step, offset, count);
   }
