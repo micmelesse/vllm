@@ -13,14 +13,19 @@ namespace hip_custom_communicator::all_reduce {
 using namespace types;
 using namespace constants;
 
-ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
-                     const std::string& algorithm_name,
-                     const std::string& protocol_name, int64_t grid_x,
-                     int64_t grid_y, int64_t grid_z, int64_t block_x,
-                     int64_t block_y, int64_t block_z, int64_t waves_per_eu,
-                     int64_t tile_m, int64_t tile_n,
-                     const std::string& quantization_name, int64_t pack_bytes,
-                     int64_t chunk_size) {
+// The all-reduce's Simple case: its algorithm, protocol (simple_push or
+// simple_pull), quantization and knobs. A block is threads_per_block threads in
+// one row, a tile threads_per_block by bytes_per_thread; the grid is
+// blocks_per_grid blocks, each a region of the Simple inbox; a phase carries
+// chunk_size bytes to a peer (REGIONS).
+ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
+                            torch::Tensor& output,
+                            const std::string& algorithm_name,
+                            const std::string& protocol_name,
+                            const std::string& quantization_name,
+                            int64_t bytes_per_thread, int64_t threads_per_block,
+                            int64_t chunk_size, int64_t waves_per_eu,
+                            int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -31,8 +36,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v : {waves_per_eu, tile_m, tile_n, pack_bytes, grid_x,
-                          grid_y, grid_z, block_x, block_y, block_z})
+  for (const int64_t v : {bytes_per_thread, threads_per_block, chunk_size,
+                          waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -58,8 +63,6 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   else
     return common::error_code(Error::no_such_kernel);
   Protocol protocol;
-  // LL and Lamport are cases of their own (all_reduce_ll, all_reduce_lamport,
-  // below).
   if (protocol_name == "simple_push")
     protocol = Protocol::simple_push;
   else if (protocol_name == "simple_pull")
@@ -70,31 +73,25 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
 
-  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
-                  static_cast<unsigned>(grid_z));
-  const dim3 block(static_cast<unsigned>(block_x),
-                   static_cast<unsigned>(block_y),
-                   static_cast<unsigned>(block_z));
-
-  if (grid_y != 1 || grid_z != 1 || grid_x < 1 ||
-      grid_x > s.symmetric.max_blocks)
+  // The block, one row of threads_per_block threads, whole waves; the tile,
+  // threads_per_block by bytes_per_thread (tile_n elements); the grid,
+  // blocks_per_grid blocks. Packs are kPackBytes.
+  const int64_t pack_bytes = kPackBytes;
+  if (blocks_per_grid < 1 || blocks_per_grid > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
-  if (tile_m < 1 || tile_n < 1)
+  if (bytes_per_thread < 1 || threads_per_block < 1)
     return common::error_code(Error::field_not_positive);
-  // A block's rows of threads share the peers evenly (the one-shot on LL and
-  // Lamport): a kernel is built for the worlds its rows divide, and no other.
-  if (block_y > 0 && s.world % block_y != 0)
-    return common::error_code(Error::block_rows_do_not_divide_world);
-
-  if (pack_bytes < 2 || pack_bytes > kPackBytes ||
-      (pack_bytes & (pack_bytes - 1)) != 0)
-    return common::error_code(Error::pack_out_of_range);
-  if (int4_config && pack_bytes != kPackBytes)
-    return common::error_code(Error::quantization_not_supported);
+  if (threads_per_block % s.device.wave_size != 0 ||
+      threads_per_block * bytes_per_thread % e != 0)
+    return common::error_code(Error::not_built);
+  const int64_t grid_x = blocks_per_grid;
+  const int64_t block_x = threads_per_block;
+  const int64_t tile_n = threads_per_block * bytes_per_thread / e;
+  const dim3 grid(static_cast<unsigned>(grid_x));
+  const dim3 block(static_cast<unsigned>(block_x));
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
-  if (pack_bytes < e) return common::error_code(Error::pack_out_of_range);
   if (n * e % pack_bytes != 0) return common::error_code(Error::row_not_packs);
 
   if (input_stride_n != 1 || output_stride_n != 1)
@@ -128,20 +125,14 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 
   // The message a block sends a round, in elements: the two-shot's tile
   // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
-  if (two_shot && protocol == Protocol::ll)
-    return common::error_code(Error::not_built);
   const int64_t elems = pack_bytes / e;
-  const bool simple_protocol =
-      protocol == Protocol::simple_push || protocol == Protocol::simple_pull;
   const int64_t row_elems =
       two_shot ? (quantize_int4 ? block_x / s.world * kInt4Group
                                 : (tile_n + elems - 1) / elems * elems)
-      : simple_protocol
-          ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-          : tile_n;
-  // A row of the inbox: the two-shot's no longer than its share. A Simple
-  // phase is as many of a block's tiles as a chunk has rows (REGIONS); ll's
-  // and lamport's, a tile a block.
+               : (tile_n + elems * block_x - 1) / (elems * block_x) * elems *
+                     block_x;
+  // A row of the inbox: the two-shot's no longer than its share. A phase is
+  // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t layout_row_elems = row_elems;
   if (two_shot) {
     const int64_t unit = quantize_int4 ? kInt4Group : elems;
@@ -169,30 +160,28 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
                       input_stride_n, input_size_m, input_size_n)
                 : common::empty_inputs_buffer();
   const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(
-          s, protocol, two_shot || simple_protocol ? grid_x : grid_x * tile_m,
-          layout_row_elems, e, pack_bytes, quantize_int4, chunk_size);
+      common::layout_protocol_buffers(s, protocol, grid_x, layout_row_elems, e,
+                                      pack_bytes, quantize_int4, chunk_size);
   if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 
-  for (const auto& i : kAllReduceInstances)
+  for (const auto& i : kAllReduceSimpleInstances)
     if (i.algorithm == algorithm && i.protocol == protocol &&
-        i.block_x == block_x && i.block_y == block_y && i.block_z == block_z &&
-        i.tile_m == tile_m && i.tile_n == tile_n &&
-        i.waves_per_eu == waves_per_eu &&
         i.quantization ==
             (int4_config ? Quantization::int4 : Quantization::exact) &&
-        i.pack_bytes == pack_bytes && i.world == s.world &&
+        i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
+        i.waves_per_eu == waves_per_eu && i.world == s.world &&
         i.wave_size == s.device.wave_size && i.dtype == dtype &&
         i.contiguous == contiguous && i.tail == tail &&
-        i.quantize_int4 == quantize_int4 && i.zero_copy == zero_copy)
+        i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
-  const int64_t threads = block_x * block_y * block_z;
+  const int64_t threads = block_x;
   if (threads > attributes.maxThreadsPerBlock)
     return common::error_code(Error::block_too_large);
   if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
@@ -214,7 +203,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
-  // The kernel's last argument: a Simple or LL launch's rows a chunk.
+  // The kernel's last argument: the launch's rows a chunk.
   const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);

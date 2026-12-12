@@ -50,7 +50,7 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
 
   hipFuncAttributes attrs;
   const hipError_t found =
-      hipFuncGetAttributes(&attrs, kAllReduceInstances[0].kernel);
+      hipFuncGetAttributes(&attrs, any_all_reduce_kernel());
   (void)hipGetLastError();
   if (found != hipSuccess)
     return {common::error_code(Error::device_not_built), 0, ""};

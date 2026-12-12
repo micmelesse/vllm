@@ -16,7 +16,7 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceConfig,
     AllReduceLamportConfig,
     AllReduceLLConfig,
-    Build,
+    AllReduceSimpleConfig,
     HipCustomCommunicator,
     Protocol,
 )
@@ -193,9 +193,9 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
     def body(comm, group, device, rank):
         world = comm.arguments.world
         q = comm.arguments.quantization
-        # Every build of the table at this world: a flat config's build, or
-        # a Lamport case (built at every world).
-        builds: dict[object, AllReduceConfig | AllReduceLamportConfig] = {}
+        # Every build of the table at this world: a case's knobs but the
+        # launch's (a Lamport case is built at every world).
+        builds: dict[object, AllReduceConfig] = {}
         for c in comm.state.tuned_table.configs:
             if isinstance(c, AllReduceLamportConfig) and c.quantization == q:
                 builds.setdefault(c, c)
@@ -205,12 +205,8 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 and c.runs_at(world)
             ):
                 builds.setdefault(replace(c, blocks_per_grid=1), c)
-            elif (
-                isinstance(c, AllReduceConfig)
-                and c.quantization == q
-                and Build.of(c).runs_at(world)
-            ):
-                builds.setdefault(Build.of(c), c)
+            elif isinstance(c, AllReduceSimpleConfig) and c.quantization == q:
+                builds.setdefault(replace(c, blocks_per_grid=1, chunk_size=1), c)
         for rows in NUM_TOKENS:
             for dtype in DTYPES:
                 xs = [
@@ -230,7 +226,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
 
                 nearest = [
                     comm.kernel_config("all_reduce", a, p, rows, HIDDEN, q)
-                    for a in AllReduceConfig.algorithms
+                    for a in AllReduceSimpleConfig.algorithms
                     for p in get_args(Protocol)
                 ]
                 forced = dict.fromkeys(
@@ -835,7 +831,7 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                 qk_weight.normal_(mean=0.0, std=0.1, generator=g)
 
                 for variant, op, config_type in [
-                    ("all_reduce", "all_reduce", AllReduceConfig),
+                    ("all_reduce", "all_reduce", AllReduceSimpleConfig),
                     (
                         "rms_norm",
                         "all_reduce_add_rms_norm",

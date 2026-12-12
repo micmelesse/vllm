@@ -107,6 +107,21 @@ struct LamportInstance {
   void* kernel;
 };
 
+// A Simple instance of the all-reduce: its algorithm, protocol, quantization
+// and knobs, and what the host picks it by (builds.py). An exact simple_pull
+// two-shot has a ZERO_COPY twin, picked for a captured launch, not tuned.
+template <typename ALGORITHM>
+struct SimpleInstance {
+  ALGORITHM algorithm;
+  Protocol protocol;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool contiguous, tail, zero_copy;
+  void* kernel;
+};
+
 // An LL instance of the all-reduce: its quantization and knobs, and what the
 // host picks it by (builds.py). LL's all-reduce is the one-shot.
 struct LlInstance {

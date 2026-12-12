@@ -43,7 +43,7 @@ KERNELS = (
 # Each kernel's table of instances, by the name its host file reads: shared
 # in the host's constants, or the file's own.
 TABLE_NAMES = {
-    "all_reduce": "kAllReduceInstances",
+    "all_reduce": "",  # its cases' tables: kAllReduce{Simple,Ll,Lamport}Instances
     "all_reduce_add_rms_norm": "kInstances",
     "all_reduce_add_attn_res_rms_norm": "kInstances",
 }
@@ -183,6 +183,40 @@ class LlBuild:
         return self.flat().file_name()
 
 
+# The all-reduce on Simple, a case of its own: its algorithm, protocol
+# (simple_push or simple_pull), quantization and knobs. A block is one row of
+# threads_per_block threads, a tile threads_per_block by bytes_per_thread;
+# chunk_size and blocks_per_grid are the launch's, not the build's.
+SIMPLE_KEYS = (
+    "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
+    "threads_per_block", "chunk_size", "waves_per_eu", "blocks_per_grid",
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class SimpleBuild:
+    algorithm: str
+    protocol: str
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    waves_per_eu: int
+    kernel = "all_reduce"
+
+    def flat(self) -> Build:
+        """The kernel's template fields: the flat template's (block_x the
+        threads, the tile tile_n elements of 2 bytes)."""
+        return Build(
+            "all_reduce", self.algorithm, self.protocol, self.threads_per_block,
+            1, 1, self.waves_per_eu, 1,
+            self.threads_per_block * self.bytes_per_thread // 2, 1,
+            self.quantization, PACK_BYTES,
+        )  # fmt: skip
+
+    def file_name(self) -> str:
+        return self.flat().file_name()
+
+
 @dataclass(frozen=True)
 class Instance:
     build: Build
@@ -227,7 +261,7 @@ class Instance:
 
 @dataclass(frozen=True)
 class Generated:
-    build: Build | LamportBuild | LlBuild
+    build: Build | LamportBuild | LlBuild | SimpleBuild
     instances: tuple[Instance, ...]
 
 
@@ -279,11 +313,43 @@ def ll_build(path: Path, arch: str, config: dict) -> LlBuild:
     return b
 
 
-def parse_table(path: Path) -> dict[str, list[Build | LamportBuild | LlBuild]]:
-    out: dict[str, list[Build | LamportBuild | LlBuild]] = {}
+def simple_build(path: Path, arch: str, config: dict) -> SimpleBuild:
+    if (
+        list(config) != list(SIMPLE_KEYS)
+        or config["algorithm"] not in ("one_shot", "two_shot")
+        or config["quantization"] not in QUANTIZATIONS
+    ):
+        raise SystemExit(f"{path}: {arch}: {config}: a Simple config has {SIMPLE_KEYS}")
+    b = SimpleBuild(
+        config["algorithm"], config["protocol"], config["quantization"],
+        config["bytes_per_thread"], config["threads_per_block"],
+        config["waves_per_eu"],
+    )  # fmt: skip
+    if (
+        b.threads_per_block % WAVE_SIZE
+        or b.threads_per_block * b.bytes_per_thread % 2
+        or b.bytes_per_thread < 1
+        or (b.quantization == "int4" and b.algorithm != "two_shot")
+    ):
+        raise SystemExit(f"{path}: {arch}: {config}: not a Simple build")
+    return b
+
+
+def parse_table(
+    path: Path,
+) -> dict[str, list[Build | LamportBuild | LlBuild | SimpleBuild]]:
+    out: dict[str, list[Build | LamportBuild | LlBuild | SimpleBuild]] = {}
     for arch, table in json.loads(path.read_text()).items():
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
+            if config["kernel"] == "all_reduce" and config.get("protocol") in (
+                "simple_push",
+                "simple_pull",
+            ):
+                simple = simple_build(path, arch, config)
+                if simple not in builds:
+                    builds.append(simple)
+                continue
             if config.get("protocol") == "ll" and config["kernel"] == "all_reduce":
                 ll = ll_build(path, arch, config)
                 if ll not in builds:
@@ -297,6 +363,11 @@ def parse_table(path: Path) -> dict[str, list[Build | LamportBuild | LlBuild]]:
             kernel = config["kernel"]
             if kernel not in KERNELS:
                 raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
+            if kernel == "all_reduce":
+                raise SystemExit(
+                    f"{path}: {arch}: {config}: the all-reduce's configs are cases "
+                    "(Simple, LL, Lamport)"
+                )
             for build in config_builds(config):
                 if (
                     "tile_k" not in TEMPLATE_ARGS[build.kernel].split()
@@ -388,10 +459,10 @@ def lamport_instances(build: LamportBuild) -> list[Instance]:
     ]
 
 
-def instances(build: Build | LamportBuild | LlBuild) -> list[Instance]:
+def instances(build: Build | LamportBuild | LlBuild | SimpleBuild) -> list[Instance]:
     if isinstance(build, LamportBuild):
         return lamport_instances(build)
-    if isinstance(build, LlBuild):
+    if isinstance(build, LlBuild | SimpleBuild):
         return instances(build.flat())
     params = TEMPLATE_ARGS[build.kernel].split()
     int4 = build.quantization == "int4" and build.pack_bytes == PACK_BYTES
@@ -439,7 +510,9 @@ def instances(build: Build | LamportBuild | LlBuild) -> list[Instance]:
     return out
 
 
-def generate(builds: list[Build | LamportBuild | LlBuild]) -> list[Generated]:
+def generate(
+    builds: list[Build | LamportBuild | LlBuild | SimpleBuild],
+) -> list[Generated]:
     return [Generated(b, tuple(instances(b))) for b in builds]
 
 
@@ -453,7 +526,9 @@ def emit(generated: list[Generated], out: Path) -> None:
     out_dir = out
     rows: dict[str, list[Instance]] = {}
     held: dict[str, str] = {}
-    files: list[tuple[Build | LamportBuild | LlBuild, list[Instance]]] = []
+    files: list[
+        tuple[Build | LamportBuild | LlBuild | SimpleBuild, list[Instance]]
+    ] = []
     manifest: dict[str, list[dict]] = {}
     for g in generated:
         group = (
@@ -461,6 +536,8 @@ def emit(generated: list[Generated], out: Path) -> None:
             if isinstance(g.build, LamportBuild)
             else "all_reduce_ll"
             if isinstance(g.build, LlBuild)
+            else "all_reduce_simple"
+            if isinstance(g.build, SimpleBuild)
             else g.build.kernel
         )
         kernel_rows = rows.setdefault(group, [])
@@ -496,7 +573,9 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
         ]
         kernel_rows = rows.get(kernel, [])
-        if not kernel_rows:
+        if kernel == "all_reduce":
+            pass  # the all-reduce's tables are its cases' (below)
+        elif not kernel_rows:
             table.append(
                 f"inline const std::array<Instance<kernels::{kernel}::Algorithm>, 0> "
                 f"{name}{{}};"
@@ -529,6 +608,37 @@ def emit(generated: list[Generated], out: Path) -> None:
                 )
             table.append("};")
         if kernel == "all_reduce":
+            # The Simple case's own table: its knobs (from its template's
+            # fields), and what the host picks an instance by.
+            simple = rows.get("all_reduce_simple", [])
+            algorithm = "kernels::all_reduce::Algorithm"
+            if not simple:
+                table.append(
+                    f"inline const std::array<SimpleInstance<{algorithm}>, 0> "
+                    "kAllReduceSimpleInstances{};"
+                )
+            else:
+                table.append(
+                    f"inline const SimpleInstance<{algorithm}> "
+                    "kAllReduceSimpleInstances[] = {"
+                )
+                for i in simple:
+                    b = i.build
+                    table.append(
+                        f"    {{.algorithm = {algorithm}::{b.algorithm}, "
+                        f".protocol = {PROTOCOLS[b.protocol]}, "
+                        f".quantization = {QUANTIZATIONS[b.quantization]}, "
+                        f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
+                        f".threads_per_block = {b.block_x}, "
+                        f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
+                        f".wave_size = {i.wave_size}, "
+                        f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
+                        f".contiguous = {str(i.contiguous).lower()}, "
+                        f".tail = {str(i.tail).lower()}, "
+                        f".zero_copy = {str(i.zero_copy).lower()},\n"
+                        f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                    )
+                table.append("};")
             # The Lamport case's own table: its knobs, and what the host
             # picks an instance by.
             lamport = rows.get("all_reduce_lamport", [])

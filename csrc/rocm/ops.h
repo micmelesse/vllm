@@ -109,12 +109,12 @@ namespace inspect {
 std::vector<torch::Tensor> inspect(int64_t state);
 }  // namespace inspect
 namespace all_reduce {
-std::optional<int64_t> all_reduce(
+std::optional<int64_t> all_reduce_simple(
     int64_t state, torch::Tensor& input, torch::Tensor& output,
-    const std::string& algorithm, const std::string& protocol, int64_t grid_x,
-    int64_t grid_y, int64_t grid_z, int64_t block_x, int64_t block_y,
-    int64_t block_z, int64_t waves_per_eu, int64_t tile_m, int64_t tile_n,
-    const std::string& quantization, int64_t pack_bytes, int64_t chunk_size);
+    const std::string& algorithm, const std::string& protocol,
+    const std::string& quantization, int64_t bytes_per_thread,
+    int64_t threads_per_block, int64_t chunk_size, int64_t waves_per_eu,
+    int64_t blocks_per_grid);
 std::optional<int64_t> all_reduce_lamport(int64_t state, torch::Tensor& input,
                                           torch::Tensor& output,
                                           const std::string& algorithm,
