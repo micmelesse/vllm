@@ -200,19 +200,35 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
                 &hip_custom_communicator::all_reduce_add_rms_norm::
                     all_reduce_add_rms_norm_simple_pull);
   rocm_ops.def(
-      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple(int "
+      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push("
+      "int "
       "state, Tensor input, Tensor? prefix, Tensor blocks, Tensor norm_weight,"
       " Tensor qk_weight, Tensor? output_norm_weight, Tensor! prefix_output,"
       " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
-      " float output_eps, str algorithm, str protocol, str quantization,"
+      " float output_eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int"
       " attn_res_blocks_per_step, int chunk_size, int waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl(
-      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple",
+      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push",
       torch::kCUDA,
       &hip_custom_communicator::all_reduce_add_attn_res_rms_norm::
-          all_reduce_add_attn_res_rms_norm_simple);
+          all_reduce_add_attn_res_rms_norm_simple_push);
+  rocm_ops.def(
+      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull("
+      "int "
+      "state, Tensor input, Tensor? prefix, Tensor blocks, Tensor norm_weight,"
+      " Tensor qk_weight, Tensor? output_norm_weight, Tensor! prefix_output,"
+      " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
+      " float output_eps, str algorithm, str quantization,"
+      " int bytes_per_thread, int threads_per_block, int"
+      " attn_res_blocks_per_step, int chunk_size, int waves_per_eu,"
+      " int blocks_per_grid) -> int?");
+  rocm_ops.impl(
+      "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull",
+      torch::kCUDA,
+      &hip_custom_communicator::all_reduce_add_attn_res_rms_norm::
+          all_reduce_add_attn_res_rms_norm_simple_pull);
 #endif  // VLLM_SKIP_HIP_CUSTOM_COMMUNICATOR
 }
 

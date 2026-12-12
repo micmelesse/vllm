@@ -11,11 +11,11 @@ build's kernel instances: a .hip file a build that compiles them, each
 kernel's instance declarations, each host's instance tables, the list of the
 .hip files (CMake's) and a manifest of which configs each file serves.
 
-In order: the types (a build and an instance a protocol, the all-reduce's;
-the fused ops' Simple build, made the flat template's fields), the edge in
-(the table decoded, a decoder a config type), the core (the instances, and
-the generated files' text), the edge out (the files written), the interface
-function and the entry point.
+In order: the types (a build and an instance an op and protocol, each writing
+its own template arguments and table row; the error), the edge in (the table
+decoded, a decoder a config type), the core (the instances, and the generated
+files' text), the edge out (the files written), the interface function and
+the entry point.
 """
 
 import json
@@ -27,7 +27,7 @@ from typing import Any, Literal
 
 # What every build is built for, each mirrored by a static_assert in the host
 # (the generated tables check them against constants.cuh): a wave's lanes,
-# the widest pack, the worlds and the dtypes; the fused ops' f32 weight.
+# the widest pack, the worlds and the dtypes; RMSNorm's f32 weight.
 WAVE_SIZE = 64
 PACK_BYTES = 16
 WORLDS = (2, 4, 8)
@@ -698,98 +698,251 @@ AllReduceAddRmsNormInstance = (
 )
 
 
-# THE ALL-REDUCE WITH ATTNRES AND RMSNORM (not yet a build a protocol): its
-# Simple config,
-# its algorithm, protocol (simple_push or simple_pull), quantization and
-# knobs, made the flat template's fields (Build). A block is one row of
-# threads_per_block threads, a tile threads_per_block by bytes_per_thread;
-# chunk_size and blocks_per_grid are the launch's.
+# THE ALL-REDUCE WITH ATTNRES AND RMSNORM: a build class a protocol, as the
+# all-reduce's. A block is one row of threads_per_block threads, a tile
+# threads_per_block by bytes_per_thread of a row; its softmax takes
+# attn_res_blocks_per_step AttnRes blocks a step; chunk_size and
+# blocks_per_grid are the launch's. Its weights are the input's dtype. An
+# exact two-shot's first shot reads its peers' registered inputs where they
+# are when captured (ZERO_COPY), so it has a zero-copy twin; the host picks
+# it, the table does not.
+
+
+# The all-reduce with AttnRes and RMSNorm on simple_push.
 @dataclass(frozen=True)
-class Build:
-    kernel: str
+class AllReduceAddAttnResRmsNormSimplePushBuild:
     algorithm: str
-    protocol: str
-    block_x: int
-    block_y: int
-    block_z: int
-    waves_per_eu: int
-    tile_m: int
-    tile_n: int
-    tile_k: int
-    quantization: str
-    pack_bytes: int
-
-    def format_file_name(self) -> str:
-        return (
-            f"hip_custom_communicator_{self.kernel}_{self.algorithm}_{self.protocol}__"
-            f"{self.block_x}x"
-            f"{self.block_y}x{self.block_z}_w{self.waves_per_eu}_t{self.tile_m}x"
-            f"{self.tile_n}x{self.tile_k}_{self.quantization}_p{self.pack_bytes}.hip"
-        )
-
-
-@dataclass(frozen=True)
-class SimpleBuild:
-    kernel: str
-    algorithm: str
-    protocol: str
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
+    attn_res_blocks_per_step: int
     waves_per_eu: int
-    attn_res_blocks_per_step: int = 1
-
-    def flatten(self) -> Build:
-        """The kernel's template fields (block_x the threads, the tile
-        tile_n elements of 2 bytes, tile_k the AttnRes's blocks a step)."""
-        return Build(
-            self.kernel, self.algorithm, self.protocol, self.threads_per_block,
-            1, 1, self.waves_per_eu, 1,
-            self.threads_per_block * self.bytes_per_thread // 2,
-            self.attn_res_blocks_per_step, self.quantization, PACK_BYTES,
-        )  # fmt: skip
 
     def format_file_name(self) -> str:
-        return self.flatten().format_file_name()
+        return (
+            f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push_"
+            f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_"
+            f"w{self.waves_per_eu}.hip"
+        )
+
+    def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePushInstance"]:
+        int4 = self.quantization == "int4"
+        two_shot_exact = self.algorithm == "two_shot" and not int4
+        return [
+            AllReduceAddAttnResRmsNormSimplePushInstance(
+                self, world, dtype, chunked, tail, zero_copy
+            )
+            for dtype in DTYPES
+            for world in WORLDS
+            for chunked in (True, False)
+            for tail in ((True, False) if int4 else (False,))
+            for zero_copy in ((False, True) if two_shot_exact else (False,))
+        ]
+
+    @staticmethod
+    def format_table(
+        instances: list["AllReduceAddAttnResRmsNormSimplePushInstance"],
+    ) -> list[str]:
+        if not instances:
+            return [
+                (
+                    "inline const std::array<"
+                    "AllReduceAddAttnResRmsNormSimplePushInstance, 0> "
+                    "kAllReduceAddAttnResRmsNormSimplePushInstances{};"
+                )
+            ]
+        return [
+            (
+                "inline const AllReduceAddAttnResRmsNormSimplePushInstance "
+                "kAllReduceAddAttnResRmsNormSimplePushInstances[] = {"
+            ),
+            *(i.format_row() for i in instances),
+            "};",
+        ]
 
 
 @dataclass(frozen=True)
-class Instance:
-    build: Build
+class AllReduceAddAttnResRmsNormSimplePushInstance:
+    build: AllReduceAddAttnResRmsNormSimplePushBuild
     world: int
     dtype: str
-    weight_dtype: str
-    contiguous: bool
     chunked: bool
     tail: bool
-    quantize_int4: bool
-    residual: bool
     zero_copy: bool
-    wave_size: int = WAVE_SIZE
 
     def format_template(self) -> str:
         b = self.build
-        common = (
-            f"kernels::{b.kernel}::Algorithm::{b.algorithm}",
-            format_protocol(b.protocol),
-        )
-        shape = (
-            str(self.world), str(b.tile_m), str(b.tile_n),
-        )  # fmt: skip
-        launch = (
-            str(b.block_x), str(b.block_y), str(self.wave_size), str(b.pack_bytes),
-            str(b.waves_per_eu), str(self.chunked).lower(), str(self.tail).lower(),
+        match self.dtype:
+            case "f16" | "bf16":
+                element_bytes = 2
+        args = (
+            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
+            "kernels::primitives::types::Protocol::simple_push",
+            str(b.quantization == "int4").lower(),
+            format_cpp_type(self.dtype),
+            str(self.world),
+            "1",
+            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
+            str(b.attn_res_blocks_per_step),
+            str(b.threads_per_block),
+            "1",
+            str(WAVE_SIZE),
+            str(PACK_BYTES),
+            str(b.waves_per_eu),
+            str(self.chunked).lower(),
+            str(self.tail).lower(),
             str(self.zero_copy).lower(),
-        )  # fmt: skip
-        args: tuple[str, ...]
-        match b.kernel:
-            case "all_reduce_add_attn_res_rms_norm":
-                args = (
-                    *common, str(self.quantize_int4).lower(),
-                    format_cpp_type(self.dtype),
-                    *shape, str(b.tile_k), *launch,
-                )  # fmt: skip
-        return f"kernels::{b.kernel}::{b.kernel}<{', '.join(args)}>"
+        )
+        return (
+            "kernels::all_reduce_add_attn_res_rms_norm::"
+            f"all_reduce_add_attn_res_rms_norm<{', '.join(args)}>"
+        )
+
+    def format_row(self) -> str:
+        b = self.build
+        return (
+            "    {.algorithm = "
+            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}, "
+            f".quantization = {format_quantization(b.quantization)}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
+            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
+            f".chunked = {str(self.chunked).lower()}, "
+            f".tail = {str(self.tail).lower()}, "
+            f".zero_copy = {str(self.zero_copy).lower()},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+        )
+
+
+# The all-reduce with AttnRes and RMSNorm on simple_pull.
+@dataclass(frozen=True)
+class AllReduceAddAttnResRmsNormSimplePullBuild:
+    algorithm: str
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    attn_res_blocks_per_step: int
+    waves_per_eu: int
+
+    def format_file_name(self) -> str:
+        return (
+            f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull_"
+            f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_"
+            f"w{self.waves_per_eu}.hip"
+        )
+
+    def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePullInstance"]:
+        int4 = self.quantization == "int4"
+        two_shot_exact = self.algorithm == "two_shot" and not int4
+        return [
+            AllReduceAddAttnResRmsNormSimplePullInstance(
+                self, world, dtype, chunked, tail, zero_copy
+            )
+            for dtype in DTYPES
+            for world in WORLDS
+            for chunked in (True, False)
+            for tail in ((True, False) if int4 else (False,))
+            for zero_copy in ((False, True) if two_shot_exact else (False,))
+        ]
+
+    @staticmethod
+    def format_table(
+        instances: list["AllReduceAddAttnResRmsNormSimplePullInstance"],
+    ) -> list[str]:
+        if not instances:
+            return [
+                (
+                    "inline const std::array<"
+                    "AllReduceAddAttnResRmsNormSimplePullInstance, 0> "
+                    "kAllReduceAddAttnResRmsNormSimplePullInstances{};"
+                )
+            ]
+        return [
+            (
+                "inline const AllReduceAddAttnResRmsNormSimplePullInstance "
+                "kAllReduceAddAttnResRmsNormSimplePullInstances[] = {"
+            ),
+            *(i.format_row() for i in instances),
+            "};",
+        ]
+
+
+@dataclass(frozen=True)
+class AllReduceAddAttnResRmsNormSimplePullInstance:
+    build: AllReduceAddAttnResRmsNormSimplePullBuild
+    world: int
+    dtype: str
+    chunked: bool
+    tail: bool
+    zero_copy: bool
+
+    def format_template(self) -> str:
+        b = self.build
+        match self.dtype:
+            case "f16" | "bf16":
+                element_bytes = 2
+        args = (
+            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
+            "kernels::primitives::types::Protocol::simple_pull",
+            str(b.quantization == "int4").lower(),
+            format_cpp_type(self.dtype),
+            str(self.world),
+            "1",
+            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
+            str(b.attn_res_blocks_per_step),
+            str(b.threads_per_block),
+            "1",
+            str(WAVE_SIZE),
+            str(PACK_BYTES),
+            str(b.waves_per_eu),
+            str(self.chunked).lower(),
+            str(self.tail).lower(),
+            str(self.zero_copy).lower(),
+        )
+        return (
+            "kernels::all_reduce_add_attn_res_rms_norm::"
+            f"all_reduce_add_attn_res_rms_norm<{', '.join(args)}>"
+        )
+
+    def format_row(self) -> str:
+        b = self.build
+        return (
+            "    {.algorithm = "
+            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}, "
+            f".quantization = {format_quantization(b.quantization)}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
+            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
+            f".chunked = {str(self.chunked).lower()}, "
+            f".tail = {str(self.tail).lower()}, "
+            f".zero_copy = {str(self.zero_copy).lower()},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+        )
+
+
+AllReduceAddAttnResRmsNormBuild = (
+    AllReduceAddAttnResRmsNormSimplePushBuild
+    | AllReduceAddAttnResRmsNormSimplePullBuild
+)
+AllReduceAddAttnResRmsNormInstance = (
+    AllReduceAddAttnResRmsNormSimplePushInstance
+    | AllReduceAddAttnResRmsNormSimplePullInstance
+)
+
+
+# Every build, of every op: what the tuned table's configs are made into.
+Build = AllReduceBuild | AllReduceAddRmsNormBuild | AllReduceAddAttnResRmsNormBuild
+Instance = (
+    AllReduceInstance | AllReduceAddRmsNormInstance | AllReduceAddAttnResRmsNormInstance
+)
 
 
 @dataclass(frozen=True)
@@ -940,26 +1093,18 @@ def format_quantization(quantization: str) -> str:
     return f"Quantization::{quantization}"
 
 
-def format_protocol(protocol: str) -> str:
-    return f"kernels::primitives::types::Protocol::{protocol}"
-
-
 # THE EDGE IN: the tuned table, each config decoded by its kernel and protocol
 # (its tag), a decoder a config type; an error names the arch and the config.
 
 
-def read_builds(
-    table: Path, archs: tuple[Arch, ...]
-) -> list[AllReduceBuild | AllReduceAddRmsNormBuild | SimpleBuild] | BuildsError:
+def read_builds(table: Path, archs: tuple[Arch, ...]) -> list[Build] | BuildsError:
     """The builds of every config of the table at the archs, each once."""
-    builds: list[AllReduceBuild | AllReduceAddRmsNormBuild | SimpleBuild] = []
+    builds: list[Build] = []
     raw: dict[str, Any] = json.loads(table.read_text())
     for arch in archs:
         for index, config in enumerate(raw.get(arch, {}).get("configs", [])):
             at = ConfigAt(table, arch, index)
-            build_result: (
-                AllReduceBuild | AllReduceAddRmsNormBuild | SimpleBuild | BuildsError
-            )
+            build_result: Build | BuildsError
             match config.get("kernel"), config.get("protocol"):
                 case "all_reduce", "simple_push":
                     build_result = decode_all_reduce_simple_push(config, at)
@@ -977,8 +1122,14 @@ def read_builds(
                     build_result = decode_all_reduce_add_rms_norm_simple_pull(
                         config, at
                     )
-                case "all_reduce_add_attn_res_rms_norm", _:
-                    build_result = decode_fused_simple(config, at)
+                case "all_reduce_add_attn_res_rms_norm", "simple_push":
+                    build_result = decode_all_reduce_add_attn_res_rms_norm_simple_push(
+                        config, at
+                    )
+                case "all_reduce_add_attn_res_rms_norm", "simple_pull":
+                    build_result = decode_all_reduce_add_attn_res_rms_norm_simple_pull(
+                        config, at
+                    )
                 case kernel, protocol:
                     build_result = ConfigTypeUnknownError(at, kernel, protocol)
             if isinstance(build_result, BuildsError):
@@ -1294,27 +1445,16 @@ def decode_all_reduce_add_rms_norm_simple_pull(
     )
 
 
-def decode_fused_simple(
+def decode_all_reduce_add_attn_res_rms_norm_simple_push(
     config: Mapping[str, Value], at: ConfigAt
-) -> SimpleBuild | BuildsError:
-    keys: tuple[str, ...]
-    match config["kernel"]:
-        case "all_reduce_add_attn_res_rms_norm" as kernel:
-            keys = (
-                "op", "kernel", "protocol", "algorithm", "quantization",
-                "bytes_per_thread", "threads_per_block",
-                "attn_res_blocks_per_step", "chunk_size", "waves_per_eu",
-                "blocks_per_grid",
-            )  # fmt: skip
-        case value:
-            return ConfigFieldRefusedError(at, "kernel", value)
+) -> AllReduceAddAttnResRmsNormSimplePushBuild | BuildsError:
+    keys = (
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
+        "chunk_size", "waves_per_eu", "blocks_per_grid",
+    )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
-    match config["protocol"]:
-        case "simple_push" | "simple_pull" as protocol:
-            pass
-        case value:
-            return ConfigFieldRefusedError(at, "protocol", value)
     match config["algorithm"]:
         case "one_shot" | "two_shot" as algorithm:
             pass
@@ -1339,7 +1479,7 @@ def decode_fused_simple(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config.get("attn_res_blocks_per_step", 1):
+    match config["attn_res_blocks_per_step"]:
         case int(attn_res_blocks_per_step) if (
             not isinstance(attn_res_blocks_per_step, bool)
             and attn_res_blocks_per_step >= 1
@@ -1360,40 +1500,82 @@ def decode_fused_simple(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    return SimpleBuild(
-        kernel, algorithm, protocol, quantization, bytes_per_thread,
-        threads_per_block, waves_per_eu, attn_res_blocks_per_step,
+    return AllReduceAddAttnResRmsNormSimplePushBuild(
+        algorithm,
+        quantization,
+        bytes_per_thread,
+        threads_per_block,
+        attn_res_blocks_per_step,
+        waves_per_eu,
+    )
+
+
+def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
+    config: Mapping[str, Value], at: ConfigAt
+) -> AllReduceAddAttnResRmsNormSimplePullBuild | BuildsError:
+    keys = (
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
+        "chunk_size", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
+    if tuple(config) != keys:
+        return ConfigKeysWrongError(at, tuple(config), keys)
+    match config["algorithm"]:
+        case "one_shot" | "two_shot" as algorithm:
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "algorithm", value)
+    match config["quantization"]:
+        case "exact" | "int4" as quantization:
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "quantization", value)
+    match config["bytes_per_thread"]:
+        case int(bytes_per_thread) if (
+            not isinstance(bytes_per_thread, bool) and bytes_per_thread >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "bytes_per_thread", value)
+    match config["threads_per_block"]:
+        case int(threads_per_block) if (
+            not isinstance(threads_per_block, bool) and threads_per_block >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "threads_per_block", value)
+    match config["attn_res_blocks_per_step"]:
+        case int(attn_res_blocks_per_step) if (
+            not isinstance(attn_res_blocks_per_step, bool)
+            and attn_res_blocks_per_step >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "attn_res_blocks_per_step", value)
+    match config["waves_per_eu"]:
+        case int(waves_per_eu) if (
+            not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "waves_per_eu", value)
+    if quantization == "int4" and algorithm != "two_shot":
+        return Int4NotTwoShotError(at, algorithm)
+    if threads_per_block % WAVE_SIZE:
+        return BlockNotWholeWavesError(at, threads_per_block)
+    if threads_per_block * bytes_per_thread % 2:
+        return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
+    return AllReduceAddAttnResRmsNormSimplePullBuild(
+        algorithm,
+        quantization,
+        bytes_per_thread,
+        threads_per_block,
+        attn_res_blocks_per_step,
+        waves_per_eu,
+    )
 
 
 # THE CORE: each build's instances, and the files' text.
-
-
-def list_fused_instances(build: SimpleBuild) -> list[Instance]:
-    b = build.flatten()
-    int4 = b.quantization == "int4"
-    tails = ((True, True), (False, True)) if int4 else ((False, False),)
-    # An exact two-shot's first shot reads its peers' registered inputs where
-    # they are when captured (ZERO_COPY), by either Simple protocol, so it has
-    # a zero-copy twin. The host picks it, the table does not.
-    zero_copies = (
-        (False, True)
-        if b.algorithm == "two_shot" and b.quantization == "exact"
-        else (False,)
-    )
-    out: list[Instance] = []
-    for dtype in DTYPES:
-        for world in WORLDS:
-            for chunked in (True, False):
-                for tail, quantize_int4 in tails:
-                    for zero_copy in zero_copies:
-                        out.append(
-                            Instance(
-                                b, world, dtype, dtype, False, chunked, tail,
-                                quantize_int4, False, zero_copy,
-                            )
-                        )  # fmt: skip
-    return out
 
 
 def format_table_header() -> list[str]:
@@ -1416,7 +1598,7 @@ def format_table_header() -> list[str]:
 
 
 def generate_files(
-    builds: list[AllReduceBuild | AllReduceAddRmsNormBuild | SimpleBuild],
+    builds: list[Build],
 ) -> list[GeneratedFile]:
     """Every file the build reads: each host's instance tables, a .hip file a
     build that compiles the instances no earlier build did, each kernel's
@@ -1429,17 +1611,18 @@ def generate_files(
     lamport: list[AllReduceLamportInstance] = []
     rms_norm_push: list[AllReduceAddRmsNormSimplePushInstance] = []
     rms_norm_pull: list[AllReduceAddRmsNormSimplePullInstance] = []
-    attn_res: list[Instance] = []
+    attn_res_push: list[AllReduceAddAttnResRmsNormSimplePushInstance] = []
+    attn_res_pull: list[AllReduceAddAttnResRmsNormSimplePullInstance] = []
     held: dict[str, str] = {}
     files: list[
         tuple[
-            AllReduceBuild | AllReduceAddRmsNormBuild | SimpleBuild,
-            list[AllReduceInstance | AllReduceAddRmsNormInstance | Instance],
+            Build,
+            list[Instance],
         ]
     ] = []
     manifest: dict[str, list[dict[str, str | int]]] = {}
     for build in builds:
-        built: list[AllReduceInstance | AllReduceAddRmsNormInstance | Instance] = []
+        built: list[Instance] = []
         match build:
             case AllReduceSimplePushBuild():
                 push_built = build.list_instances()
@@ -1469,10 +1652,18 @@ def generate_files(
                     i for i in rms_norm_pull_built if i not in rms_norm_pull
                 ]
                 built += rms_norm_pull_built
-            case SimpleBuild():
-                attn_res_built = list_fused_instances(build)
-                attn_res += [i for i in attn_res_built if i not in attn_res]
-                built += attn_res_built
+            case AllReduceAddAttnResRmsNormSimplePushBuild():
+                attn_res_push_built = build.list_instances()
+                attn_res_push += [
+                    i for i in attn_res_push_built if i not in attn_res_push
+                ]
+                built += attn_res_push_built
+            case AllReduceAddAttnResRmsNormSimplePullBuild():
+                attn_res_pull_built = build.list_instances()
+                attn_res_pull += [
+                    i for i in attn_res_pull_built if i not in attn_res_pull
+                ]
+                built += attn_res_pull_built
         new = list(
             {
                 i.format_template(): i for i in built if i.format_template() not in held
@@ -1521,48 +1712,23 @@ def generate_files(
             + "\n",
         )
     )
-    for kernel, kernel_rows in (("all_reduce_add_attn_res_rms_norm", attn_res),):
-        name = "kInstances"
-        table = format_table_header()
-        if not kernel_rows:
-            table.append(
-                "inline const std::array<FusedSimpleInstance<"
-                f"kernels::{kernel}::Algorithm>, 0> {name}{{}};"
+    out.append(
+        GeneratedFile(
+            "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_builds.inc",
+            "\n".join(
+                [
+                    *format_table_header(),
+                    *AllReduceAddAttnResRmsNormSimplePushBuild.format_table(
+                        attn_res_push
+                    ),
+                    *AllReduceAddAttnResRmsNormSimplePullBuild.format_table(
+                        attn_res_pull
+                    ),
+                ]
             )
-        else:
-            table.append(
-                f"inline const FusedSimpleInstance<kernels::{kernel}::Algorithm> "
-                f"{name}[] = {{"
-            )
-            for i in kernel_rows:
-                b = i.build
-                table.append(
-                    "    {.algorithm = "
-                    f"kernels::{kernel}::Algorithm::{b.algorithm}, "
-                    f".protocol = {format_protocol(b.protocol)}, "
-                    f".quantization = {format_quantization(b.quantization)}, "
-                    f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
-                    f".threads_per_block = {b.block_x}, "
-                    f".attn_res_blocks_per_step = {b.tile_k}, "
-                    f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
-                    f".wave_size = {i.wave_size}, "
-                    f".dtype = at::ScalarType::{format_scalar_type(i.dtype)}, "
-                    ".weight_dtype = "
-                    f"at::ScalarType::{format_scalar_type(i.weight_dtype)}, "
-                    f".chunked = {str(i.chunked).lower()}, "
-                    f".tail = {str(i.tail).lower()}, "
-                    f".quantize_int4 = {str(i.quantize_int4).lower()}, "
-                    f".residual = {str(i.residual).lower()}, "
-                    f".zero_copy = {str(i.zero_copy).lower()},\n"
-                    f"     .kernel = reinterpret_cast<void*>(&{i.format_template()})}},"
-                )
-            table.append("};")
-        out.append(
-            GeneratedFile(
-                f"hip_custom_communicator_{kernel}_builds.inc",
-                "\n".join(table) + "\n",
-            )
+            + "\n",
         )
+    )
 
     # Every kernel instance, compiled in its build's own file, is declared in
     # its kernel's file (its namespace), so no includer instantiates one.
@@ -1599,8 +1765,10 @@ def generate_files(
                 AllReduceAddRmsNormSimplePullBuild()
             ):
                 kernel = "all_reduce_add_rms_norm"
-            case SimpleBuild():
-                kernel = build.kernel
+            case AllReduceAddAttnResRmsNormSimplePushBuild() | (
+                AllReduceAddAttnResRmsNormSimplePullBuild()
+            ):
+                kernel = "all_reduce_add_attn_res_rms_norm"
             case _:
                 kernel = "all_reduce"
         declared[kernel] += [

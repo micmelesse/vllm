@@ -12,6 +12,7 @@ import torch.distributed as dist
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormAlgorithm,
+    AllReduceAddAttnResRmsNormConfig,
     AllReduceAddRmsNormAlgorithm,
     AllReduceAddRmsNormConfig,
     AllReduceAlgorithm,
@@ -21,7 +22,6 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceSimplePullConfig,
     AllReduceSimplePushConfig,
     HipCustomCommunicator,
-    Protocol,
 )
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
@@ -374,9 +374,9 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
 
                 q = comm.arguments.quantization
                 forced = [
-                    comm.add_attn_res_rms_norm_kernel_config(a, p, rows, HIDDEN, q)
+                    comm.add_attn_res_rms_norm_kernel_config(kind, a, rows, HIDDEN, q)
+                    for kind in get_args(AllReduceAddAttnResRmsNormConfig)
                     for a in get_args(AllReduceAddAttnResRmsNormAlgorithm)
-                    for p in get_args(Protocol)
                 ]
                 for config in [None, *(c for c in forced if c is not None)]:
                     got_blocks = blocks.clone()
@@ -867,11 +867,11 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                     else:
                         forced = [
                             c
+                            for kind in get_args(AllReduceAddAttnResRmsNormConfig)
                             for a in get_args(AllReduceAddAttnResRmsNormAlgorithm)
-                            for p in get_args(Protocol)
                             if (
                                 c := comm.add_attn_res_rms_norm_kernel_config(
-                                    a, p, rows, cols, q
+                                    kind, a, rows, cols, q
                                 )
                             )
                             is not None

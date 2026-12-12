@@ -78,25 +78,35 @@ enum class Error : int {
   block_rows_do_not_divide_world = 44,
 };
 
-// An instance of the AttnRes op's Simple case (not yet a struct a protocol):
-// its algorithm, protocol, quantization and knobs, and what the host picks it
-// by (builds.py).
-template <typename ALGORITHM>
-struct FusedSimpleInstance {
-  ALGORITHM algorithm;
-  Protocol protocol;
+// The all-reduce with AttnRes and RMSNorm's instances, a struct a protocol:
+// its knobs, and what its host picks an instance by (builds.py writes a table
+// of each).
+
+// The all-reduce with AttnRes and RMSNorm on simple_push. Its weights are the
+// input's dtype. An exact two-shot has a zero-copy twin (ZERO_COPY), picked
+// for a captured launch.
+struct AllReduceAddAttnResRmsNormSimplePushInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  // The Simple knobs; attn_res_blocks_per_step is the AttnRes op's, 1 for the
-  // others.
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
       waves_per_eu;
   int world, wave_size;
-  at::ScalarType dtype, weight_dtype;
-  bool chunked, tail, quantize_int4, residual;
-  // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
-  // an exact two-shot (the plain one's simple_pull, a fused one's first
-  // shot), picked for a captured launch, not tuned.
-  bool zero_copy;
+  at::ScalarType dtype;
+  bool chunked, tail, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with AttnRes and RMSNorm on simple_pull. Its weights are the
+// input's dtype. An exact two-shot has a zero-copy twin (ZERO_COPY), picked
+// for a captured launch.
+struct AllReduceAddAttnResRmsNormSimplePullInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
+      waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked, tail, zero_copy;
   void* kernel;
 };
 
