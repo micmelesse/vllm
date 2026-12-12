@@ -322,17 +322,31 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
     return common::error_code(Error::hip_failed);
   grid_x = std::min<int64_t>(grid_x, blocks_a_cu * s.device.compute_units);
 
-  // A row of the inbox: a part (the two-shot's no longer than its share).
-  int64_t row_elems = part;
-  if (two_shot) {
-    const int64_t units = (m * n + kPackBytes / e - 1) / (kPackBytes / e);
-    row_elems =
-        std::min(part, (units + s.world - 1) / s.world * (kPackBytes / e));
-  }
-  const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(s, Protocol::lamport, grid_x, row_elems,
-                                      e, kPackBytes, false, 0);
-  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+  // Lamport's buffers: fixed rows, a row a block in each of kLamportBanks
+  // banks, so a row keeps its place from launch to launch (the data is the
+  // signal); each rank's inbox a slot a writer. A part fits a row and the
+  // grid the rows (above).
+  const SymmetricMemory& memory = s.symmetric;
+  const int64_t row = memory.unfenced_slot_bytes / e;
+  ProtocolBuffers protocol_buffers;
+  protocol_buffers.protocol = Protocol::lamport;
+  LamportBuffers& lamport = protocol_buffers.lamport;
+  lamport = LamportBuffers{};
+  lamport.rank = s.rank;
+  for (int r = 0; r < s.world; ++r)
+    lamport.inbox.ptrs[r] = memory.lamport_inboxes[r];
+  lamport.inbox.own = memory.lamport_inboxes[s.rank];
+  lamport.inbox.stride_slot = kLamportBanks * memory.lamport_blocks * row;
+  lamport.inbox.stride_m = row;
+  lamport.inbox.stride_n = 1;
+  lamport.inbox.size_slot = s.world;
+  lamport.inbox.size_m =
+      static_cast<int>(kLamportBanks * memory.lamport_blocks);
+  lamport.inbox.size_n = static_cast<int>(row);
+  lamport.steps = {s.steps + static_cast<int>(Protocol::lamport) *
+                                 s.step_blocks * kStepWaves,
+                   int64_t{kStepWaves}, int64_t{1},
+                   static_cast<int>(s.step_blocks), kStepWaves};
 
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(s.device.wave_size),
@@ -344,7 +358,7 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
         static_cast<const T*>(input.data_ptr()), input.stride(0),
         input.stride(1), static_cast<int>(m), static_cast<int>(n),
         static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
-        static_cast<int>(m), static_cast<int>(n), *protocol_buffers,
+        static_cast<int>(m), static_cast<int>(n), protocol_buffers,
         common::empty_inputs_buffer(), 0);
   };
   if (dtype == at::ScalarType::BFloat16)

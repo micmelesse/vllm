@@ -112,36 +112,6 @@ inline std::optional<LlBuffers> layout_ll_buffers(
       s.timeout_ticks};
 }
 
-// Lamport's: fixed rows, a row a block in each of kLamportBanks banks, so a
-// row keeps its place from launch to launch (the data is the signal).
-inline std::optional<LamportBuffers> layout_lamport_buffers(
-    const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
-    int64_t pack_bytes) {
-  const SymmetricMemory& m = s.symmetric;
-  const int64_t e = elem_bytes;
-  if ((row_elems * e + pack_bytes - 1) / pack_bytes * pack_bytes >
-          m.unfenced_slot_bytes ||
-      blocks > m.lamport_blocks)
-    return std::nullopt;
-  const int64_t row = m.unfenced_slot_bytes / e;
-  LamportBuffers buffers{};
-  buffers.rank = s.rank;
-  for (int r = 0; r < s.world; ++r)
-    buffers.inbox.ptrs[r] = m.lamport_inboxes[r];
-  buffers.inbox.own = m.lamport_inboxes[s.rank];
-  buffers.inbox.stride_slot = kLamportBanks * m.lamport_blocks * row;
-  buffers.inbox.stride_m = row;
-  buffers.inbox.stride_n = 1;
-  buffers.inbox.size_slot = s.world;
-  buffers.inbox.size_m = static_cast<int>(kLamportBanks * m.lamport_blocks);
-  buffers.inbox.size_n = static_cast<int>(row);
-  buffers.steps = {s.steps + static_cast<int>(Protocol::lamport) *
-                                 s.step_blocks * kStepWaves,
-                   int64_t{kStepWaves}, int64_t{1},
-                   static_cast<int>(s.step_blocks), kStepWaves};
-  return buffers;
-}
-
 // simple_push's: fixed regions (REGIONS), a block's own in each of
 // kSimpleBanks banks (a phase a bank), each the region's chunk a writer. A
 // launch's rows fill its own chunk (`chunk_bytes`, its config's chunk_size, at
@@ -207,8 +177,8 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
       0u};
 }
 
-// The launch's case, by its config's protocol. LL and Lamport take no chunk
-// (`chunk_bytes` 0): a config that gives them one is refused.
+// The launch's case, by its config's protocol. LL takes no chunk (`chunk_bytes`
+// 0): a config that gives it one is refused.
 inline std::optional<ProtocolBuffers> layout_protocol_buffers(
     const CommsState& s, Protocol protocol, int64_t blocks, int64_t row_elems,
     int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4,
@@ -224,14 +194,9 @@ inline std::optional<ProtocolBuffers> layout_protocol_buffers(
       protocol_buffers.ll = *ll;
       return protocol_buffers;
     }
-    case Protocol::lamport: {
-      if (chunk_bytes != 0) return std::nullopt;
-      const std::optional<LamportBuffers> lamport =
-          layout_lamport_buffers(s, blocks, row_elems, elem_bytes, pack_bytes);
-      if (!lamport) return std::nullopt;
-      protocol_buffers.lamport = *lamport;
-      return protocol_buffers;
-    }
+    // Lamport's is laid out by its own launch (all_reduce_lamport).
+    case Protocol::lamport:
+      return std::nullopt;
     case Protocol::simple_push: {
       const std::optional<SimplePushBuffers> simple_push =
           layout_simple_push_buffers(s, blocks, row_elems, elem_bytes,
