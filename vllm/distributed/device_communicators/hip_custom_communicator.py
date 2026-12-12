@@ -217,6 +217,14 @@ class Build:
             pack_bytes=config.pack_bytes,
         )
 
+    def runs_at(self, world: int) -> bool:
+        """Whether the build is built and launched at this world: its rows of
+        threads divide the ranks; a Lamport build's waves are its peers, one
+        a rank (builds.py)."""
+        if self.protocol == "lamport":
+            return self.block_y == world
+        return world % self.block_y == 0
+
 
 @dataclass(frozen=True)
 class AllReduceConfig:
@@ -368,6 +376,7 @@ class TunedTable:
         def takes(c: Config, moving: Quantization) -> bool:
             return (
                 c.kernel == kernel
+                and Build.of(c).runs_at(world)
                 and c.algorithm == algorithm
                 and c.protocol == protocol
                 and c.quantization == moving

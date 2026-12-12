@@ -195,7 +195,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
             if (
                 c.kernel == "all_reduce"
                 and c.quantization == q
-                and world % c.block_y == 0
+                and Build.of(c).runs_at(world)
             ):
                 builds.setdefault(Build.of(c), c)
         for rows in NUM_TOKENS:
