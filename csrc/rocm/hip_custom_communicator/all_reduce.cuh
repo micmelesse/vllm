@@ -13,19 +13,22 @@ namespace hip_custom_communicator::all_reduce {
 using namespace types;
 using namespace constants;
 
-// The all-reduce's Simple case: its algorithm, protocol (simple_push or
-// simple_pull), quantization and knobs. A block is threads_per_block threads in
-// one row, a tile threads_per_block by bytes_per_thread; the grid is
-// blocks_per_grid blocks, each a region of the Simple inbox; a phase carries
-// chunk_size bytes to a peer (REGIONS).
+// The all-reduce on a Simple protocol (PROTOCOL, simple_push or simple_pull,
+// each its own op below): its algorithm, quantization and knobs. A block is
+// threads_per_block threads in one row, a tile threads_per_block by
+// bytes_per_thread; the grid is blocks_per_grid blocks, each a region of the
+// Simple inbox; a phase carries chunk_size bytes to a peer (REGIONS).
+template <Protocol PROTOCOL>
 ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
                             torch::Tensor& output,
                             const std::string& algorithm_name,
-                            const std::string& protocol_name,
                             const std::string& quantization_name,
                             int64_t bytes_per_thread, int64_t threads_per_block,
                             int64_t chunk_size, int64_t waves_per_eu,
                             int64_t blocks_per_grid) {
+  static_assert(PROTOCOL == Protocol::simple_push ||
+                PROTOCOL == Protocol::simple_pull);
+  constexpr Protocol protocol = PROTOCOL;
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -62,13 +65,6 @@ ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
     algorithm = kernels::all_reduce::Algorithm::two_shot;
   else
     return common::error_code(Error::no_such_kernel);
-  Protocol protocol;
-  if (protocol_name == "simple_push")
-    protocol = Protocol::simple_push;
-  else if (protocol_name == "simple_pull")
-    protocol = Protocol::simple_pull;
-  else
-    return common::error_code(Error::no_such_protocol);
   if (quantization_name != "exact" && quantization_name != "int4")
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
@@ -149,8 +145,9 @@ ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return common::error_code(Error::hip_failed);
-  const bool zero_copy = capture == hipStreamCaptureStatusActive && two_shot &&
-                         protocol == Protocol::simple_pull && !quantize_int4;
+  const bool zero_copy = PROTOCOL == Protocol::simple_pull &&
+                         capture == hipStreamCaptureStatusActive && two_shot &&
+                         !quantize_int4;
   InputTables& tables = s.input_tables;
   const int64_t slot = zero_copy ? common::free_slot(tables) : -1;
   if (zero_copy && slot < 0) return common::error_code(Error::tables_full);
@@ -165,17 +162,25 @@ ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
   if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
   void* kernel = nullptr;
 
-  for (const auto& i : kAllReduceSimpleInstances)
-    if (i.algorithm == algorithm && i.protocol == protocol &&
-        i.quantization ==
-            (int4_config ? Quantization::int4 : Quantization::exact) &&
-        i.bytes_per_thread == bytes_per_thread &&
-        i.threads_per_block == threads_per_block &&
-        i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.contiguous == contiguous && i.tail == tail &&
-        i.zero_copy == zero_copy)
-      kernel = i.kernel;
+  // The protocol's own table (builds.py); only simple_pull's has zero-copy
+  // twins.
+  const auto picks = [&](const auto& i) {
+    return i.algorithm == algorithm &&
+           i.quantization ==
+               (int4_config ? Quantization::int4 : Quantization::exact) &&
+           i.bytes_per_thread == bytes_per_thread &&
+           i.threads_per_block == threads_per_block &&
+           i.waves_per_eu == waves_per_eu && i.world == s.world &&
+           i.wave_size == s.device.wave_size && i.dtype == dtype &&
+           i.contiguous == contiguous && i.tail == tail;
+  };
+  if constexpr (PROTOCOL == Protocol::simple_push) {
+    for (const auto& i : kAllReduceSimplePushInstances)
+      if (picks(i)) kernel = i.kernel;
+  } else {
+    for (const auto& i : kAllReduceSimplePullInstances)
+      if (picks(i) && i.zero_copy == zero_copy) kernel = i.kernel;
+  }
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
   hipFuncAttributes attributes;
@@ -222,6 +227,27 @@ ErrorCode all_reduce_simple(int64_t state, torch::Tensor& input,
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
   return std::nullopt;
+}
+
+// The all-reduce on simple_push and on simple_pull, each its own op.
+ErrorCode all_reduce_simple_push(
+    int64_t state, torch::Tensor& input, torch::Tensor& output,
+    const std::string& algorithm, const std::string& quantization,
+    int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
+  return all_reduce_simple<Protocol::simple_push>(
+      state, input, output, algorithm, quantization, bytes_per_thread,
+      threads_per_block, chunk_size, waves_per_eu, blocks_per_grid);
+}
+
+ErrorCode all_reduce_simple_pull(
+    int64_t state, torch::Tensor& input, torch::Tensor& output,
+    const std::string& algorithm, const std::string& quantization,
+    int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
+  return all_reduce_simple<Protocol::simple_pull>(
+      state, input, output, algorithm, quantization, bytes_per_thread,
+      threads_per_block, chunk_size, waves_per_eu, blocks_per_grid);
 }
 
 // The all-reduce's Lamport case: its algorithm and its knobs, the bytes a

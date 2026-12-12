@@ -21,7 +21,8 @@ constexpr std::array<int, 3> kWorlds = {2, 4, 8};
 // A kernel of the all-reduce the build compiled, any case's (open asks the
 // device for it to see that it has kernels); none when the build has none.
 inline void* any_all_reduce_kernel() {
-  for (const auto& i : kAllReduceSimpleInstances) return i.kernel;
+  for (const auto& i : kAllReduceSimplePushInstances) return i.kernel;
+  for (const auto& i : kAllReduceSimplePullInstances) return i.kernel;
   for (const auto& i : kAllReduceLlInstances) return i.kernel;
   for (const auto& i : kAllReduceLamportInstances) return i.kernel;
   return nullptr;

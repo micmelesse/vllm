@@ -12,11 +12,11 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
 from pathlib import Path
 from types import FrameType
-from typing import Any, ClassVar, Literal, cast, final, get_args
+from typing import Any, ClassVar, Literal, cast, final, get_args, get_type_hints
 
 import torch
 import torch.distributed as dist
@@ -29,7 +29,8 @@ logger = init_logger(__name__)
 __all__ = [
     "HipCustomCommunicator",
     "AllReduceConfig",
-    "AllReduceSimpleConfig",
+    "AllReduceSimplePushConfig",
+    "AllReduceSimplePullConfig",
     "AllReduceLLConfig",
     "AllReduceLamportConfig",
     "AllReduceAddRmsNormConfig",
@@ -37,6 +38,7 @@ __all__ = [
     "AllReduceAddAttnResRmsNormConfig",
     "AllReduceAddAttnResRmsNormSimpleConfig",
     "get_hip_custom_communicator",
+    "quantization_of",
 ]
 
 Op = Literal[
@@ -173,29 +175,19 @@ class Error(IntEnum):
     capture_raised = 119
 
 
-# The all-reduce on Simple, a case of its own: simple_push or simple_pull,
-# one-shot or two-shot, exact or INT4 (the two-shot). A block is one row of
-# threads_per_block threads covering a tile of bytes_per_thread each; the grid
-# is blocks_per_grid blocks, each a region of the Simple inbox and taking
-# tiles b, b + grid, ...; a phase carries chunk_size bytes to a peer, a row
-# counted at its exact width (NCCL's chunkSize). (all_reduce_simple,
-# all_reduce.cuh.)
-_SIMPLE_KNOBS = (
-    "bytes_per_thread",
-    "threads_per_block",
-    "chunk_size",
-    "waves_per_eu",
-    "blocks_per_grid",
-)
+# THE ALL-REDUCE'S CONFIGS, a type a protocol: the type is the protocol (the
+# tuned table's tag), its fields its knobs, in the table's order. Each runs on
+# its own op (all_reduce.cuh).
 
 
+# The all-reduce on simple_push: one-shot or two-shot, exact or INT4 (the
+# two-shot). A block is one row of threads_per_block threads covering a tile
+# of bytes_per_thread each; the grid is blocks_per_grid blocks, each a region
+# of the Simple inbox and taking tiles b, b + grid, ...; a phase carries
+# chunk_size bytes to a peer, a row counted at its exact width (NCCL's
+# chunkSize), whole _CHUNK_ALIGN units.
 @dataclass(frozen=True)
-class AllReduceSimpleConfig:
-    kernel: ClassVar[str] = "all_reduce"
-    knobs: ClassVar[tuple[str, ...]] = _SIMPLE_KNOBS
-    algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAlgorithm)
-    pack_bytes: ClassVar[int] = 16
-    protocol: Protocol
+class AllReduceSimplePushConfig:
     algorithm: AllReduceAlgorithm
     quantization: Quantization
     bytes_per_thread: int
@@ -203,6 +195,29 @@ class AllReduceSimpleConfig:
     chunk_size: int
     waves_per_eu: int
     blocks_per_grid: int
+
+
+# The all-reduce on simple_pull: simple_push's knobs. A captured exact
+# two-shot reads its peers' inputs where they are (zero-copy).
+@dataclass(frozen=True)
+class AllReduceSimplePullConfig:
+    algorithm: AllReduceAlgorithm
+    quantization: Quantization
+    bytes_per_thread: int
+    threads_per_block: int
+    chunk_size: int
+    waves_per_eu: int
+    blocks_per_grid: int
+
+
+# The fused ops' Simple knobs (not yet a type a protocol).
+_SIMPLE_KNOBS = (
+    "bytes_per_thread",
+    "threads_per_block",
+    "chunk_size",
+    "waves_per_eu",
+    "blocks_per_grid",
+)
 
 
 # The all-reduce with RMSNorm on Simple, a case of its own: the all-reduce's
@@ -251,57 +266,35 @@ class AllReduceAddAttnResRmsNormSimpleConfig:
     blocks_per_grid: int
 
 
-# The all-reduce on Lamport, a case of the config of its own: its algorithm
-# and its knobs. A block is a wave a peer (64 by world threads) and the grid
-# covers the input, both derived at launch (all_reduce_lamport,
-# all_reduce.cuh); Lamport moves exact values in 16-byte packs. The knobs: the
-# bytes a thread moves of a part (a part, 64 threads of it, fits an inbox row)
-# and the compiler's waves an EU.
-_LAMPORT_KNOBS: Mapping[str, tuple[int, ...]] = {
-    "bytes_per_thread": (16, 32),
-    "waves_per_eu": (1,),
-}
-# Its grid's knob: the blocks, any whole number from 1, each taking ranges b,
-# b + grid, ... (one with none idles). A launch's, not a build's: a grid past
-# the inbox's rows or the resident blocks is refused.
-_LAMPORT_LAUNCH_KNOBS = ("blocks_per_grid",)
-
-
+# The all-reduce on Lamport: exact, 16-byte packs. A block is a wave a peer
+# (64 by world threads), derived at launch. The knobs: the bytes a thread
+# moves of a part (a part, 64 threads of it, fits an inbox row; one of
+# _LAMPORT_KNOBS), the compiler's waves an EU, and the grid's blocks, any
+# whole number from 1, each taking ranges b, b + grid, ... (a grid past the
+# inbox's rows or the resident blocks is refused).
 @dataclass(frozen=True)
 class AllReduceLamportConfig:
-    kernel: ClassVar[str] = "all_reduce"
-    protocol: ClassVar[Protocol] = "lamport"
-    algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAlgorithm)
-    quantization: ClassVar[Quantization] = "exact"
-    pack_bytes: ClassVar[int] = 16
     algorithm: AllReduceAlgorithm
     bytes_per_thread: int
     waves_per_eu: int
     blocks_per_grid: int
 
 
-# The all-reduce on LL, a case of its own: the one-shot, exact or INT4. A
-# block is rows_per_block rows of threads, each a share of the peers (world /
-# rows each), its threads_per_block / rows_per_block threads covering a tile
-# of bytes_per_thread each; the grid is blocks_per_grid blocks, each taking
-# tiles b, b + grid, ... (all_reduce_ll, all_reduce.cuh). Each knob a whole
-# number from 1, checked by the host and by builds.py.
-_LL_KNOBS = (
-    "bytes_per_thread",
-    "threads_per_block",
-    "rows_per_block",
-    "waves_per_eu",
-    "blocks_per_grid",
-)
+_LAMPORT_KNOBS: Mapping[str, tuple[int, ...]] = {
+    "bytes_per_thread": (16, 32),
+    "waves_per_eu": (1,),
+}
 
 
+# The all-reduce on LL: the one-shot, exact or INT4. A block is
+# rows_per_block rows of threads, each a share of the peers (world / rows
+# each), its threads_per_block / rows_per_block threads covering a tile of
+# bytes_per_thread each; the grid is blocks_per_grid blocks, each taking
+# tiles b, b + grid, ... Each knob a whole number from 1, checked by the host
+# and by builds.py.
 @dataclass(frozen=True)
 class AllReduceLLConfig:
-    kernel: ClassVar[str] = "all_reduce"
-    protocol: ClassVar[Protocol] = "ll"
-    algorithms: ClassVar[tuple[str, ...]] = ("one_shot",)
-    pack_bytes: ClassVar[int] = 16
-    algorithm: AllReduceAlgorithm
+    algorithm: Literal["one_shot"]
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
@@ -315,21 +308,55 @@ class AllReduceLLConfig:
         return world % self.rows_per_block == 0
 
 
-# The fused ops' flat record; the all-reduce's configs are its cases.
-AllReduceConfig = AllReduceSimpleConfig | AllReduceLLConfig | AllReduceLamportConfig
+AllReduceConfig = (
+    AllReduceSimplePushConfig
+    | AllReduceSimplePullConfig
+    | AllReduceLLConfig
+    | AllReduceLamportConfig
+)
+# The all-reduce's config types by their tuned table tag.
+_ALL_REDUCE_CONFIGS: Mapping[Protocol, type[AllReduceConfig]] = {
+    "simple_push": AllReduceSimplePushConfig,
+    "simple_pull": AllReduceSimplePullConfig,
+    "ll": AllReduceLLConfig,
+    "lamport": AllReduceLamportConfig,
+}
+
+
+def quantization_of(config: "Config") -> Quantization:
+    """What a config moves: Lamport moves exact values; the others say."""
+    match config:
+        case AllReduceLamportConfig():
+            return "exact"
+        case _:
+            return config.quantization
+
+
 AllReduceAddRmsNormConfig = AllReduceAddRmsNormSimpleConfig
 AllReduceAddAttnResRmsNormConfig = AllReduceAddAttnResRmsNormSimpleConfig
-# The Simple cases, of every op: the all-reduce's fields, and the op's own.
+# The configs on a Simple protocol, of every op: each holds a region of the
+# Simple inbox (simple_regions).
 SimpleConfig = (
-    AllReduceSimpleConfig
+    AllReduceSimplePushConfig
+    | AllReduceSimplePullConfig
     | AllReduceAddRmsNormSimpleConfig
     | AllReduceAddAttnResRmsNormSimpleConfig
 )
 Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
-_SIMPLE_CONFIGS: Mapping[str, type[SimpleConfig]] = {
-    c.kernel: c for c in get_args(SimpleConfig)
+# Each op's config types.
+_OP_CONFIGS: Mapping[str, Any] = {
+    "all_reduce": AllReduceConfig,
+    "all_reduce_add_rms_norm": AllReduceAddRmsNormConfig,
+    "all_reduce_add_attn_res_rms_norm": AllReduceAddAttnResRmsNormConfig,
 }
-_KERNELS = tuple(_SIMPLE_CONFIGS)
+# The fused ops' Simple configs, by their kernel (not yet a type a protocol).
+FusedSimpleConfig = (
+    AllReduceAddRmsNormSimpleConfig | AllReduceAddAttnResRmsNormSimpleConfig
+)
+_FUSED_SIMPLE_CONFIGS: Mapping[str, type[FusedSimpleConfig]] = {
+    c.kernel: c
+    for c in (AllReduceAddRmsNormSimpleConfig, AllReduceAddAttnResRmsNormSimpleConfig)
+}
 
 
 @dataclass(frozen=True)
@@ -372,12 +399,6 @@ class TunedTable:
             and i.mode == _MODES[quantization]
             and i.world == world
         ]
-        fitting = [
-            (i, c)
-            for i, c in tuned
-            if all(cols * _DTYPE_BYTES[i.dtype] % pack == 0 for pack in (c.pack_bytes,))
-        ]
-        tuned = fitting or tuned
         width = min((i.hidden for i, _ in tuned), key=lambda h: abs(h - cols))
         answer = min(
             ((i, c) for i, c in tuned if i.hidden == width),
@@ -388,55 +409,47 @@ class TunedTable:
 
     def kernel_config(
         self,
-        kernel: str,
-        algorithm: Algorithm,
-        protocol: Protocol,
+        kind: type[AllReduceConfig],
+        algorithm: AllReduceAlgorithm,
         rows: int,
         cols: int,
         quantization: Quantization,
         world: int,
-    ) -> Config | None:
-        assert kernel in _KERNELS, f"no op's kernel is {kernel}"
-        # An LL or Simple config's build: its knobs but the launch's, and its
-        # quantization.
-        case_builds = {
-            replace(c, blocks_per_grid=1, chunk_size=0)
-            if isinstance(c, SimpleConfig)
-            else replace(c, blocks_per_grid=1)
-            for c in self.configs
-            if isinstance(c, AllReduceLLConfig | SimpleConfig)
-        }
+    ) -> AllReduceConfig | None:
+        """The all-reduce config of type `kind` and `algorithm` that runs a
+        call of `rows` by `cols` moving `quantization`: the one picked nearest
+        the call, or the table's first if none is picked, its quantization the
+        call's where it has a build of it. An INT4 call takes an exact config
+        made INT4 where no INT4 one of the kind is tuned. None: the table has
+        no build of it."""
+        builds = {_build_of(c) for c in self.configs}
 
         def takes(c: Config, moving: Quantization) -> bool:
-            if not (
-                c.kernel == kernel
-                and c.algorithm == algorithm
-                and c.protocol == protocol
-                and c.quantization == moving
-            ):
+            if type(c) is not kind or c.algorithm != algorithm:
                 return False
-            # A Lamport config is built at every world, and exact.
-            if isinstance(c, AllReduceLamportConfig):
-                return quantization == "exact"
-            # An LL config at the worlds its rows divide, its build in the
-            # quantization asked for.
-            if isinstance(c, AllReduceLLConfig):
-                return c.runs_at(world) and (
-                    replace(c, blocks_per_grid=1, quantization=quantization)
-                    in case_builds
-                )
-            return (
-                replace(c, blocks_per_grid=1, chunk_size=0, quantization=quantization)
-                in case_builds
-            )
+            match c:
+                case AllReduceLamportConfig():
+                    return quantization == "exact"
+                case AllReduceLLConfig():
+                    return (
+                        c.quantization == moving
+                        and c.runs_at(world)
+                        and _build_of(replace(c, quantization=quantization)) in builds
+                    )
+                case AllReduceSimplePushConfig() | AllReduceSimplePullConfig():
+                    return (
+                        c.quantization == moving
+                        and _build_of(replace(c, quantization=quantization)) in builds
+                    )
+            return False
 
-        for moving in (
-            (quantization, "exact") if quantization == "int4" else (quantization,)
-        ):
-            found = []
-            for i, pick in self.picks.items():
-                if i.world == world and takes(pick, moving):
-                    found.append((i, pick))
+        for moving in (quantization, "exact") if quantization == "int4" else ("exact",):
+            found = [
+                (i, c)
+                for i, c in self.picks.items()
+                if i.world == world and takes(c, moving)
+            ]
+            config: Config | None
             if found:
                 width = min((i.hidden for i, _ in found), key=lambda h: abs(h - cols))
                 _, config = min(
@@ -447,15 +460,84 @@ class TunedTable:
                     ),
                 )
             else:
-                first = next((c for c in self.configs if takes(c, moving)), None)
+                config = next((c for c in self.configs if takes(c, moving)), None)
+            match config:
+                case AllReduceLamportConfig():
+                    return config
+                case (
+                    AllReduceSimplePushConfig()
+                    | AllReduceSimplePullConfig()
+                    | AllReduceLLConfig()
+                ):
+                    return replace(config, quantization=quantization)
+        return None
+
+    def fused_kernel_config(
+        self,
+        kernel: str,
+        algorithm: Algorithm,
+        protocol: Protocol,
+        rows: int,
+        cols: int,
+        quantization: Quantization,
+        world: int,
+    ) -> Config | None:
+        """A fused op's kernel_config, by its kernel and protocol (until its
+        configs are a type a protocol)."""
+        assert kernel in _FUSED_SIMPLE_CONFIGS, f"no fused op's kernel is {kernel}"
+        builds = {_build_of(c) for c in self.configs}
+
+        def takes(c: Config, moving: Quantization) -> bool:
+            return (
+                isinstance(c, _FUSED_SIMPLE_CONFIGS[kernel])
+                and isinstance(c, FusedSimpleConfig)
+                and c.algorithm == algorithm
+                and c.protocol == protocol
+                and c.quantization == moving
+                and _build_of(replace(c, quantization=quantization)) in builds
+            )
+
+        for moving in (quantization, "exact") if quantization == "int4" else ("exact",):
+            found = [
+                (i, pick)
+                for i, pick in self.picks.items()
+                if i.world == world
+                and isinstance(pick, FusedSimpleConfig)
+                and takes(pick, moving)
+            ]
+            if found:
+                width = min((i.hidden for i, _ in found), key=lambda h: abs(h - cols))
+                _, config = min(
+                    ((i, c) for i, c in found if i.hidden == width),
+                    key=lambda ic: (
+                        abs(ic[0].tokens * ic[0].hidden - rows * cols),
+                        ic[0].tokens,
+                    ),
+                )
+            else:
+                first = next(
+                    (
+                        c
+                        for c in self.configs
+                        if isinstance(c, FusedSimpleConfig) and takes(c, moving)
+                    ),
+                    None,
+                )
                 if first is None:
                     continue
                 config = first
-            if isinstance(config, AllReduceLamportConfig):
-                return config
-            if config is not None:
-                return replace(config, quantization=quantization)
+            return replace(config, quantization=quantization)
         return None
+
+
+def _build_of(c: Config) -> Config:
+    """A config's build: the config, its launch's knobs (a grid, a chunk)
+    zeroed, so configs that differ only in them are one build."""
+    match c:
+        case AllReduceLamportConfig() | AllReduceLLConfig():
+            return replace(c, blocks_per_grid=0)
+        case _:
+            return replace(c, blocks_per_grid=0, chunk_size=0)
 
 
 @dataclass
@@ -550,9 +632,10 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     configs: list[Config] = []
     for i, c in enumerate(raw["configs"]):
         where = f"the tuned table: configs[{i}]"
-        # The all-reduce's configs are its cases, decoded by protocol.
-        if c.get("kernel") in _KERNELS and c.get("kernel") != "all_reduce":
-            fused = _decode_simple(c, _SIMPLE_CONFIGS[c["kernel"]])
+        # A fused op's config is on Simple; the all-reduce's are a type a
+        # protocol, by their tag.
+        if c.get("kernel") in _FUSED_SIMPLE_CONFIGS:
+            fused = _decode_simple(c, _FUSED_SIMPLE_CONFIGS[c["kernel"]])
             if isinstance(fused, str):
                 logger.error(
                     "HipCustomCommunicator open: %s: %s",
@@ -562,14 +645,8 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 return Error.tuned_table_unsound
             configs.append(fused)
             continue
-        if c.get("kernel") == "all_reduce":
-            case = (
-                _decode_lamport(c)
-                if c.get("protocol") == "lamport"
-                else _decode_ll(c)
-                if c.get("protocol") == "ll"
-                else _decode_simple(c)
-            )
+        if c.get("kernel") == "all_reduce" and c.get("protocol") in _ALL_REDUCE_CONFIGS:
+            case = _decode_all_reduce(c, _ALL_REDUCE_CONFIGS[c["protocol"]])
             if isinstance(case, str):
                 logger.error(
                     "HipCustomCommunicator open: %s: %s",
@@ -582,7 +659,7 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
         logger.error(
             "HipCustomCommunicator open: %s: %s",
             Error.tuned_table_unsound.name,
-            f"{where}: {c.get('kernel')} is no kernel of {c.get('op')}",
+            f"{where}: no {c.get('kernel')} on {c.get('protocol')}",
         )
         return Error.tuned_table_unsound
     picks: dict[TunedInput, Config] = {}
@@ -664,14 +741,14 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 )
                 return Error.tuned_table_unsound
             config = configs[at]
-            if config.kernel != name:
+            if not isinstance(config, _OP_CONFIGS[name]):
                 logger.error(
                     "HipCustomCommunicator open: %s: %s",
                     Error.tuned_table_unsound.name,
-                    f"{where}: its config is {config.kernel}'s, not {name}'s",
+                    f"{where}: its config, {config}, is not {name}'s",
                 )
                 return Error.tuned_table_unsound
-            if tuned.mode == "exact" and config.quantization != "exact":
+            if tuned.mode == "exact" and quantization_of(config) != "exact":
                 logger.error(
                     "HipCustomCommunicator open: %s: %s",
                     Error.tuned_table_unsound.name,
@@ -700,62 +777,49 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     return TunedTable(picks, tuple(configs))
 
 
-def _decode_lamport(c: Mapping[str, Any]) -> AllReduceLamportConfig | str:
-    """An all-reduce config on Lamport: its op, kernel, protocol, algorithm
-    and knobs, in order, each knob one of its allowed values; or what is wrong
+def _decode_all_reduce(
+    c: Mapping[str, Any], kind: type[AllReduceConfig]
+) -> AllReduceConfig | str:
+    """An all-reduce config of type `kind` (its tag's): its op, kernel and
+    protocol, then the type's fields in order, each a whole number from 1 or
+    one of its Literal's values, and the type's own limits; or what is wrong
     with it."""
-    cls = AllReduceLamportConfig
-    keys = [
-        "op",
-        "kernel",
-        "protocol",
-        "algorithm",
-        *_LAMPORT_KNOBS,
-        *_LAMPORT_LAUNCH_KNOBS,
-    ]
+    names = [f.name for f in fields(kind)]
+    keys = ["op", "kernel", "protocol", *names]
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
-    if c["kernel"] != cls.kernel or c["op"] != _QUALIFIED + cls.kernel:
-        return f"Lamport is {cls.kernel}'s, not {c['kernel']} of {c['op']}"
-    if c["algorithm"] not in cls.algorithms:
-        return f"{cls.kernel} has no algorithm {c['algorithm']}"
-    for knob, allowed in _LAMPORT_KNOBS.items():
-        if c[knob] not in allowed:
-            return f"Lamport's {knob} is one of {allowed}, not {c[knob]}"
-    for knob in _LAMPORT_LAUNCH_KNOBS:
-        if not isinstance(c[knob], int) or isinstance(c[knob], bool) or c[knob] < 1:
-            return f"Lamport's {knob} is a whole number from 1, not {c[knob]}"
-    return cls(
-        c["algorithm"],
-        *(c[k] for k in _LAMPORT_KNOBS),
-        *(c[k] for k in _LAMPORT_LAUNCH_KNOBS),
-    )
-
-
-def _decode_ll(c: Mapping[str, Any]) -> AllReduceLLConfig | str:
-    """An all-reduce config on LL: its op, kernel, protocol, algorithm,
-    quantization and knobs, in order, each knob a whole number from 1; or what
-    is wrong with it."""
-    cls = AllReduceLLConfig
-    keys = ["op", "kernel", "protocol", "algorithm", "quantization", *_LL_KNOBS]
-    if list(c) != keys:
-        return f"has keys {list(c)}, not {keys}"
-    if c["op"] != _QUALIFIED + cls.kernel:
-        return f"LL is {cls.kernel}'s, not {c['op']}'s"
-    if c["algorithm"] not in cls.algorithms:
-        return f"LL's {cls.kernel} has no algorithm {c['algorithm']}"
-    if c["quantization"] not in get_args(Quantization):
-        return f"no quantization {c['quantization']}"
-    for knob in _LL_KNOBS:
-        if not isinstance(c[knob], int) or isinstance(c[knob], bool) or c[knob] < 1:
-            return f"LL's {knob} is a whole number from 1, not {c[knob]}"
-    return cls(c["algorithm"], c["quantization"], *(c[k] for k in _LL_KNOBS))
+    if c["op"] != _QUALIFIED + "all_reduce":
+        return f"an all_reduce config, not {c['op']}'s"
+    hints = get_type_hints(kind)
+    for name in names:
+        value = c[name]
+        if hints[name] is int:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                return f"{kind.__name__}'s {name} is a whole number from 1, not {value}"
+        elif value not in get_args(hints[name]):
+            return (
+                f"{kind.__name__}'s {name} is one of {get_args(hints[name])}, "
+                f"not {value}"
+            )
+    config = kind(**{name: c[name] for name in names})
+    match config:
+        case AllReduceLamportConfig():
+            for knob, allowed in _LAMPORT_KNOBS.items():
+                if c[knob] not in allowed:
+                    return f"Lamport's {knob} is one of {allowed}, not {c[knob]}"
+        case AllReduceSimplePushConfig() | AllReduceSimplePullConfig():
+            if config.chunk_size % _CHUNK_ALIGN:
+                return (
+                    f"chunk_size {config.chunk_size}: whole {_CHUNK_ALIGN}-byte units"
+                )
+    return config
 
 
 def _decode_simple(
-    c: Mapping[str, Any], cls: type[SimpleConfig] = AllReduceSimpleConfig
-) -> SimpleConfig | str:
-    """An op's config on Simple: its op, kernel, protocol, algorithm,
+    c: Mapping[str, Any],
+    cls: type[FusedSimpleConfig],
+) -> FusedSimpleConfig | str:
+    """A fused op's config on Simple: its op, kernel, protocol, algorithm,
     quantization and knobs, in order, each knob a whole number from 1 and its
     chunk whole INT4 scale alignments; or what is wrong with it."""
     keys = ["op", "kernel", "protocol", "algorithm", "quantization", *cls.knobs]
@@ -1099,55 +1163,70 @@ class HipCustomCommunicator:
             )
             assert isinstance(picked, AllReduceConfig), picked
             config = picked
-        if self.arguments.quantization == "exact" and config.quantization != "exact":
+        if (
+            self.arguments.quantization == "exact"
+            and quantization_of(config) != "exact"
+        ):
             raise AssertionError(
                 f"an exact communicator given an INT4 config: {config}"
             )
 
         if capturing:
             self.lifecycle.captured.append(f"all_reduce {config}")
-        if isinstance(config, AllReduceLLConfig):
-            error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_ll(
-                state=self.state.handle,
-                input=input,
-                output=output,
-                algorithm=config.algorithm,
-                quantization=config.quantization,
-                bytes_per_thread=config.bytes_per_thread,
-                threads_per_block=config.threads_per_block,
-                rows_per_block=config.rows_per_block,
-                waves_per_eu=config.waves_per_eu,
-                blocks_per_grid=config.blocks_per_grid,
-            )
-            if error is not None:
-                raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
-            return output
-        if isinstance(config, AllReduceLamportConfig):
-            error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_lamport(
-                state=self.state.handle,
-                input=input,
-                output=output,
-                algorithm=config.algorithm,
-                bytes_per_thread=config.bytes_per_thread,
-                waves_per_eu=config.waves_per_eu,
-                blocks_per_grid=config.blocks_per_grid,
-            )
-            if error is not None:
-                raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
-            return output
-        error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_simple(
-            state=self.state.handle,
-            input=input,
-            output=output,
-            algorithm=config.algorithm,
-            protocol=config.protocol,
-            quantization=config.quantization,
-            bytes_per_thread=config.bytes_per_thread,
-            threads_per_block=config.threads_per_block,
-            chunk_size=config.chunk_size,
-            waves_per_eu=config.waves_per_eu,
-            blocks_per_grid=config.blocks_per_grid,
-        )
+        match config:
+            case AllReduceSimplePushConfig():
+                error = (
+                    torch.ops._rocm_C.hip_custom_communicator_all_reduce_simple_push(
+                        state=self.state.handle,
+                        input=input,
+                        output=output,
+                        algorithm=config.algorithm,
+                        quantization=config.quantization,
+                        bytes_per_thread=config.bytes_per_thread,
+                        threads_per_block=config.threads_per_block,
+                        chunk_size=config.chunk_size,
+                        waves_per_eu=config.waves_per_eu,
+                        blocks_per_grid=config.blocks_per_grid,
+                    )
+                )
+            case AllReduceSimplePullConfig():
+                error = (
+                    torch.ops._rocm_C.hip_custom_communicator_all_reduce_simple_pull(
+                        state=self.state.handle,
+                        input=input,
+                        output=output,
+                        algorithm=config.algorithm,
+                        quantization=config.quantization,
+                        bytes_per_thread=config.bytes_per_thread,
+                        threads_per_block=config.threads_per_block,
+                        chunk_size=config.chunk_size,
+                        waves_per_eu=config.waves_per_eu,
+                        blocks_per_grid=config.blocks_per_grid,
+                    )
+                )
+            case AllReduceLLConfig():
+                error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_ll(
+                    state=self.state.handle,
+                    input=input,
+                    output=output,
+                    algorithm=config.algorithm,
+                    quantization=config.quantization,
+                    bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
+                    rows_per_block=config.rows_per_block,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
+            case AllReduceLamportConfig():
+                error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_lamport(
+                    state=self.state.handle,
+                    input=input,
+                    output=output,
+                    algorithm=config.algorithm,
+                    bytes_per_thread=config.bytes_per_thread,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
         return output
@@ -1505,6 +1584,22 @@ class HipCustomCommunicator:
     @final
     def kernel_config(
         self,
+        kind: type[AllReduceConfig],
+        algorithm: AllReduceAlgorithm,
+        rows: int,
+        cols: int,
+        quantization: Quantization = "exact",
+    ) -> AllReduceConfig | None:
+        """The all-reduce config of type `kind` and `algorithm` for a call of
+        `rows` by `cols` (TunedTable.kernel_config)."""
+        assert self.state is not None, "an open communicator has its state"
+        return self.state.tuned_table.kernel_config(
+            kind, algorithm, rows, cols, quantization, self.arguments.world
+        )
+
+    @final
+    def fused_kernel_config(
+        self,
         kernel: str,
         algorithm: Algorithm,
         protocol: Protocol,
@@ -1512,15 +1607,11 @@ class HipCustomCommunicator:
         cols: int,
         quantization: Quantization = "exact",
     ) -> Config | None:
+        """A fused op's config for a call of `rows` by `cols`, by its kernel
+        and protocol (TunedTable.fused_kernel_config)."""
         assert self.state is not None, "an open communicator has its state"
-        return self.state.tuned_table.kernel_config(
-            kernel,
-            algorithm,
-            protocol,
-            rows,
-            cols,
-            quantization,
-            self.arguments.world,
+        return self.state.tuned_table.fused_kernel_config(
+            kernel, algorithm, protocol, rows, cols, quantization, self.arguments.world
         )
 
     @final

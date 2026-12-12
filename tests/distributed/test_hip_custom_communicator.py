@@ -13,12 +13,15 @@ from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormConfig,
     AllReduceAddRmsNormConfig,
+    AllReduceAlgorithm,
     AllReduceConfig,
     AllReduceLamportConfig,
     AllReduceLLConfig,
-    AllReduceSimpleConfig,
+    AllReduceSimplePullConfig,
+    AllReduceSimplePushConfig,
     HipCustomCommunicator,
     Protocol,
+    quantization_of,
 )
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
@@ -163,7 +166,7 @@ def _check_state(comm, group, where):
 def _compare(got, want, config, where, exact=False):
     """For an INT4 config, close to the format's own answer, overall and in each
     row; otherwise equal, or close."""
-    if config.quantization == "int4":
+    if quantization_of(config) == "int4":
         diff = (got.float() - want.float()).reshape(got.shape[0], -1)
         ref = want.float().reshape(got.shape[0], -1)
         rms = diff.square().mean().sqrt() / ref.square().mean().sqrt()
@@ -197,15 +200,18 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
         # launch's (a Lamport case is built at every world).
         builds: dict[object, AllReduceConfig] = {}
         for c in comm.state.tuned_table.configs:
-            if isinstance(c, AllReduceLamportConfig) and c.quantization == q:
+            if isinstance(c, AllReduceLamportConfig) and quantization_of(c) == q:
                 builds.setdefault(c, c)
             elif (
                 isinstance(c, AllReduceLLConfig)
-                and c.quantization == q
+                and quantization_of(c) == q
                 and c.runs_at(world)
             ):
                 builds.setdefault(replace(c, blocks_per_grid=1), c)
-            elif isinstance(c, AllReduceSimpleConfig) and c.quantization == q:
+            elif (
+                isinstance(c, AllReduceSimplePushConfig | AllReduceSimplePullConfig)
+                and quantization_of(c) == q
+            ):
                 builds.setdefault(replace(c, blocks_per_grid=1, chunk_size=1), c)
         for rows in NUM_TOKENS:
             for dtype in DTYPES:
@@ -225,9 +231,9 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 assert comm.should_allreduce(x)
 
                 nearest = [
-                    comm.kernel_config("all_reduce", a, p, rows, HIDDEN, q)
-                    for a in AllReduceSimpleConfig.algorithms
-                    for p in get_args(Protocol)
+                    comm.kernel_config(kind, a, rows, HIDDEN, q)
+                    for kind in get_args(AllReduceConfig)
+                    for a in get_args(AllReduceAlgorithm)
                 ]
                 forced = dict.fromkeys(
                     [*(c for c in nearest if c is not None), *builds.values()]
@@ -236,7 +242,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 for config in [None, *forced]:
                     got = comm.all_reduce(x, config=config)
                     used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
-                    if used.quantization == "int4":
+                    if quantization_of(used) == "int4":
                         want = _int4_sum(xs, used).to(dtype)
                     else:
                         want = summed
@@ -245,7 +251,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                     # A one-shot's bits are its build's alone: every one-shot
                     # at the shape answers with the same.
                     if used.algorithm == "one_shot":
-                        same = first.setdefault(used.quantization, got)
+                        same = first.setdefault(quantization_of(used), got)
                         assert torch.equal(got, same), (rows, dtype, used)
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
@@ -285,7 +291,7 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
 
                     q = comm.arguments.quantization
                     forced = [
-                        comm.kernel_config(
+                        comm.fused_kernel_config(
                             "all_reduce_add_rms_norm", a, p, rows, HIDDEN, q
                         )
                         for a in AllReduceAddRmsNormConfig.algorithms
@@ -299,7 +305,7 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
                         used = config or comm.tuned(
                             "all_reduce_add_rms_norm", rows, HIDDEN, with_residual
                         )
-                        if used.quantization == "int4":
+                        if quantization_of(used) == "int4":
                             summed = _int4_sum(xs, used).to(dtype)
                         else:
                             summed = exact_sum
@@ -370,7 +376,7 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
 
                 q = comm.arguments.quantization
                 forced = [
-                    comm.kernel_config(
+                    comm.fused_kernel_config(
                         "all_reduce_add_attn_res_rms_norm", a, p, rows, HIDDEN, q
                     )
                     for a in AllReduceAddAttnResRmsNormConfig.algorithms
@@ -394,7 +400,7 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
                     used = config or comm.tuned(
                         "all_reduce_add_attn_res_rms_norm", rows, HIDDEN, None
                     )
-                    if used.quantization == "int4":
+                    if quantization_of(used) == "int4":
                         summed = _int4_sum(xs, used).to(dtype)
                     else:
                         summed = exact_sum
@@ -589,7 +595,7 @@ def test_hip_custom_communicator_capture(monkeypatch, tp_size, quantization):
                 ra = comm.tuned("all_reduce_add_attn_res_rms_norm", rows, HIDDEN, None)
                 ar_sum, norm_sum, add_sum, ra_sum = (
                     _int4_sum(later, c).to(dtype)
-                    if c.quantization == "int4"
+                    if quantization_of(c) == "int4"
                     else exact_sum
                     for c in (ar, norm, add, ra)
                 )
@@ -660,7 +666,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
         seed = captured = 0
         for rows in [136, 1, 512, 136, 2048, 8, 512, 136, 256, 2048]:
             forced = comm.kernel_config(
-                "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, q
+                AllReduceSimplePullConfig, "two_shot", rows, HIDDEN, q
             )
             for config in [None, *([forced] if forced is not None else [])]:
                 used = config or comm.tuned("all_reduce", rows, HIDDEN, None)
@@ -696,7 +702,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
                     assert torch.equal(out_x, want_x), where
                     assert torch.equal(out_again, want_x), where
                     assert torch.equal(out_y, want_y), where
-                    if used.quantization == "int4":
+                    if quantization_of(used) == "int4":
                         summed = _int4_sum(xs, used).to(dtype)
                     else:
                         # The exact sum, rounded once: the kernel sums in float
@@ -749,7 +755,7 @@ def test_hip_custom_communicator_boundedness(monkeypatch, tp_size):
         dtype = torch.bfloat16
         rows = 136
         config = comm.kernel_config(
-            "all_reduce", "two_shot", "simple_pull", rows, HIDDEN, "exact"
+            AllReduceSimplePullConfig, "two_shot", rows, HIDDEN, "exact"
         )
         assert config is not None
         seed = 0
@@ -831,7 +837,7 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                 qk_weight.normal_(mean=0.0, std=0.1, generator=g)
 
                 for variant, op, config_type in [
-                    ("all_reduce", "all_reduce", AllReduceSimpleConfig),
+                    ("all_reduce", "all_reduce", AllReduceConfig),
                     (
                         "rms_norm",
                         "all_reduce_add_rms_norm",
@@ -854,13 +860,22 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                     ),
                 ]:
                     q = comm.arguments.quantization
-                    forced = [
-                        c
-                        for a in config_type.algorithms
-                        for p in get_args(Protocol)
-                        if (c := comm.kernel_config(op, a, p, rows, cols, q))
-                        is not None
-                    ]
+                    if op == "all_reduce":
+                        forced = [
+                            c
+                            for kind in get_args(AllReduceConfig)
+                            for a in get_args(AllReduceAlgorithm)
+                            if (c := comm.kernel_config(kind, a, rows, cols, q))
+                            is not None
+                        ]
+                    else:
+                        forced = [
+                            c
+                            for a in config_type.algorithms
+                            for p in get_args(Protocol)
+                            if (c := comm.fused_kernel_config(op, a, p, rows, cols, q))
+                            is not None
+                        ]
                     for config in [None, *(c for c in forced if c is not None)]:
                         answers = []
                         for fill in [float("nan"), 1e4]:
@@ -941,7 +956,7 @@ def test_hip_custom_communicator_refusal(monkeypatch):
             for c in comm.state.tuned_table.configs
             if isinstance(c, AllReduceLLConfig)
             and c.rows_per_block == 8
-            and c.quantization == "exact"
+            and quantization_of(c) == "exact"
         )
         with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
             comm.all_reduce(x, config=rows_of_threads)

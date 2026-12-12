@@ -4,22 +4,9 @@
 
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-FIELDS = (
-    "algorithm",
-    "protocol",
-    "block_x",
-    "block_y",
-    "block_z",
-    "waves_per_eu",
-    "tile_m",
-    "tile_n",
-    "tile_k",
-    "quantization",
-    "pack_bytes",
-)
 WAVE_SIZE = 64
 PACK_BYTES = 16
 WORLDS = (2, 4, 8)
@@ -29,7 +16,6 @@ CPP_TYPES = {"f16": "c10::Half", "bf16": "c10::BFloat16", "f32": "float"}
 SCALAR_TYPES = {"f16": "Half", "bf16": "BFloat16", "f32": "Float"}
 QUANTIZATIONS = {"exact": "Quantization::exact", "int4": "Quantization::int4"}
 PROTOCOLS = {
-    "simple": "kernels::primitives::types::Protocol::simple",
     "ll": "kernels::primitives::types::Protocol::ll",
     "lamport": "kernels::primitives::types::Protocol::lamport",
     "simple_push": "kernels::primitives::types::Protocol::simple_push",
@@ -40,17 +26,14 @@ KERNELS = (
     "all_reduce_add_rms_norm",
     "all_reduce_add_attn_res_rms_norm",
 )
-# Each kernel's table of instances, by the name its host file reads: shared
-# in the host's constants, or the file's own.
+# Each fused kernel's table of instances, by the name its host file reads
+# (the all-reduce's are its protocols', ALL_REDUCE_TABLES).
 TABLE_NAMES = {
-    "all_reduce": "",  # its cases' tables: kAllReduce{Simple,Ll,Lamport}Instances
     "all_reduce_add_rms_norm": "kInstances",
     "all_reduce_add_attn_res_rms_norm": "kInstances",
 }
+# Each fused kernel's template arguments, in order.
 TEMPLATE_ARGS = {
-    "all_reduce": "algorithm protocol quantize_int4 T world tile_m tile_n block_x "
-    "block_y wave_size pack_bytes waves_per_eu contiguous tail zero_copy "
-    "bytes_per_thread",
     "all_reduce_add_rms_norm": "algorithm protocol residual quantize_int4 T W world "
     "tile_m "
     "tile_n block_x block_y wave_size pack_bytes waves_per_eu chunked tail zero_copy",
@@ -89,14 +72,6 @@ class Build:
     quantization: str
     pack_bytes: int
 
-    @property
-    def bytes_per_thread(self) -> int:
-        """The kernel template's Lamport knob: a Lamport case's (its part,
-        tile_n, is 64 threads of it, 2-byte elements); 0 for the others."""
-        if self.protocol != "lamport":
-            return 0
-        return self.tile_n * 2 // self.block_x
-
     def file_name(self) -> str:
         return (
             f"hip_custom_communicator_{self.kernel}_{self.algorithm}_{self.protocol}__"
@@ -106,40 +81,339 @@ class Build:
         )
 
 
-# The all-reduce on Lamport, a case of its own: its algorithms, and each
-# knob's allowed values: a part (64 threads by bytes_per_thread) fits an inbox
-# row of 2048 bytes.
-LAMPORT_ALGORITHMS = ("one_shot", "two_shot")
+# THE ALL-REDUCE: a build class a protocol, each its config's knobs but the
+# launch's (the knobs a launch picks, not a build: configs that differ only in
+# them share a build). Each writes the kernel's template arguments from its
+# own knobs and lists its own instances, each instance a row of its own table
+# in the host's constants (constants.cuh), the table its host reads.
+DTYPE_BYTES = {"f16": 2, "bf16": 2}
+ALL_REDUCE_ALGORITHMS = ("one_shot", "two_shot")
+
+
+def lower(b: bool) -> str:
+    return str(b).lower()
+
+
+def all_reduce_template(
+    algorithm: str,
+    protocol: str,
+    quantize_int4: bool,
+    dtype: str,
+    world: int,
+    tile_n: int,
+    block_x: int,
+    block_y: int,
+    waves_per_eu: int,
+    contiguous: bool,
+    tail: bool,
+    zero_copy: bool,
+    bytes_per_thread: int,
+) -> str:
+    """The all-reduce kernel's instance (kernels/all_reduce.cuh), its template
+    arguments in order. A tile is one row (TILE_M 1); the pack is PACK_BYTES."""
+    args = (
+        f"kernels::all_reduce::Algorithm::{algorithm}", PROTOCOLS[protocol],
+        lower(quantize_int4), CPP_TYPES[dtype], str(world), "1", str(tile_n),
+        str(block_x), str(block_y), str(WAVE_SIZE), str(PACK_BYTES),
+        str(waves_per_eu), lower(contiguous), lower(tail), lower(zero_copy),
+        str(bytes_per_thread),
+    )  # fmt: skip
+    return f"kernels::all_reduce::all_reduce<{', '.join(args)}>"
+
+
+def config_keys(build: type, launch: tuple[str, ...]) -> set[str]:
+    """A config's keys: its op, kernel and protocol, its build's knobs and
+    its launch's."""
+    return {"op", "kernel", "protocol", *(f.name for f in fields(build)), *launch}
+
+
+def whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def int4_tails(quantization: str) -> tuple[bool, ...]:
+    """An INT4 build's instances: its tail's twin (a group cut by the row or
+    the world) and the one without; an exact build has no tail."""
+    return (True, False) if quantization == "int4" else (False,)
+
+
+# The all-reduce on simple_push: one-shot or two-shot, exact or INT4 (the
+# two-shot). A block is one row of threads_per_block threads, a tile
+# threads_per_block by bytes_per_thread; chunk_size and blocks_per_grid are
+# the launch's.
+@dataclass(frozen=True)
+class AllReduceSimplePushBuild:
+    algorithm: str
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    waves_per_eu: int
+
+    @staticmethod
+    def parse(path: Path, arch: str, config: dict) -> "AllReduceSimplePushBuild":
+        return simple_build(AllReduceSimplePushBuild, path, arch, config)
+
+    def file_name(self) -> str:
+        return simple_file_name("simple_push", self)
+
+    def instances(self) -> list["AllReduceSimplePushInstance"]:
+        two_shot = self.algorithm == "two_shot"
+        return [
+            AllReduceSimplePushInstance(self, world, dtype, contiguous, tail)
+            for dtype in DTYPES
+            for world in WORLDS
+            for contiguous in ((True, False) if two_shot else (False,))
+            for tail in int4_tails(self.quantization)
+        ]
+
+
+@dataclass(frozen=True)
+class AllReduceSimplePushInstance:
+    build: AllReduceSimplePushBuild
+    world: int
+    dtype: str
+    contiguous: bool
+    tail: bool
+
+    def template(self) -> str:
+        return simple_template("simple_push", self, zero_copy=False)
+
+    def row(self) -> str:
+        b = self.build
+        return (
+            f"    {{.algorithm = kernels::all_reduce::Algorithm::{b.algorithm}, "
+            f".quantization = {QUANTIZATIONS[b.quantization]}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{SCALAR_TYPES[self.dtype]}, "
+            f".contiguous = {lower(self.contiguous)}, .tail = {lower(self.tail)},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.template()})}},"
+        )
+
+
+# The all-reduce on simple_pull: simple_push's knobs. An exact two-shot reads
+# its peers' registered inputs where they are when captured (ZERO_COPY), so it
+# has a zero-copy twin; the host picks it, the table does not.
+@dataclass(frozen=True)
+class AllReduceSimplePullBuild:
+    algorithm: str
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    waves_per_eu: int
+
+    @staticmethod
+    def parse(path: Path, arch: str, config: dict) -> "AllReduceSimplePullBuild":
+        return simple_build(AllReduceSimplePullBuild, path, arch, config)
+
+    def file_name(self) -> str:
+        return simple_file_name("simple_pull", self)
+
+    def instances(self) -> list["AllReduceSimplePullInstance"]:
+        two_shot = self.algorithm == "two_shot"
+        zero_copies = (
+            (False, True) if two_shot and self.quantization == "exact" else (False,)
+        )
+        return [
+            AllReduceSimplePullInstance(self, world, dtype, contiguous, tail, zero)
+            for dtype in DTYPES
+            for world in WORLDS
+            for contiguous in ((True, False) if two_shot else (False,))
+            for tail in int4_tails(self.quantization)
+            for zero in zero_copies
+        ]
+
+
+@dataclass(frozen=True)
+class AllReduceSimplePullInstance:
+    build: AllReduceSimplePullBuild
+    world: int
+    dtype: str
+    contiguous: bool
+    tail: bool
+    zero_copy: bool
+
+    def template(self) -> str:
+        return simple_template("simple_pull", self, zero_copy=self.zero_copy)
+
+    def row(self) -> str:
+        b = self.build
+        return (
+            f"    {{.algorithm = kernels::all_reduce::Algorithm::{b.algorithm}, "
+            f".quantization = {QUANTIZATIONS[b.quantization]}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{SCALAR_TYPES[self.dtype]}, "
+            f".contiguous = {lower(self.contiguous)}, .tail = {lower(self.tail)}, "
+            f".zero_copy = {lower(self.zero_copy)},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.template()})}},"
+        )
+
+
+SimpleAllReduceBuild = AllReduceSimplePushBuild | AllReduceSimplePullBuild
+
+
+def simple_build(cls: type, path: Path, arch: str, config: dict):
+    """An all-reduce Simple config's build, its knobs checked: whole numbers,
+    a block whole waves of whole elements, INT4 the two-shot's."""
+    keys = config_keys(cls, ("chunk_size", "blocks_per_grid"))
+    if set(config) != keys:
+        raise SystemExit(f"{path}: {arch}: {config}: its keys are {sorted(keys)}")
+    b = cls(*(config[f.name] for f in fields(cls)))
+    if (
+        b.algorithm not in ALL_REDUCE_ALGORITHMS
+        or b.quantization not in QUANTIZATIONS
+        or not all(
+            whole(v) for v in (b.bytes_per_thread, b.threads_per_block, b.waves_per_eu)
+        )
+        or b.threads_per_block % WAVE_SIZE
+        or any(
+            b.threads_per_block * b.bytes_per_thread % e for e in DTYPE_BYTES.values()
+        )
+        or (b.quantization == "int4" and b.algorithm != "two_shot")
+    ):
+        raise SystemExit(f"{path}: {arch}: {config}: not a Simple build")
+    return b
+
+
+def simple_file_name(protocol: str, b: SimpleAllReduceBuild) -> str:
+    return (
+        f"hip_custom_communicator_all_reduce_{protocol}_{b.algorithm}_"
+        f"{b.quantization}__b{b.bytes_per_thread}_t{b.threads_per_block}_"
+        f"w{b.waves_per_eu}.hip"
+    )
+
+
+def simple_template(
+    protocol: str,
+    i: "AllReduceSimplePushInstance | AllReduceSimplePullInstance",
+    zero_copy: bool,
+) -> str:
+    b = i.build
+    return all_reduce_template(
+        b.algorithm, protocol, b.quantization == "int4", i.dtype, i.world,
+        b.threads_per_block * b.bytes_per_thread // DTYPE_BYTES[i.dtype],
+        b.threads_per_block, 1, b.waves_per_eu, i.contiguous, i.tail,
+        zero_copy, 0,
+    )  # fmt: skip
+
+
+# The all-reduce on LL: the one-shot, exact or INT4. A block is rows_per_block
+# rows of threads, each a share of the peers, threads_per_block /
+# rows_per_block threads a row covering a tile of bytes_per_thread each;
+# blocks_per_grid is the launch's. It is built at the worlds its rows divide.
+@dataclass(frozen=True)
+class AllReduceLlBuild:
+    algorithm: str
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    rows_per_block: int
+    waves_per_eu: int
+
+    @staticmethod
+    def parse(path: Path, arch: str, config: dict) -> "AllReduceLlBuild":
+        keys = config_keys(AllReduceLlBuild, ("blocks_per_grid",))
+        if set(config) != keys:
+            raise SystemExit(f"{path}: {arch}: {config}: its keys are {sorted(keys)}")
+        b = AllReduceLlBuild(*(config[f.name] for f in fields(AllReduceLlBuild)))
+        rows, threads = b.rows_per_block, b.threads_per_block
+        if (
+            b.algorithm != "one_shot"
+            or b.quantization not in QUANTIZATIONS
+            or not all(whole(v) for v in (b.bytes_per_thread, threads, b.waves_per_eu))
+            or rows not in (1, *WORLDS)
+            or threads % rows
+            or threads // rows % WAVE_SIZE
+            or any(
+                threads // rows * b.bytes_per_thread % e for e in DTYPE_BYTES.values()
+            )
+        ):
+            raise SystemExit(f"{path}: {arch}: {config}: not an LL build")
+        return b
+
+    def file_name(self) -> str:
+        return (
+            f"hip_custom_communicator_all_reduce_ll_{self.algorithm}_"
+            f"{self.quantization}__b{self.bytes_per_thread}_"
+            f"t{self.threads_per_block}_r{self.rows_per_block}_"
+            f"w{self.waves_per_eu}.hip"
+        )
+
+    def instances(self) -> list["AllReduceLlInstance"]:
+        return [
+            AllReduceLlInstance(self, world, dtype, tail)
+            for dtype in DTYPES
+            for world in WORLDS
+            if world % self.rows_per_block == 0
+            for tail in int4_tails(self.quantization)
+        ]
+
+
+@dataclass(frozen=True)
+class AllReduceLlInstance:
+    build: AllReduceLlBuild
+    world: int
+    dtype: str
+    tail: bool
+
+    def template(self) -> str:
+        b = self.build
+        block_x = b.threads_per_block // b.rows_per_block
+        return all_reduce_template(
+            b.algorithm, "ll", b.quantization == "int4", self.dtype, self.world,
+            block_x * b.bytes_per_thread // DTYPE_BYTES[self.dtype], block_x,
+            b.rows_per_block, b.waves_per_eu, False, self.tail, False, 0,
+        )  # fmt: skip
+
+    def row(self) -> str:
+        b = self.build
+        return (
+            f"    {{.quantization = {QUANTIZATIONS[b.quantization]}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
+            f".rows_per_block = {b.rows_per_block}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{SCALAR_TYPES[self.dtype]}, "
+            f".tail = {lower(self.tail)},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.template()})}},"
+        )
+
+
+# The all-reduce on Lamport: exact, 16-byte packs, a block a wave a peer (64
+# by world threads), so it is built at each world. Each knob's allowed values:
+# a part (64 threads by bytes_per_thread) fits an inbox row of 2048 bytes.
+# blocks_per_grid is the launch's.
 LAMPORT_KNOBS = {"bytes_per_thread": (16, 32), "waves_per_eu": (1,)}
 
 
 @dataclass(frozen=True)
-class LamportBuild:
-    """The all-reduce on Lamport: its algorithm and knobs. A block is a wave
-    a peer, so it is built at each world, its block 64 by the world."""
-
+class AllReduceLamportBuild:
     algorithm: str
     bytes_per_thread: int
     waves_per_eu: int
-    kernel = "all_reduce"
 
-    def at(self, world: int) -> Build:
-        """The kernel's template fields at a world: the flat template's,
-        which the Lamport path reads only as its shape (kernels/all_reduce.cuh)."""
-        return Build(
-            "all_reduce",
-            self.algorithm,
-            "lamport",
-            WAVE_SIZE,
-            world,
-            1,
-            self.waves_per_eu,
-            1,
-            WAVE_SIZE * self.bytes_per_thread // 2,
-            1,
-            "exact",
-            PACK_BYTES,
+    @staticmethod
+    def parse(path: Path, arch: str, config: dict) -> "AllReduceLamportBuild":
+        keys = config_keys(AllReduceLamportBuild, ("blocks_per_grid",))
+        if set(config) != keys:
+            raise SystemExit(f"{path}: {arch}: {config}: its keys are {sorted(keys)}")
+        b = AllReduceLamportBuild(
+            *(config[f.name] for f in fields(AllReduceLamportBuild))
         )
+        if b.algorithm not in ALL_REDUCE_ALGORITHMS:
+            raise SystemExit(f"{path}: {arch}: {config}: no algorithm {b.algorithm}")
+        for knob, allowed in LAMPORT_KNOBS.items():
+            if config[knob] not in allowed:
+                raise SystemExit(
+                    f"{path}: {arch}: {config}: {knob} is one of {allowed}"
+                )
+        return b
 
     def file_name(self) -> str:
         return (
@@ -147,54 +421,88 @@ class LamportBuild:
             f"__b{self.bytes_per_thread}_w{self.waves_per_eu}.hip"
         )
 
-
-# The all-reduce on LL, a case of its own: the one-shot, exact or INT4, and
-# its knobs. A block is rows_per_block rows of threads, each a share of the
-# peers, threads_per_block / rows_per_block threads a row covering a tile of
-# bytes_per_thread each; blocks_per_grid is the launch's, not the build's.
-LL_KEYS = (
-    "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
-    "threads_per_block", "rows_per_block", "waves_per_eu", "blocks_per_grid",
-)  # fmt: skip
+    def instances(self) -> list["AllReduceLamportInstance"]:
+        two_shot = self.algorithm == "two_shot"
+        return [
+            AllReduceLamportInstance(self, world, dtype, contiguous)
+            for dtype in DTYPES
+            for world in WORLDS
+            for contiguous in ((True, False) if two_shot else (False,))
+        ]
 
 
 @dataclass(frozen=True)
-class LlBuild:
-    quantization: str
-    bytes_per_thread: int
-    threads_per_block: int
-    rows_per_block: int
-    waves_per_eu: int
-    kernel = "all_reduce"
-    algorithm = "one_shot"
+class AllReduceLamportInstance:
+    build: AllReduceLamportBuild
+    world: int
+    dtype: str
+    contiguous: bool
 
-    def flat(self) -> Build:
-        """The kernel's template fields: the flat template's (a row of
-        threads is block_x, the rows block_y, the tile tile_n elements of 2
-        bytes)."""
-        block_x = self.threads_per_block // self.rows_per_block
-        return Build(
-            "all_reduce", "one_shot", "ll", block_x, self.rows_per_block, 1,
-            self.waves_per_eu, 1, block_x * self.bytes_per_thread // 2, 1,
-            self.quantization, PACK_BYTES,
+    def template(self) -> str:
+        b = self.build
+        return all_reduce_template(
+            b.algorithm, "lamport", False, self.dtype, self.world,
+            WAVE_SIZE * b.bytes_per_thread // DTYPE_BYTES[self.dtype], WAVE_SIZE,
+            self.world, b.waves_per_eu, self.contiguous, False, False,
+            b.bytes_per_thread,
         )  # fmt: skip
 
-    def file_name(self) -> str:
-        return self.flat().file_name()
+    def row(self) -> str:
+        b = self.build
+        return (
+            f"    {{.algorithm = kernels::all_reduce::Algorithm::{b.algorithm}, "
+            f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
+            f".wave_size = {WAVE_SIZE}, "
+            f".dtype = at::ScalarType::{SCALAR_TYPES[self.dtype]}, "
+            f".contiguous = {lower(self.contiguous)},\n"
+            f"     .kernel = reinterpret_cast<void*>(&{self.template()})}},"
+        )
 
 
-# The all-reduce on Simple, a case of its own: its algorithm, protocol
-# (simple_push or simple_pull), quantization and knobs. A block is one row of
+# The all-reduce's builds by their config's protocol, and each one's table in
+# the host's constants: its instance struct (types.cuh) and its name.
+ALL_REDUCE_BUILDS = {
+    "simple_push": AllReduceSimplePushBuild,
+    "simple_pull": AllReduceSimplePullBuild,
+    "ll": AllReduceLlBuild,
+    "lamport": AllReduceLamportBuild,
+}
+ALL_REDUCE_TABLES = (
+    (AllReduceSimplePushBuild, "AllReduceSimplePushInstance",
+     "kAllReduceSimplePushInstances"),
+    (AllReduceSimplePullBuild, "AllReduceSimplePullInstance",
+     "kAllReduceSimplePullInstances"),
+    (AllReduceLlBuild, "AllReduceLlInstance", "kAllReduceLlInstances"),
+    (AllReduceLamportBuild, "AllReduceLamportInstance",
+     "kAllReduceLamportInstances"),
+)  # fmt: skip
+AllReduceBuild = (
+    AllReduceSimplePushBuild
+    | AllReduceSimplePullBuild
+    | AllReduceLlBuild
+    | AllReduceLamportBuild
+)
+AllReduceInstance = (
+    AllReduceSimplePushInstance
+    | AllReduceSimplePullInstance
+    | AllReduceLlInstance
+    | AllReduceLamportInstance
+)
+
+
+# THE FUSED OPS (not yet a build a protocol): a fused op's Simple config,
+# its algorithm, protocol (simple_push or simple_pull), quantization and
+# knobs, made the flat template's fields (Build). A block is one row of
 # threads_per_block threads, a tile threads_per_block by bytes_per_thread;
-# chunk_size and blocks_per_grid are the launch's, not the build's.
+# chunk_size and blocks_per_grid are the launch's.
 SIMPLE_KEYS = (
     "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
     "threads_per_block", "chunk_size", "waves_per_eu", "blocks_per_grid",
 )  # fmt: skip
-# Each op's Simple keys: the AttnRes's adds the AttnRes blocks its softmax takes a
-# step (its template's tile_k).
+# Each fused op's Simple keys: the AttnRes's adds the AttnRes blocks its
+# softmax takes a step (its template's tile_k).
 SIMPLE_KEYS_OF = {
-    "all_reduce": SIMPLE_KEYS,
     "all_reduce_add_rms_norm": SIMPLE_KEYS,
     "all_reduce_add_attn_res_rms_norm": (
         *SIMPLE_KEYS[:7], "attn_res_blocks_per_step", *SIMPLE_KEYS[7:],
@@ -204,13 +512,13 @@ SIMPLE_KEYS_OF = {
 
 @dataclass(frozen=True)
 class SimpleBuild:
+    kernel: str
     algorithm: str
     protocol: str
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    kernel: str = "all_reduce"
     attn_res_blocks_per_step: int = 1
 
     def flat(self) -> Build:
@@ -264,7 +572,6 @@ class Instance:
             "tail": str(self.tail).lower(),
             "residual": str(self.residual).lower(),
             "zero_copy": str(self.zero_copy).lower(),
-            "bytes_per_thread": str(b.bytes_per_thread),
         }
         args = ", ".join(value[a] for a in TEMPLATE_ARGS[b.kernel].split())
         return f"kernels::{b.kernel}::{b.kernel}<{args}>"
@@ -272,8 +579,8 @@ class Instance:
 
 @dataclass(frozen=True)
 class Generated:
-    build: Build | LamportBuild | LlBuild | SimpleBuild
-    instances: tuple[Instance, ...]
+    build: AllReduceBuild | SimpleBuild
+    instances: tuple[AllReduceInstance | Instance, ...]
 
 
 def parse_args(argv: list[str]) -> Command:
@@ -287,51 +594,19 @@ def parse_args(argv: list[str]) -> Command:
     )
 
 
-def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
-    # blocks_per_grid is the launch's, not the build's: configs that differ in
-    # it share a build.
-    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS, "blocks_per_grid"]
-    if (
-        list(config) != keys
-        or config["kernel"] != "all_reduce"
-        or config["algorithm"] not in LAMPORT_ALGORITHMS
-    ):
-        raise SystemExit(f"{path}: {arch}: {config}: a Lamport config has {keys}")
-    for knob, allowed in LAMPORT_KNOBS.items():
-        if config[knob] not in allowed:
-            raise SystemExit(f"{path}: {arch}: {config}: {knob} is one of {allowed}")
-    return LamportBuild(config["algorithm"], *(config[k] for k in LAMPORT_KNOBS))
-
-
-def ll_build(path: Path, arch: str, config: dict) -> LlBuild:
-    if list(config) != list(LL_KEYS) or config["algorithm"] != "one_shot":
-        raise SystemExit(f"{path}: {arch}: {config}: an LL config has {LL_KEYS}")
-    b = LlBuild(*(config[k] for k in LL_KEYS[4:9]))
-    rows, threads = b.rows_per_block, b.threads_per_block
-    if (
-        b.quantization not in QUANTIZATIONS
-        or rows not in (1, *WORLDS)
-        or threads % rows
-        or threads // rows % WAVE_SIZE
-        or threads // rows * b.bytes_per_thread % 2
-        or b.bytes_per_thread < 1
-    ):
-        raise SystemExit(f"{path}: {arch}: {config}: not an LL build")
-    return b
-
-
-def simple_build(path: Path, arch: str, config: dict) -> SimpleBuild:
+def fused_simple_build(path: Path, arch: str, config: dict) -> SimpleBuild:
     keys = SIMPLE_KEYS_OF[config["kernel"]]
     if (
         list(config) != list(keys)
+        or config["protocol"] not in ("simple_push", "simple_pull")
         or config["algorithm"] not in ("one_shot", "two_shot")
         or config["quantization"] not in QUANTIZATIONS
     ):
         raise SystemExit(f"{path}: {arch}: {config}: a Simple config has {keys}")
     b = SimpleBuild(
-        config["algorithm"], config["protocol"], config["quantization"],
-        config["bytes_per_thread"], config["threads_per_block"],
-        config["waves_per_eu"], config["kernel"],
+        config["kernel"], config["algorithm"], config["protocol"],
+        config["quantization"], config["bytes_per_thread"],
+        config["threads_per_block"], config["waves_per_eu"],
         config.get("attn_res_blocks_per_step", 1),
     )  # fmt: skip
     if (
@@ -344,107 +619,69 @@ def simple_build(path: Path, arch: str, config: dict) -> SimpleBuild:
     return b
 
 
-def parse_table(
-    path: Path,
-) -> dict[str, list[Build | LamportBuild | LlBuild | SimpleBuild]]:
-    out: dict[str, list[Build | LamportBuild | LlBuild | SimpleBuild]] = {}
+def parse_table(path: Path) -> dict[str, list[AllReduceBuild | SimpleBuild]]:
+    """Each arch's builds, a config's build by its op and protocol (the
+    config's tag), each once."""
+    out: dict[str, list[AllReduceBuild | SimpleBuild]] = {}
     for arch, table in json.loads(path.read_text()).items():
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
-            if (
-                config.get("protocol") in ("simple_push", "simple_pull")
-                and "threads_per_block" in config
-                and config["kernel"] in SIMPLE_KEYS_OF
-            ):
-                simple = simple_build(path, arch, config)
-                if simple not in builds:
-                    builds.append(simple)
-                continue
-            if config.get("protocol") == "ll" and config["kernel"] == "all_reduce":
-                ll = ll_build(path, arch, config)
-                if ll not in builds:
-                    builds.append(ll)
-                continue
-            if config.get("protocol") == "lamport":
-                lamport = lamport_build(path, arch, config)
-                if lamport not in builds:
-                    builds.append(lamport)
-                continue
-            kernel = config["kernel"]
-            if kernel not in KERNELS:
-                raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
-            raise SystemExit(
-                f"{path}: {arch}: {config}: every op's configs are cases "
-                "(Simple, LL, Lamport), not the flat record"
-            )
+            kernel, protocol = config.get("kernel"), config.get("protocol")
+            build: AllReduceBuild | SimpleBuild
+            if kernel == "all_reduce" and protocol in ALL_REDUCE_BUILDS:
+                build = ALL_REDUCE_BUILDS[protocol].parse(path, arch, config)
+            elif kernel in SIMPLE_KEYS_OF:
+                build = fused_simple_build(path, arch, config)
+            else:
+                raise SystemExit(f"{path}: {arch}: {config}: no {kernel} on {protocol}")
+            if build not in builds:
+                builds.append(build)
     return out
 
 
-def lamport_instances(build: LamportBuild) -> list[Instance]:
-    two_shot = build.algorithm == "two_shot"
-    return [
-        Instance(build.at(world), world, dtype, dtype, contiguous, *(False,) * 5)
-        for dtype in DTYPES
-        for world in WORLDS
-        for contiguous in ((True, False) if two_shot else (False,))
-    ]
-
-
-def instances(build: Build | LamportBuild | LlBuild | SimpleBuild) -> list[Instance]:
-    if isinstance(build, LamportBuild):
-        return lamport_instances(build)
-    if isinstance(build, LlBuild | SimpleBuild):
-        return instances(build.flat())
-    params = TEMPLATE_ARGS[build.kernel].split()
-    int4 = build.quantization == "int4" and build.pack_bytes == PACK_BYTES
-    two_shot = build.algorithm.startswith("two_shot")
-    plain = build.kernel == "all_reduce"
-    tails = ((True, True), (False, True)) if int4 else ((False, int4),)
+def fused_instances(build: SimpleBuild) -> list[Instance]:
+    b = build.flat()
+    params = TEMPLATE_ARGS[b.kernel].split()
+    int4 = b.quantization == "int4"
+    tails = ((True, True), (False, True)) if int4 else ((False, False),)
     residuals = (True, False) if "residual" in params else (False,)
-    # An exact two-shot reads its peers' registered inputs where they are
-    # when captured (ZERO_COPY), so it has a zero-copy twin: the plain one's
-    # simple_pull, and a fused one's first shot by either Simple protocol. The
-    # host picks it, the table does not (nothing tuned differs).
+    # An exact two-shot's first shot reads its peers' registered inputs where
+    # they are when captured (ZERO_COPY), by either Simple protocol, so it has
+    # a zero-copy twin. The host picks it, the table does not.
     zero_copies = (
         (False, True)
-        if two_shot
-        and build.quantization == "exact"
-        and build.protocol
-        in (("simple_pull",) if plain else ("simple_push", "simple_pull"))
+        if b.algorithm == "two_shot" and b.quantization == "exact"
         else (False,)
     )
     out: list[Instance] = []
     for dtype in DTYPES:
-        for world in WORLDS if "world" in params else (0,):
-            if world % build.block_y != 0:
-                continue
+        for world in WORLDS:
             for weight in (dtype, WEIGHT_DTYPE) if "W" in params else (dtype,):
-                for contiguous in (True, False) if plain and two_shot else (False,):
-                    for chunked in (False,) if plain else (True, False):
-                        for tail, quantize_int4 in tails:
-                            for residual in residuals:
-                                for zero_copy in zero_copies:
-                                    out.append(
-                                        Instance(
-                                            build,
-                                            world,
-                                            dtype,
-                                            weight,
-                                            contiguous,
-                                            chunked,
-                                            tail,
-                                            quantize_int4,
-                                            residual,
-                                            zero_copy,
-                                        )
+                for chunked in (True, False):
+                    for tail, quantize_int4 in tails:
+                        for residual in residuals:
+                            for zero_copy in zero_copies:
+                                out.append(
+                                    Instance(
+                                        b, world, dtype, weight, False, chunked,
+                                        tail, quantize_int4, residual, zero_copy,
                                     )
+                                )  # fmt: skip
     return out
 
 
-def generate(
-    builds: list[Build | LamportBuild | LlBuild | SimpleBuild],
-) -> list[Generated]:
-    return [Generated(b, tuple(instances(b))) for b in builds]
+def generate(builds: list[AllReduceBuild | SimpleBuild]) -> list[Generated]:
+    return [
+        Generated(
+            b,
+            tuple(fused_instances(b) if isinstance(b, SimpleBuild) else b.instances()),
+        )
+        for b in builds
+    ]
+
+
+def kernel_of(build: AllReduceBuild | SimpleBuild) -> str:
+    return build.kernel if isinstance(build, SimpleBuild) else "all_reduce"
 
 
 def write(path: Path, text: str) -> None:
@@ -455,24 +692,15 @@ def write(path: Path, text: str) -> None:
 
 def emit(generated: list[Generated], out: Path) -> None:
     out_dir = out
-    rows: dict[str, list[Instance]] = {}
+    rows: dict[object, list] = {}
     held: dict[str, str] = {}
-    files: list[
-        tuple[Build | LamportBuild | LlBuild | SimpleBuild, list[Instance]]
-    ] = []
+    files: list[tuple[AllReduceBuild | SimpleBuild, list]] = []
     manifest: dict[str, list[dict]] = {}
     for g in generated:
-        group = (
-            "all_reduce_lamport"
-            if isinstance(g.build, LamportBuild)
-            else "all_reduce_ll"
-            if isinstance(g.build, LlBuild)
-            else "all_reduce_simple"
-            if isinstance(g.build, SimpleBuild) and g.build.kernel == "all_reduce"
-            else g.build.kernel
-        )
-        kernel_rows = rows.setdefault(group, [])
-        kernel_rows += [i for i in g.instances if i not in kernel_rows]
+        # A table a build class (the all-reduce's), or a fused kernel's.
+        group = g.build.kernel if isinstance(g.build, SimpleBuild) else type(g.build)
+        table_rows = rows.setdefault(group, [])
+        table_rows += [i for i in g.instances if i not in table_rows]
         new = list(
             {i.template(): i for i in g.instances if i.template() not in held}.values()
         )
@@ -483,12 +711,11 @@ def emit(generated: list[Generated], out: Path) -> None:
             if asdict(g.build) not in manifest.setdefault(name, []):
                 manifest[name].append(asdict(g.build))
 
-    # Each kernel's instance table, a row for every compiled instance, in the
-    # host file that reads it: all_reduce's is the host's constants' (open
-    # reads it too), a fused op's is its own file's. A kernel the table builds
-    # nothing of still has its (empty) table, for the API's lookup.
+    # Each kernel's instance tables, a row for every compiled instance, in the
+    # host file that reads them: the all-reduce's, a table a protocol, in the
+    # host's constants (open reads them too); a fused op's in its own file. A
+    # table the build has nothing of is still there (empty), for the lookup.
     for kernel in KERNELS:
-        name = TABLE_NAMES[kernel]
         table = [
             GENERATED,
             (
@@ -503,118 +730,48 @@ def emit(generated: list[Generated], out: Path) -> None:
             + "}, \"builds.py's dtypes are not the host's\");",
             "",
         ]
-        kernel_rows = rows.get(kernel, [])
         if kernel == "all_reduce":
-            pass  # the all-reduce's tables are its cases' (below)
-        elif not kernel_rows:
-            table.append(
-                "inline const std::array<FusedSimpleInstance<"
-                f"kernels::{kernel}::Algorithm>, 0> {name}{{}};"
-            )
+            for cls, struct, name in ALL_REDUCE_TABLES:
+                instances = rows.get(cls, [])
+                if not instances:
+                    table.append(f"inline const std::array<{struct}, 0> {name}{{}};")
+                    continue
+                table.append(f"inline const {struct} {name}[] = {{")
+                table += [i.row() for i in instances]
+                table.append("};")
         else:
-            table.append(
-                f"inline const FusedSimpleInstance<kernels::{kernel}::Algorithm> "
-                f"{name}[] = {{"
-            )
-            for i in kernel_rows:
-                b = i.build
+            name = TABLE_NAMES[kernel]
+            kernel_rows = rows.get(kernel, [])
+            if not kernel_rows:
                 table.append(
-                    f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
-                    f".protocol = {PROTOCOLS[b.protocol]}, "
-                    f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                    f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
-                    f".threads_per_block = {b.block_x}, "
-                    f".attn_res_blocks_per_step = {b.tile_k}, "
-                    f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
-                    f".wave_size = {i.wave_size}, "
-                    f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                    f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
-                    f".chunked = {str(i.chunked).lower()}, "
-                    f".tail = {str(i.tail).lower()}, "
-                    f".quantize_int4 = {str(i.quantize_int4).lower()}, "
-                    f".residual = {str(i.residual).lower()}, "
-                    f".zero_copy = {str(i.zero_copy).lower()},\n"
-                    f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
-                )
-            table.append("};")
-        if kernel == "all_reduce":
-            # The Simple case's own table: its knobs (from its template's
-            # fields), and what the host picks an instance by.
-            simple = rows.get("all_reduce_simple", [])
-            algorithm = "kernels::all_reduce::Algorithm"
-            if not simple:
-                table.append(
-                    f"inline const std::array<SimpleInstance<{algorithm}>, 0> "
-                    "kAllReduceSimpleInstances{};"
+                    "inline const std::array<FusedSimpleInstance<"
+                    f"kernels::{kernel}::Algorithm>, 0> {name}{{}};"
                 )
             else:
                 table.append(
-                    f"inline const SimpleInstance<{algorithm}> "
-                    "kAllReduceSimpleInstances[] = {"
+                    f"inline const FusedSimpleInstance<kernels::{kernel}::Algorithm> "
+                    f"{name}[] = {{"
                 )
-                for i in simple:
+                for i in kernel_rows:
                     b = i.build
                     table.append(
-                        f"    {{.algorithm = {algorithm}::{b.algorithm}, "
+                        "    {.algorithm = "
+                        f"kernels::{kernel}::Algorithm::{b.algorithm}, "
                         f".protocol = {PROTOCOLS[b.protocol]}, "
                         f".quantization = {QUANTIZATIONS[b.quantization]}, "
                         f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
                         f".threads_per_block = {b.block_x}, "
+                        f".attn_res_blocks_per_step = {b.tile_k}, "
                         f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
                         f".wave_size = {i.wave_size}, "
                         f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                        f".contiguous = {str(i.contiguous).lower()}, "
+                        ".weight_dtype = "
+                        f"at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
+                        f".chunked = {str(i.chunked).lower()}, "
                         f".tail = {str(i.tail).lower()}, "
+                        f".quantize_int4 = {str(i.quantize_int4).lower()}, "
+                        f".residual = {str(i.residual).lower()}, "
                         f".zero_copy = {str(i.zero_copy).lower()},\n"
-                        f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
-                    )
-                table.append("};")
-            # The Lamport case's own table: its knobs, and what the host
-            # picks an instance by.
-            lamport = rows.get("all_reduce_lamport", [])
-            algorithm = "kernels::all_reduce::Algorithm"
-            if not lamport:
-                table.append(
-                    f"inline const std::array<LamportInstance<{algorithm}>, 0> "
-                    "kAllReduceLamportInstances{};"
-                )
-            else:
-                table.append(
-                    f"inline const LamportInstance<{algorithm}> "
-                    "kAllReduceLamportInstances[] = {"
-                )
-                for i in lamport:
-                    b = i.build
-                    table.append(
-                        f"    {{.algorithm = {algorithm}::{b.algorithm}, "
-                        f".bytes_per_thread = {b.bytes_per_thread}, "
-                        f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
-                        f".wave_size = {i.wave_size}, "
-                        f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                        f".contiguous = {str(i.contiguous).lower()},\n"
-                        f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
-                    )
-                table.append("};")
-            # The LL case's own table: its knobs (from its template's fields),
-            # and what the host picks an instance by.
-            ll = rows.get("all_reduce_ll", [])
-            if not ll:
-                table.append(
-                    "inline const std::array<LlInstance, 0> kAllReduceLlInstances{};"
-                )
-            else:
-                table.append("inline const LlInstance kAllReduceLlInstances[] = {")
-                for i in ll:
-                    b = i.build
-                    table.append(
-                        f"    {{.quantization = {QUANTIZATIONS[b.quantization]}, "
-                        f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
-                        f".threads_per_block = {b.block_x * b.block_y}, "
-                        f".rows_per_block = {b.block_y}, "
-                        f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
-                        f".wave_size = {i.wave_size}, "
-                        f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
-                        f".tail = {str(i.tail).lower()},\n"
                         f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
                     )
                 table.append("};")
@@ -644,7 +801,7 @@ def emit(generated: list[Generated], out: Path) -> None:
             "",
         ]
         write(out_dir / build.file_name(), "\n".join(body))
-        declared[build.kernel] += [
+        declared[kernel_of(build)] += [
             f"extern template __global__ decltype({i.template()}) {i.template()};"
             for i in compiled
         ]

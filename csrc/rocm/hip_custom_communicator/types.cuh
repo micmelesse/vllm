@@ -99,25 +99,24 @@ struct FusedSimpleInstance {
   void* kernel;
 };
 
-// An instance of the all-reduce's Lamport case: its algorithm and knobs, and
-// what the host picks it by (builds.py).
-template <typename ALGORITHM>
-struct LamportInstance {
-  ALGORITHM algorithm;
-  int bytes_per_thread, waves_per_eu;
+// The all-reduce's instances, a struct a protocol: its knobs, and what its
+// host picks an instance by (builds.py writes a table of each).
+
+// The all-reduce on simple_push.
+struct AllReduceSimplePushInstance {
+  kernels::all_reduce::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
-  bool contiguous;
+  bool contiguous, tail;
   void* kernel;
 };
 
-// A Simple instance of the all-reduce: its algorithm, protocol, quantization
-// and knobs, and what the host picks it by (builds.py). An exact simple_pull
-// two-shot has a ZERO_COPY twin, picked for a captured launch, not tuned.
-template <typename ALGORITHM>
-struct SimpleInstance {
-  ALGORITHM algorithm;
-  Protocol protocol;
+// The all-reduce on simple_pull: simple_push's, and an exact two-shot's
+// ZERO_COPY twin, picked for a captured launch, not tuned.
+struct AllReduceSimplePullInstance {
+  kernels::all_reduce::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, waves_per_eu;
   int world, wave_size;
@@ -126,14 +125,23 @@ struct SimpleInstance {
   void* kernel;
 };
 
-// An LL instance of the all-reduce: its quantization and knobs, and what the
-// host picks it by (builds.py). LL's all-reduce is the one-shot.
-struct LlInstance {
+// The all-reduce on LL: the one-shot.
+struct AllReduceLlInstance {
   Quantization quantization;
   int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
   bool tail;
+  void* kernel;
+};
+
+// The all-reduce on Lamport: exact.
+struct AllReduceLamportInstance {
+  kernels::all_reduce::Algorithm algorithm;
+  int bytes_per_thread, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool contiguous;
   void* kernel;
 };
 
