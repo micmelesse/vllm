@@ -318,9 +318,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
-  const auto launch = [&]<typename T, typename W>() {
+  const auto launch = [&]<typename T>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -347,9 +347,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
         common::chunk_size_m(*protocol_buffers), num_blocks, eps, output_eps);
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -655,9 +655,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
-  const auto launch = [&]<typename T, typename W>() {
+  const auto launch = [&]<typename T>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -684,9 +684,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
         common::chunk_size_m(*protocol_buffers), num_blocks, eps, output_eps);
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -973,9 +973,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
                                  s.step_blocks * kStepWaves,
                    int64_t{kStepWaves}, int64_t{1},
                    static_cast<int>(s.step_blocks), kStepWaves};
-  const auto launch = [&]<typename T, typename W>() {
+  const auto launch = [&]<typename T>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -1002,9 +1002,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         common::empty_inputs_buffer(), 0, num_blocks, eps, output_eps);
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -1271,9 +1271,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   ProtocolBuffers protocol_buffers;
   protocol_buffers.protocol = Protocol::ll;
   protocol_buffers.ll = *ll;
-  const auto launch = [&]<typename T, typename W>() {
+  const auto launch = [&]<typename T>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddAttnResRmsNormKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -1300,9 +1300,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
         common::empty_inputs_buffer(), 1, num_blocks, eps, output_eps);
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);

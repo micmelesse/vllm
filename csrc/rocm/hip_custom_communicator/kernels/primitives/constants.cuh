@@ -10,6 +10,11 @@
 
 namespace hip_custom_communicator::kernels::primitives::constants {
 
+// A wave's threads (gfx9: every kernel is built for 64-lane waves), and the
+// widest access a thread makes, a pack's bytes.
+constexpr int kWaveSize = 64;
+constexpr int kPackBytes = 16;
+
 // Lamport's sentinel: an inbox position holds it until its data arrives. It is
 // a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so
 // data never carries it.

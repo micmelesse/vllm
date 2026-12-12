@@ -651,7 +651,6 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
                      int64_t output_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
-  constexpr int kWaveSize = 64;
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
   static_assert(kWaveSize >= kStepWaves, "a wave writes the block's steps");
@@ -784,44 +783,6 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
     protocol_buffers.steps
         .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block +
              int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave] = step;
-}
-
-// A two-shot's recv (the all-gather's), a phase of it: the phase's wait, then
-// the block's tiles first, first + grid, ... of every rank's slice (tiles of
-// them, a slice `slice` elements of the size_m x size_n output), each from its
-// lane group's writer, stored into the output, by PROTOCOL's leaf. The wait
-// advances the step; nothing is posted (the next phase's send posts).
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool CONTIGUOUS, bool TAIL, int BYTES_PER_THREAD>
-DINLINE void recv_copy(
-    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers,
-    // The block's last step, kStepNotRead before a launch's first leaf: a
-    // Lamport leaf reads and advances it; the others leave it.
-    uint32_t& last_step, int offset, int count) {
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    common::report_error(__FILE__, __LINE__);
-  if constexpr (PROTOCOL != Protocol::lamport) (void)last_step;
-  // A Lamport phase moves whole packs of a strided or contiguous tensor.
-  static_assert(PROTOCOL != Protocol::lamport || !TAIL,
-                "a Lamport two-shot has no tail");
-  if constexpr (PROTOCOL == Protocol::lamport) {
-    lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers.lamport, last_step, offset, count);
-  } else if constexpr (PROTOCOL == Protocol::simple_push)
-    simple_push<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                CONTIGUOUS, TAIL, QUANTIZE_INT4>(
-        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers.simple_push, offset, count);
-  else if constexpr (PROTOCOL == Protocol::simple_pull)
-    simple_pull<DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES,
-                CONTIGUOUS, TAIL, QUANTIZE_INT4>(
-        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers.simple_pull, offset, count);
-  else
-    static_assert(false, "a protocol with no recv_copy");
 }
 
 }  // namespace hip_custom_communicator::kernels::primitives::recv_copy

@@ -258,7 +258,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
-  constexpr int kWaveSize = 64;
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -608,46 +607,6 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   // tail, a lane a peer. The readers' wait advances the step.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   post<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
-}
-
-// A one-shot's send_all, a phase of it: the block's tiles first, first +
-// grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n input, a
-// Simple phase a chunk's rows of them, an LL or Lamport phase one), each
-// loaded and sent whole to every rank, by PROTOCOL's leaf. A Simple phase is
-// then posted once; LL's and Lamport's data is its own signal. The step is
-// advanced by the readers' recv_reduce_copy, not here.
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, int BYTES_PER_THREAD>
-DINLINE void send_all(
-    const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers,
-    // The block's last step, kStepNotRead before a launch's first leaf: a
-    // Lamport leaf reads and advances it; the others leave it.
-    uint32_t& last_step, int offset, int count) {
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    common::report_error(__FILE__, __LINE__);
-  if constexpr (PROTOCOL != Protocol::lamport) (void)last_step;
-  if constexpr (PROTOCOL == Protocol::ll)
-    ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-       PACK_BYTES>(input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-                   protocol_buffers.ll, offset, count);
-  else if constexpr (PROTOCOL == Protocol::lamport) {
-    lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers.lamport, last_step, offset, count);
-  } else if constexpr (PROTOCOL == Protocol::simple_push)
-    simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-                WAVE_SIZE, PACK_BYTES>(
-        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers.simple_push, offset, count);
-  else if constexpr (PROTOCOL == Protocol::simple_pull)
-    simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-                WAVE_SIZE, PACK_BYTES>(
-        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
-        protocol_buffers.simple_pull, offset, count);
-  else
-    static_assert(false, "a protocol with no send_all");
 }
 
 }  // namespace hip_custom_communicator::kernels::primitives::send_all

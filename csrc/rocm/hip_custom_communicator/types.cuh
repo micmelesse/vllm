@@ -212,7 +212,6 @@ struct AllReduceLlInstance {
   int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
-  bool tail;
   void* kernel;
 };
 
@@ -223,27 +222,30 @@ struct AllReduceLamportInstance {
   int bytes_per_thread, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
-  bool contiguous;
   void* kernel;
 };
 
+// The kernels' types, a type an op: every protocol's kernel of an op takes
+// the same arguments. An instance's row (builds.py) is cast to its op's type,
+// so a kernel whose arguments differ from it does not compile.
+template <typename T>
+using AllReduceKernel = void (*)(const T*, int64_t, int64_t, int, int, T*,
+                                 int64_t, int64_t, int, int, ProtocolBuffers,
+                                 InputsBuffer, int);
 template <typename T, typename W>
-using AllReduceKernel =
-    decltype(&kernels::all_reduce::all_reduce<
-             kernels::all_reduce::Algorithm{}, Protocol{}, false, T, 2, 1, 1,
-             64, 1, 64, 16, 1, false, false, false, 0>);
-template <typename T, typename W>
-using AllReduceAddRmsNormKernel =
-    decltype(&kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<
-             kernels::all_reduce_add_rms_norm::Algorithm{}, Protocol{}, false,
-             false, T, W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false, 0>);
-template <typename T, typename W>
-using AllReduceAddAttnResRmsNormKernel =
-    decltype(&kernels::all_reduce_add_attn_res_rms_norm::
-                 all_reduce_add_attn_res_rms_norm<
-                     kernels::all_reduce_add_attn_res_rms_norm::Algorithm{},
-                     Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
-                     false, false, 0>);
+using AllReduceAddRmsNormKernel = void (*)(const T*, int64_t, int64_t, int, int,
+                                           const T*, int64_t, int64_t, int, int,
+                                           const W*, int64_t, int, T*, int64_t,
+                                           int64_t, int, int, T*, int64_t,
+                                           int64_t, int, int, ProtocolBuffers,
+                                           InputsBuffer, int, float);
+template <typename T>
+using AllReduceAddAttnResRmsNormKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const T*, int64_t, int64_t, int64_t, int, int, int, const T*, int64_t, int,
+    const T*, int64_t, int, const T*, int64_t, int, T*, int64_t, int64_t, int,
+    int, T*, int64_t, int64_t, int, int, T*, int64_t, int64_t, int, int,
+    ProtocolBuffers, InputsBuffer, int, int, float, float);
 
 // The captured inputs' tables (register_graph): a slot a captured zero-copy
 // launch, every rank's address of that launch's input, which the kernel reads

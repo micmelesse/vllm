@@ -173,8 +173,8 @@ ErrorCode all_reduce_simple_push(
 
   // The kernel's last argument: the launch's rows a chunk.
   const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
-  const auto launch = [&]<typename T, typename W>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
+  const auto launch = [&]<typename T>() {
+    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -183,9 +183,9 @@ ErrorCode all_reduce_simple_push(
         *protocol_buffers, inputs_buffer, static_cast<int>(chunk_or_range));
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -372,8 +372,8 @@ ErrorCode all_reduce_simple_pull(
   }
   // The kernel's last argument: the launch's rows a chunk.
   const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
-  const auto launch = [&]<typename T, typename W>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
+  const auto launch = [&]<typename T>() {
+    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -382,9 +382,9 @@ ErrorCode all_reduce_simple_pull(
         *protocol_buffers, inputs_buffer, static_cast<int>(chunk_or_range));
   };
   if (dtype == at::ScalarType::BFloat16)
-    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+    launch.template operator()<c10::BFloat16>();
   else
-    launch.template operator()<c10::Half, c10::Half>();
+    launch.template operator()<c10::Half>();
 
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -425,7 +425,6 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
     return common::error_code(Error::no_such_quantization);
   const Quantization quantization =
       quantization_name == "int4" ? Quantization::int4 : Quantization::exact;
-  const bool two_shot = algorithm == kernels::all_reduce::Algorithm::two_shot;
   const at::ScalarType dtype = input.scalar_type();
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -458,16 +457,12 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.lamport_blocks)
     return common::error_code(Error::unfenced_too_small);
-  const bool contiguous =
-      two_shot && input.stride(0) == n && output.stride(0) == n;
-
   void* kernel = nullptr;
   for (const auto& i : kAllReduceLamportInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.contiguous == contiguous)
+        i.wave_size == s.device.wave_size && i.dtype == dtype)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
@@ -520,7 +515,7 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
                    static_cast<unsigned>(s.world));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T, T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
     typed<<<grid, block, 0, stream>>>(
         static_cast<const T*>(input.data_ptr()), input.stride(0),
         input.stride(1), static_cast<int>(m), static_cast<int>(n),
@@ -603,8 +598,6 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
-  const bool tail = int4 && n % kInt4Group != 0;
-
   void* kernel = nullptr;
   for (const auto& i : kAllReduceLlInstances)
     if (i.quantization == (int4 ? Quantization::int4 : Quantization::exact) &&
@@ -612,7 +605,7 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
         i.threads_per_block == threads_per_block &&
         i.rows_per_block == rows_per_block && i.waves_per_eu == waves_per_eu &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.tail == tail)
+        i.dtype == dtype)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
@@ -648,7 +641,7 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   // The kernel's last argument: LL's rows a chunk, one.
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T, T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
     typed<<<grid, block, 0, stream>>>(
         static_cast<const T*>(input.data_ptr()), input.stride(0),
         input.stride(1), static_cast<int>(m), static_cast<int>(n),

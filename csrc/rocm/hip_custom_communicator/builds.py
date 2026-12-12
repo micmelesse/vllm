@@ -26,10 +26,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 # What every build is built for, each mirrored by a static_assert in the host
-# (the generated tables check them against constants.cuh): a wave's lanes,
-# the widest pack, the worlds and the dtypes; RMSNorm's f32 weight.
+# (the generated tables check them against constants.cuh): a wave's lanes, the
+# worlds and the dtypes; RMSNorm's f32 weight.
 WAVE_SIZE = 64
-PACK_BYTES = 16
 WORLDS = (2, 4, 8)
 DTYPES = ("f16", "bf16")
 WEIGHT_DTYPE = "f32"
@@ -116,28 +115,21 @@ class AllReduceSimplePushInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_push",
             str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
+            str(b.bytes_per_thread),
             str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
             str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
             str(self.contiguous).lower(),
             str(self.tail).lower(),
-            "false",
-            "0",
         )
-        return f"kernels::all_reduce::all_reduce<{', '.join(args)}>"
+        return f"kernels::all_reduce::all_reduce_simple_push<{', '.join(args)}>"
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -151,7 +143,9 @@ class AllReduceSimplePushInstance:
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             f".contiguous = {str(self.contiguous).lower()}, "
             f".tail = {str(self.tail).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -215,28 +209,22 @@ class AllReduceSimplePullInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_pull",
             str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
+            str(b.bytes_per_thread),
             str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
             str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
             str(self.contiguous).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
-            "0",
         )
-        return f"kernels::all_reduce::all_reduce<{', '.join(args)}>"
+        return f"kernels::all_reduce::all_reduce_simple_pull<{', '.join(args)}>"
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -251,7 +239,9 @@ class AllReduceSimplePullInstance:
             f".contiguous = {str(self.contiguous).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -277,13 +267,11 @@ class AllReduceLlBuild:
         )
 
     def list_instances(self) -> list["AllReduceLlInstance"]:
-        int4 = self.quantization == "int4"
         return [
-            AllReduceLlInstance(self, world, dtype, tail)
+            AllReduceLlInstance(self, world, dtype)
             for dtype in DTYPES
             for world in WORLDS
             if world % self.rows_per_block == 0
-            for tail in ((True, False) if int4 else (False,))
         ]
 
     @staticmethod
@@ -307,33 +295,22 @@ class AllReduceLlInstance:
     build: AllReduceLlBuild
     world: int
     dtype: str
-    tail: bool
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
-        block_x = b.threads_per_block // b.rows_per_block
         args = (
-            f"kernels::all_reduce::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::ll",
             str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(block_x * b.bytes_per_thread // element_bytes),
-            str(block_x),
+            str(b.bytes_per_thread),
+            str(b.threads_per_block),
             str(b.rows_per_block),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
             str(b.waves_per_eu),
-            "false",
-            str(self.tail).lower(),
-            "false",
-            "0",
+            str(self.world),
+            format_cpp_type(self.dtype),
         )
-        return f"kernels::all_reduce::all_reduce<{', '.join(args)}>"
+        return f"kernels::all_reduce::all_reduce_ll<{', '.join(args)}>"
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -344,9 +321,10 @@ class AllReduceLlInstance:
             f".rows_per_block = {b.rows_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
-            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".tail = {str(self.tail).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)},\n"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -369,12 +347,10 @@ class AllReduceLamportBuild:
         )
 
     def list_instances(self) -> list["AllReduceLamportInstance"]:
-        two_shot = self.algorithm == "two_shot"
         return [
-            AllReduceLamportInstance(self, world, dtype, contiguous)
+            AllReduceLamportInstance(self, world, dtype)
             for dtype in DTYPES
             for world in WORLDS
-            for contiguous in ((True, False) if two_shot else (False,))
         ]
 
     @staticmethod
@@ -398,32 +374,20 @@ class AllReduceLamportInstance:
     build: AllReduceLamportBuild
     world: int
     dtype: str
-    contiguous: bool
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::lamport",
-            str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(WAVE_SIZE * b.bytes_per_thread // element_bytes),
-            str(WAVE_SIZE),
-            str(self.world),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
-            str(self.contiguous).lower(),
-            "false",
-            "false",
             str(b.bytes_per_thread),
+            str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
         )
-        return f"kernels::all_reduce::all_reduce<{', '.join(args)}>"
+        return f"kernels::all_reduce::all_reduce_lamport<{', '.join(args)}>"
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -433,9 +397,10 @@ class AllReduceLamportInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
-            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".contiguous = {str(self.contiguous).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            f".dtype = at::ScalarType::{format_scalar_type(self.dtype)},\n"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -528,32 +493,29 @@ class AllReduceAddRmsNormSimplePushInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_push",
-            str(self.residual).lower(),
             str(b.quantization == "int4").lower(),
+            str(b.bytes_per_thread),
+            str(b.threads_per_block),
+            str(b.waves_per_eu),
+            str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
-            str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
+            str(self.residual).lower(),
             str(self.chunked).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
-            "0",
         )
         return (
-            "kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_rms_norm::"
+            f"all_reduce_add_rms_norm_simple_push<{', '.join(args)}>"
+        )
+
+    def format_pointer_type(self) -> str:
+        return (
+            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"{format_cpp_type(self.weight_dtype)}>"
         )
 
     def format_row(self) -> str:
@@ -573,7 +535,9 @@ class AllReduceAddRmsNormSimplePushInstance:
             f".tail = {str(self.tail).lower()}, "
             f".residual = {str(self.residual).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -643,32 +607,29 @@ class AllReduceAddRmsNormSimplePullInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_pull",
-            str(self.residual).lower(),
             str(b.quantization == "int4").lower(),
+            str(b.bytes_per_thread),
+            str(b.threads_per_block),
+            str(b.waves_per_eu),
+            str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
-            str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
+            str(self.residual).lower(),
             str(self.chunked).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
-            "0",
         )
         return (
-            "kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_rms_norm::"
+            f"all_reduce_add_rms_norm_simple_pull<{', '.join(args)}>"
+        )
+
+    def format_pointer_type(self) -> str:
+        return (
+            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"{format_cpp_type(self.weight_dtype)}>"
         )
 
     def format_row(self) -> str:
@@ -688,7 +649,9 @@ class AllReduceAddRmsNormSimplePullInstance:
             f".tail = {str(self.tail).lower()}, "
             f".residual = {str(self.residual).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -755,32 +718,25 @@ class AllReduceAddRmsNormLamportInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::lamport",
-            str(self.residual).lower(),
-            "false",
+            str(b.bytes_per_thread),
+            str(b.waves_per_eu),
+            str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
-            str(self.world),
-            "1",
-            str(WAVE_SIZE * self.world * b.bytes_per_thread // element_bytes),
-            str(WAVE_SIZE),
-            str(self.world),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
+            str(self.residual).lower(),
             str(self.chunked).lower(),
-            "false",
-            "false",
-            str(b.bytes_per_thread),
         )
         return (
-            "kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_rms_norm::"
+            f"all_reduce_add_rms_norm_lamport<{', '.join(args)}>"
+        )
+
+    def format_pointer_type(self) -> str:
+        return (
+            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"{format_cpp_type(self.weight_dtype)}>"
         )
 
     def format_row(self) -> str:
@@ -797,7 +753,9 @@ class AllReduceAddRmsNormLamportInstance:
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
             f".chunked = {str(self.chunked).lower()}, "
             f".residual = {str(self.residual).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -867,33 +825,26 @@ class AllReduceAddRmsNormLlInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
-        block_x = b.threads_per_block // b.rows_per_block
         args = (
-            f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::ll",
-            str(self.residual).lower(),
-            "false",
+            str(b.bytes_per_thread),
+            str(b.threads_per_block),
+            str(b.rows_per_block),
+            str(b.waves_per_eu),
+            str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
-            str(self.world),
-            "1",
-            str(block_x * b.bytes_per_thread // element_bytes),
-            str(block_x),
-            str(b.rows_per_block),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
+            str(self.residual).lower(),
             str(self.chunked).lower(),
-            "false",
-            "false",
-            "0",
         )
         return (
-            "kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_rms_norm::"
+            f"all_reduce_add_rms_norm_ll<{', '.join(args)}>"
+        )
+
+    def format_pointer_type(self) -> str:
+        return (
+            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"{format_cpp_type(self.weight_dtype)}>"
         )
 
     def format_row(self) -> str:
@@ -910,7 +861,9 @@ class AllReduceAddRmsNormLlInstance:
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
             f".chunked = {str(self.chunked).lower()}, "
             f".residual = {str(self.residual).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -1003,32 +956,26 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_push",
             str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
-            str(b.attn_res_blocks_per_step),
+            str(b.bytes_per_thread),
             str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
+            str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
             str(self.chunked).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
-            "0",
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
-            f"all_reduce_add_attn_res_rms_norm<{', '.join(args)}>"
+            f"all_reduce_add_attn_res_rms_norm_simple_push<{', '.join(args)}>"
         )
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -1045,7 +992,9 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
             f".chunked = {str(self.chunked).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -1114,32 +1063,26 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::simple_pull",
             str(b.quantization == "int4").lower(),
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(b.threads_per_block * b.bytes_per_thread // element_bytes),
-            str(b.attn_res_blocks_per_step),
+            str(b.bytes_per_thread),
             str(b.threads_per_block),
-            "1",
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
+            str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
             str(self.chunked).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
-            "0",
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
-            f"all_reduce_add_attn_res_rms_norm<{', '.join(args)}>"
+            f"all_reduce_add_attn_res_rms_norm_simple_pull<{', '.join(args)}>"
         )
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -1156,7 +1099,9 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
             f".chunked = {str(self.chunked).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -1220,32 +1165,22 @@ class AllReduceAddAttnResRmsNormLamportInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
         args = (
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::lamport",
-            "false",
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(WAVE_SIZE * self.world * b.bytes_per_thread // element_bytes),
-            str(b.attn_res_blocks_per_step),
-            str(WAVE_SIZE),
-            str(self.world),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
-            str(b.waves_per_eu),
-            str(self.chunked).lower(),
-            "false",
-            "false",
             str(b.bytes_per_thread),
+            str(b.attn_res_blocks_per_step),
+            str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
+            str(self.chunked).lower(),
         )
         return (
-            "kernels::all_reduce_add_attn_res_rms_norm::all_reduce_add_attn_res_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_attn_res_rms_norm::"
+            f"all_reduce_add_attn_res_rms_norm_lamport<{', '.join(args)}>"
         )
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -1259,7 +1194,9 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             f".chunked = {str(self.chunked).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -1324,33 +1261,23 @@ class AllReduceAddAttnResRmsNormLlInstance:
 
     def format_template(self) -> str:
         b = self.build
-        match self.dtype:
-            case "f16" | "bf16":
-                element_bytes = 2
-        block_x = b.threads_per_block // b.rows_per_block
         args = (
-            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
-            "kernels::primitives::types::Protocol::ll",
-            "false",
-            format_cpp_type(self.dtype),
-            str(self.world),
-            "1",
-            str(block_x * b.bytes_per_thread // element_bytes),
-            str(b.attn_res_blocks_per_step),
-            str(block_x),
+            str(b.bytes_per_thread),
+            str(b.threads_per_block),
             str(b.rows_per_block),
-            str(WAVE_SIZE),
-            str(PACK_BYTES),
+            str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
+            str(self.world),
+            format_cpp_type(self.dtype),
             str(self.chunked).lower(),
-            "false",
-            "false",
-            "0",
         )
         return (
-            "kernels::all_reduce_add_attn_res_rms_norm::all_reduce_add_attn_res_rms_norm<"
-            f"{', '.join(args)}>"
+            "kernels::all_reduce_add_attn_res_rms_norm::"
+            f"all_reduce_add_attn_res_rms_norm_ll<{', '.join(args)}>"
         )
+
+    def format_pointer_type(self) -> str:
+        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -1364,7 +1291,9 @@ class AllReduceAddAttnResRmsNormLlInstance:
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             f".chunked = {str(self.chunked).lower()},\n"
-            f"     .kernel = reinterpret_cast<void*>(&{self.format_template()})}},"
+            "     .kernel = reinterpret_cast<void*>(\n"
+            f"         static_cast<{self.format_pointer_type()}>(\n"
+            f"             &{self.format_template()}))}},"
         )
 
 
@@ -2263,8 +2192,8 @@ def format_table_header() -> list[str]:
     return [
         GENERATED,
         (
-            f"static_assert(kPackBytes == {PACK_BYTES}, "
-            "\"builds.py's widest pack is not the host's\");"
+            f"static_assert(kWaveSize == {WAVE_SIZE}, "
+            "\"builds.py's wave is not the kernels'\");"
         ),
         "static_assert(kWorlds == std::array<int, 3>{"
         + ", ".join(map(str, WORLDS))

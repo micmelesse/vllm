@@ -505,7 +505,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
   static_assert(64 >= kStepWaves, "a wave writes the block's steps");
-  constexpr int kWaveSize = 64;
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -930,56 +929,6 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       *(__attribute__((address_space(1))) Raw*)(at) = raw;
     }
   }
-}
-
-// A one-shot's recv_reduce_copy, a phase of it: the block's tiles first,
-// first + grid, ... (tiles of them, TILE_M x TILE_N of the size_m x size_n
-// output, a Simple phase a chunk's rows of them, an LL or Lamport phase one),
-// every rank's copy of each received, summed in float in rank order, rounded
-// once and stored into the output, by PROTOCOL's leaf. A Simple phase waits
-// first; LL and Lamport poll their data. Each advances the step; nothing is
-// posted (the next phase's send_all posts).
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, int BYTES_PER_THREAD>
-DINLINE void recv_reduce_copy(
-    // The input: Lamport's reads this rank's own copy of the range from it (a
-    // rank's own copy crosses no inbox); the others leave it.
-    const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
-    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
-    int size_m, int size_n, ProtocolBuffers& protocol_buffers,
-    // The block's last step, kStepNotRead before a launch's first leaf: a
-    // Lamport leaf reads and advances it; the others leave it.
-    uint32_t& last_step, int offset, int count) {
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && protocol_buffers.protocol != PROTOCOL)
-    common::report_error(__FILE__, __LINE__);
-  if constexpr (PROTOCOL != Protocol::lamport) {
-    (void)input_ptr;
-    (void)input_stride_m;
-    (void)input_stride_n;
-    (void)last_step;
-  }
-  if constexpr (PROTOCOL == Protocol::ll)
-    ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
-       PACK_BYTES>(output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-                   protocol_buffers.ll, offset, count);
-  else if constexpr (PROTOCOL == Protocol::lamport) {
-    lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
-        output_stride_n, size_m, size_n, protocol_buffers.lamport, last_step,
-        offset, count);
-  } else if constexpr (PROTOCOL == Protocol::simple_push)
-    simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-                WAVE_SIZE, PACK_BYTES>(
-        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers.simple_push, offset, count);
-  else if constexpr (PROTOCOL == Protocol::simple_pull)
-    simple_pull<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-                WAVE_SIZE, PACK_BYTES>(
-        output_ptr, output_stride_m, output_stride_n, size_m, size_n,
-        protocol_buffers.simple_pull, offset, count);
-  else
-    static_assert(false, "a protocol with no recv_reduce_copy");
 }
 
 }  // namespace hip_custom_communicator::kernels::primitives::recv_reduce_copy

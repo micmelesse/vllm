@@ -1,7 +1,11 @@
 #pragma once
 
-// All-reduce kernels, one function per algorithm.
+// All-reduce kernels, one a protocol. A kernel's template parameters are its
+// config's fields, in the config's order (hip_custom_communicator.json), then
+// the instance's world and dtype, then the variants the host picks a call.
+// Everything else a kernel needs is derived at its top, from those alone.
 
+#include "primitives/common.cuh"
 #include "primitives/constants.cuh"
 #include "primitives/types.cuh"
 #include "primitives/recv_copy.cuh"
@@ -18,196 +22,282 @@ namespace hip_custom_communicator::kernels::all_reduce {
 
 using namespace primitives::types;
 using namespace primitives::constants;
-using primitives::recv_copy::recv_copy;
-using primitives::recv_reduce_copy::recv_reduce_copy;
-using primitives::recv_reduce_send::recv_reduce_send;
-using primitives::send::send;
-using primitives::send_all::send_all;
+namespace common = primitives::common;
+namespace recv_copy = primitives::recv_copy;
+namespace recv_reduce_copy = primitives::recv_reduce_copy;
+namespace recv_reduce_send = primitives::recv_reduce_send;
+namespace send = primitives::send;
+namespace send_all = primitives::send_all;
 
 enum class Algorithm {
   one_shot,
   two_shot,
 };
 
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, int BYTES_PER_THREAD>
-DINLINE void one_shot(const DTYPE* input_ptr, int64_t input_stride_m,
-                      int64_t input_stride_n, int input_size_m,
-                      int input_size_n, DTYPE* output_ptr,
-                      int64_t output_stride_m, int64_t output_stride_n,
-                      ProtocolBuffers& protocol_buffers, int chunk_size_m) {
-  // Lamport's knob, the bytes a thread moves of a part (the host's, from the
-  // config); the other protocols do not read it. A Lamport build is a wave a
-  // peer, exact, 16-byte packs.
-  constexpr int kBytesPerThread = BYTES_PER_THREAD;
-  static_assert(PROTOCOL != Protocol::lamport ||
-                    (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
-                     BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
-                     kBytesPerThread > 0 && kBytesPerThread % 16 == 0),
-                "a Lamport build is a wave a peer of whole packs");
-  // THE CHUNKING. A step carries as many elements as the block's inbox slot
-  // holds (its rows of kTileN; LL and Lamport: one row), or fewer so that
-  // every block has a range. Block b takes ranges b, b + grid, ... of the
-  // tensor, row-major.
-  constexpr int kPackElems =
-      kTilePackElems<PROTOCOL, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
-  const int grid = static_cast<int>(gridDim.x);
-  const int total = input_size_m * input_size_n;
-  // Lamport's range is what a wave moves, a part a peer: a constant, the
-  // host's grid covering the tensor with it.
-  int range = 64 * kBytesPerThread / static_cast<int>(sizeof(DTYPE));
-  if constexpr (PROTOCOL != Protocol::lamport) {
-    const int spread = ((total + kTileN - 1) / kTileN + grid - 1) / grid;
-    range = max(1, min(chunk_size_m, spread)) * kTileN;
-  }
-  // Each range: the range to every rank (send_all), then every rank's copy of
-  // it summed and stored (recv_reduce_copy). The ranks meet only inside the
-  // two.
-  // The block's last step, the Lamport leaves' alone: read by the first,
-  // advanced by the recv.
-  uint32_t last_step = kStepNotRead;
-  // Lamport: the kernel's arguments its leaves use, named here so that their
-  // loads are issued at once with the range's. Loaded where each is first
-  // used, a thread waited for them four times before its first send (643,
-  // 409, 355 and 304 cycles at 8 tokens).
-  if constexpr (PROTOCOL == Protocol::lamport) {
-    const LamportBuffers& buffers = protocol_buffers.lamport;
-    asm volatile("" ::"r"(input_ptr), "r"(input_stride_n), "r"(output_ptr),
-                 "r"(buffers.rank), "r"(buffers.inbox.own),
-                 "r"(buffers.inbox.stride_slot), "r"(buffers.inbox.stride_m),
-                 "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
-                 "r"(buffers.steps.stride_block));
-  }
-  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-       offset += grid * range) {
-    const int count = min(range, total - offset);
-    send_all<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES, kBytesPerThread>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, last_step, offset, count);
-    recv_reduce_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N,
-                     BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, kBytesPerThread>(
-        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
-        output_stride_n, input_size_m, input_size_n, protocol_buffers,
-        last_step, offset, count);
-  }
-}
-
-template <Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE, int WORLD,
-          int TILE_M, int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
-          int PACK_BYTES, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          int BYTES_PER_THREAD>
-DINLINE void two_shot(const DTYPE* input_ptr, int64_t input_stride_m,
-                      int64_t input_stride_n, int input_size_m,
-                      int input_size_n, DTYPE* output_ptr,
-                      int64_t output_stride_m, int64_t output_stride_n,
-                      ProtocolBuffers& protocol_buffers,
-                      const InputsBuffer& inputs_buffer, int chunk_size_m) {
-  static_assert(PROTOCOL != Protocol::ll, "LL has no two-shot");
-  // Lamport's knob, the bytes a thread moves of a part (the host's, from the
-  // config); the other protocols do not read it. A Lamport build is a wave a
-  // peer, exact, 16-byte packs.
-  constexpr int kBytesPerThread = BYTES_PER_THREAD;
-  static_assert(PROTOCOL != Protocol::lamport ||
-                    (TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
-                     BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
-                     kBytesPerThread > 0 && kBytesPerThread % 16 == 0),
-                "a Lamport build is a wave a peer of whole packs");
-
-  static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
-  // THE CHUNKING. A step carries one part a peer: as many elements as the
-  // block's inbox slot holds (its rows of kTileN), or fewer so that every
-  // block has a range. A range is WORLD parts; block b takes ranges b,
-  // b + grid, ... of the tensor, row-major.
-  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+// SIMPLE_PUSH. A block is one row of threads_per_block threads; a tile is
+// threads_per_block by bytes_per_thread. One-shot: exact. Two-shot: exact or
+// INT4; CONTIGUOUS (the tensor is one run) and TAIL (INT4: a row ends in a
+// partial group) are the host's, from the call.
+template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
+          int THREADS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE,
+          bool CONTIGUOUS, bool TAIL>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
+    all_reduce_simple_push(const DTYPE* __restrict__ input_ptr,
+                           int64_t input_stride_m, int64_t input_stride_n,
+                           int input_size_m, int input_size_n,
+                           DTYPE* __restrict__ output_ptr,
+                           int64_t output_stride_m, int64_t output_stride_n,
+                           int output_size_m, int output_size_n,
+                           ProtocolBuffers protocol_buffers,
+                           InputsBuffer inputs_buffer, int chunk_size_m) {
+  constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
-      QUANTIZE_INT4 ? BLOCK_X / WORLD * kInt4Group
-                    : (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      protocol_buffers.protocol != Protocol::simple_push)
+    common::report_error(__FILE__, __LINE__);
+  SimplePushBuffers& buffers = protocol_buffers.simple_push;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // Lamport's range is what the waves move, a part a peer: a constant, the
-  // host's grid covering the tensor with it.
-  int range = WORLD * 64 * kBytesPerThread / static_cast<int>(sizeof(DTYPE));
-  if constexpr (PROTOCOL != Protocol::lamport) {
+  if constexpr (ALGORITHM == Algorithm::one_shot) {
+    static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL,
+                  "the one-shot is exact");
+    // A range is up to chunk_size_m tiles, fewer so that every block has one;
+    // block b takes ranges b, b + grid, ... of the tensor, row-major. Each:
+    // to every rank (send_all), then every rank's copy summed and stored
+    // (recv_reduce_copy).
+    constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
+    const int spread =
+        ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
+    const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
+    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+         offset += grid * range) {
+      const int count = min(range, total - offset);
+      send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
+                            kWaveSize, kPackBytes>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, offset, count);
+      recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN,
+                                    kBlockX, 1, kWaveSize, kPackBytes>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, buffers, offset, count);
+    }
+  } else {
+    // A range is WORLD parts, a part up to chunk_size_m of the slot's rows,
+    // fewer so that every block has one. Each: every rank its part (send),
+    // the parts that came summed and the sum to every rank
+    // (recv_reduce_send), the sums stored (recv_copy).
+    constexpr int kPartN =
+        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
+                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
         kUnit;
-    const int part = min(chunk_size_m * kTileN, spread);
-    range = WORLD * part;
-  }
-  // Each range: every rank its part (send), the parts that came summed and
-  // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
-  // The ranks meet only inside the three. ZERO_COPY: the parts are read from
-  // each rank's registered input where they lie.
-  // The block's last step, the Lamport leaves' alone: read by the first,
-  // advanced by the recvs.
-  uint32_t last_step = kStepNotRead;
-  // Lamport: the kernel's arguments its leaves use, named here so that their
-  // loads are issued at once with the range's. Loaded where each is first
-  // used, a thread waited for them four times before its first send (643,
-  // 409, 355 and 304 cycles at 8 tokens).
-  if constexpr (PROTOCOL == Protocol::lamport) {
-    const LamportBuffers& buffers = protocol_buffers.lamport;
-    asm volatile("" ::"r"(input_ptr), "r"(input_stride_n), "r"(output_ptr),
-                 "r"(buffers.rank), "r"(buffers.inbox.own),
-                 "r"(buffers.inbox.stride_slot), "r"(buffers.inbox.stride_m),
-                 "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
-                 "r"(buffers.steps.stride_block));
-  }
-  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-       offset += grid * range) {
-    const int count = min(range, total - offset);
-    send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-         WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY, kBytesPerThread>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        protocol_buffers, last_step, offset, count);
-    recv_reduce_send<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X,
-                     BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-                     ZERO_COPY, kBytesPerThread>(
-        input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
-        output_stride_n, input_size_m, input_size_n, protocol_buffers,
-        last_step, inputs_buffer, offset, count);
-    recv_copy<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_N, BLOCK_X, BLOCK_Y,
-              WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, kBytesPerThread>(
-        output_ptr, output_stride_m, output_stride_n, input_size_m,
-        input_size_n, protocol_buffers, last_step, offset, count);
+    const int range = WORLD * min(chunk_size_m * kPartN, spread);
+    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+         offset += grid * range) {
+      const int count = min(range, total - offset);
+      send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+                        CONTIGUOUS, TAIL, false, QUANTIZE_INT4>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, offset, count);
+      recv_reduce_send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
+                                    kPackBytes, CONTIGUOUS, TAIL, false,
+                                    QUANTIZE_INT4>(
+          input_size_m, input_size_n, buffers, inputs_buffer, offset, count);
+      recv_copy::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
+                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, buffers, offset, count);
+    }
   }
 }
 
-template <Algorithm ALGORITHM, Protocol PROTOCOL, bool QUANTIZE_INT4,
-          typename DTYPE, int WORLD, int TILE_M, int TILE_N, int BLOCK_X,
-          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES, int WAVES_PER_EU,
-          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY, int BYTES_PER_THREAD>
-__global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
-    all_reduce(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
-               int64_t input_stride_n, int input_size_m, int input_size_n,
-               DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
-               int64_t output_stride_n, int output_size_m, int output_size_n,
-               ProtocolBuffers protocol_buffers, InputsBuffer inputs_buffer,
-               int chunk_size_m) {
-  // ZERO_COPY: the launch's input is registered (ProtocolBuffers' inputs), the
-  // two-shot's reduce-scatter's source; a one-shot would need a wait before it
-  // returns, so it has none yet.
-  static_assert(!ZERO_COPY || ALGORITHM == Algorithm::two_shot,
-                "zero-copy is the two-shot's");
-  if constexpr (ALGORITHM == Algorithm::one_shot)
-    one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL,
-             BYTES_PER_THREAD>(input_ptr, input_stride_m, input_stride_n,
-                               input_size_m, input_size_n, output_ptr,
-                               output_stride_m, output_stride_n,
-                               protocol_buffers, chunk_size_m);
-  else if constexpr (ALGORITHM == Algorithm::two_shot)
-    two_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X,
-             BLOCK_Y, WAVE_SIZE, PACK_BYTES, CONTIGUOUS, TAIL, ZERO_COPY,
-             BYTES_PER_THREAD>(input_ptr, input_stride_m, input_stride_n,
-                               input_size_m, input_size_n, output_ptr,
-                               output_stride_m, output_stride_n,
-                               protocol_buffers, inputs_buffer, chunk_size_m);
+// SIMPLE_PULL: simple_push's, the peers' data read from them. ZERO_COPY (an
+// exact two-shot whose input is registered): the parts are read from each
+// rank's input where they lie; the host's, from the call.
+template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
+          int THREADS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE,
+          bool CONTIGUOUS, bool TAIL, bool ZERO_COPY>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
+    all_reduce_simple_pull(const DTYPE* __restrict__ input_ptr,
+                           int64_t input_stride_m, int64_t input_stride_n,
+                           int input_size_m, int input_size_n,
+                           DTYPE* __restrict__ output_ptr,
+                           int64_t output_stride_m, int64_t output_stride_n,
+                           int output_size_m, int output_size_n,
+                           ProtocolBuffers protocol_buffers,
+                           InputsBuffer inputs_buffer, int chunk_size_m) {
+  constexpr int kBlockX = THREADS_PER_BLOCK;
+  constexpr int kTileN =
+      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      protocol_buffers.protocol != Protocol::simple_pull)
+    common::report_error(__FILE__, __LINE__);
+  SimplePullBuffers& buffers = protocol_buffers.simple_pull;
+  const int grid = static_cast<int>(gridDim.x);
+  const int total = input_size_m * input_size_n;
+  if constexpr (ALGORITHM == Algorithm::one_shot) {
+    static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL && !ZERO_COPY,
+                  "the one-shot is exact, its input copied");
+    constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
+    const int spread =
+        ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
+    const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
+    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+         offset += grid * range) {
+      const int count = min(range, total - offset);
+      send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
+                            kWaveSize, kPackBytes>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, offset, count);
+      recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN,
+                                    kBlockX, 1, kWaveSize, kPackBytes>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, buffers, offset, count);
+    }
+  } else {
+    static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
+    constexpr int kPartN =
+        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
+                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
+    const int spread =
+        ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
+        kUnit;
+    const int range = WORLD * min(chunk_size_m * kPartN, spread);
+    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+         offset += grid * range) {
+      const int count = min(range, total - offset);
+      send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+                        CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, offset, count);
+      recv_reduce_send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
+                                    kPackBytes, CONTIGUOUS, TAIL, ZERO_COPY,
+                                    QUANTIZE_INT4>(
+          input_size_m, input_size_n, buffers, inputs_buffer, offset, count);
+      recv_copy::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
+                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, buffers, offset, count);
+    }
+  }
+}
+
+// LL: the one-shot, exact or INT4. A block is rows_per_block rows of
+// threads_per_block / rows_per_block threads, each row a share of the peers;
+// a row's tile is its threads by bytes_per_thread. An LL line is half data,
+// so an exact pack is no wider than a line's payload.
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int ROWS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
+    all_reduce_ll(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
+                  int64_t input_stride_n, int input_size_m, int input_size_n,
+                  DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
+                  int64_t output_stride_n, int output_size_m, int output_size_n,
+                  ProtocolBuffers protocol_buffers, InputsBuffer inputs_buffer,
+                  int chunk_size_m) {
+  constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
+  constexpr int kBlockY = ROWS_PER_BLOCK;
+  constexpr int kTileN =
+      kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kPackElems =
+      QUANTIZE_INT4
+          ? traits<DTYPE, kPackBytes>::N
+          : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
+                static_cast<int>(sizeof(DTYPE));
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      protocol_buffers.protocol != Protocol::ll)
+    common::report_error(__FILE__, __LINE__);
+  LlBuffers& buffers = protocol_buffers.ll;
+  const int grid = static_cast<int>(gridDim.x);
+  const int total = input_size_m * input_size_n;
+  // A range is up to chunk_size_m tiles, fewer so that every block has one.
+  const int spread = ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
+  const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
+  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
+       offset += grid * range) {
+    const int count = min(range, total - offset);
+    send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY,
+                 kWaveSize, kPackBytes>(input_ptr, input_stride_m,
+                                        input_stride_n, input_size_m,
+                                        input_size_n, buffers, offset, count);
+    recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX,
+                         kBlockY, kWaveSize, kPackBytes>(
+        output_ptr, output_stride_m, output_stride_n, input_size_m,
+        input_size_n, buffers, offset, count);
+  }
+}
+
+// LAMPORT: exact, 16-byte packs, a block a wave a peer (64 by WORLD threads).
+// A part is what a wave moves, 64 threads by bytes_per_thread (16 or 32, an
+// inbox row of 2048 bytes); the host's grid covers the tensor with ranges of
+// a part (one-shot) or WORLD parts (two-shot).
+template <Algorithm ALGORITHM, int BYTES_PER_THREAD, int WAVES_PER_EU,
+          int WORLD, typename DTYPE>
+__global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
+    all_reduce_lamport(const DTYPE* __restrict__ input_ptr,
+                       int64_t input_stride_m, int64_t input_stride_n,
+                       int input_size_m, int input_size_n,
+                       DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
+                       int64_t output_stride_n, int output_size_m,
+                       int output_size_n, ProtocolBuffers protocol_buffers,
+                       InputsBuffer inputs_buffer, int chunk_size_m) {
+  static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
+                "a Lamport part is 64 threads of 16 or 32 bytes");
+  constexpr int kPartN =
+      kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kRange =
+      ALGORITHM == Algorithm::one_shot ? kPartN : WORLD * kPartN;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      protocol_buffers.protocol != Protocol::lamport)
+    common::report_error(__FILE__, __LINE__);
+  const LamportBuffers& buffers = protocol_buffers.lamport;
+  const int grid = static_cast<int>(gridDim.x);
+  const int total = input_size_m * input_size_n;
+  // The block's last step: read by the first leaf, advanced by the recvs.
+  uint32_t last_step = kStepNotRead;
+  // The kernel's arguments its leaves use, named here so that their loads
+  // are issued at once with the range's. Loaded where each is first used, a
+  // thread waited for them four times before its first send (643, 409, 355
+  // and 304 cycles at 8 tokens).
+  asm volatile("" ::"r"(input_ptr), "r"(input_stride_n), "r"(output_ptr),
+               "r"(buffers.rank), "r"(buffers.inbox.own),
+               "r"(buffers.inbox.stride_slot), "r"(buffers.inbox.stride_m),
+               "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
+               "r"(buffers.steps.stride_block));
+  for (int offset = static_cast<int>(blockIdx.x) * kRange; offset < total;
+       offset += grid * kRange) {
+    const int count = min(kRange, total - offset);
+    if constexpr (ALGORITHM == Algorithm::one_shot) {
+      send_all::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, last_step, offset, count);
+      recv_reduce_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
+          input_ptr, input_stride_m, input_stride_n, output_ptr,
+          output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
+          last_step, offset, count);
+    } else {
+      send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, last_step, offset, count);
+      // This rank's own part is read from the input and its sum written into
+      // the output: a rank's own part crosses no inbox.
+      recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
+          input_ptr, input_stride_m, input_stride_n, output_ptr,
+          output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
+          last_step, offset, count);
+      recv_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
+          output_ptr, output_stride_m, output_stride_n, input_size_m,
+          input_size_n, buffers, last_step, offset, count);
+    }
+  }
 }
 
 // The instances the build compiles, each in its build's own file (builds.py):
