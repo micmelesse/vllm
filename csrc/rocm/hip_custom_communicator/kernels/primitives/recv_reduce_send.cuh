@@ -1402,15 +1402,20 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         got[p] = own;
       }
     }
-  } else {
-    // Polled until none of the part's packs holds the sentinel: a thread's
-    // loads stop once its packs have come. No limit and no abort, as AITER's.
-    Words* const from = reinterpret_cast<Words*>(
-        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-    bool missing;
-    do {
-      asm volatile("" ::: "memory");
-      missing = false;
+  }
+  // Polled until none of the part's packs holds the sentinel: a thread's
+  // loads stop once its packs have come. No limit and no abort, as AITER's.
+  // The wave of this rank's own copy polls nothing. (The old leaves' shape,
+  // three blocks each gated on the peer: as one if/else around the poll and
+  // its re-arm the compiler scheduled the spin loop differently, 0.17 to
+  // 0.22 us a call slower at 8 to 30 tokens.)
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (peer != self) {
+      const Words* const from = reinterpret_cast<const Words*>(
+          protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = lane + p * kWaveSize;
@@ -1424,11 +1429,15 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           }
         }
       }
-    } while (missing);
-    // Re-armed: what was read is the sentinel again for the bank's next use.
-    Words sentinel;
+    }
+  } while (missing);
+  // Re-armed: what was read is the sentinel again for the bank's next use.
+  Words sentinel;
 #pragma unroll
-    for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  if (peer != self) {
+    Words* const from = reinterpret_cast<Words*>(
+        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int col = lane + p * kWaveSize;

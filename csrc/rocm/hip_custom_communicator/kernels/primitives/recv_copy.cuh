@@ -711,21 +711,23 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
                            int64_t{step % kLamportBanks} * int64_t{bank_rows}) *
                           row_bytes;
 
-  if (peer != self) {
-    // The peer's sum, from this rank's inbox, polled until none of the part's
-    // packs holds the sentinel: a thread's loads stop once its packs have
-    // come. No limit and no abort, as AITER's.
-    Words* const from = reinterpret_cast<Words*>(
-        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-    Words got[kPacks];
+  // The peer's sum, from this rank's inbox, polled until none of the part's
+  // packs holds the sentinel: a thread's loads stop once its packs have come.
+  // No limit and no abort, as AITER's. The wave of this rank's own part
+  // polls nothing: recv_reduce_send wrote it. (The old leaves' shape, three
+  // blocks each gated on the peer, as in recv_reduce_send.)
+  Words got[kPacks];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p)
+  for (int p = 0; p < kPacks; ++p)
 #pragma unroll
-      for (int j = 0; j < kWords; ++j) got[p][j] = 0;
-    bool missing;
-    do {
-      asm volatile("" ::: "memory");
-      missing = false;
+    for (int j = 0; j < kWords; ++j) got[p][j] = 0;
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (peer != self) {
+      const Words* const from = reinterpret_cast<const Words*>(
+          protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
 #pragma unroll
       for (int p = 0; p < kPacks; ++p) {
         const int col = lane + p * kWaveSize;
@@ -739,18 +741,24 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
           }
         }
       }
-    } while (missing);
-    // Re-armed: what was read is the sentinel again for the bank's next use.
-    Words sentinel;
+    }
+  } while (missing);
+  // Re-armed: what was read is the sentinel again for the bank's next use.
+  Words sentinel;
 #pragma unroll
-    for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  if (peer != self) {
+    Words* const from = reinterpret_cast<Words*>(
+        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int col = lane + p * kWaveSize;
       if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
     }
-    // Peer w's sum is part w of the range, written where it lies in the
-    // tensor.
+  }
+
+  // Peer w's sum is part w of the range, written where it lies in the tensor.
+  if (peer != self) {
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int col = lane + p * kWaveSize;
