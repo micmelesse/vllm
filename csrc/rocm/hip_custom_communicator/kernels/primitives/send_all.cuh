@@ -246,77 +246,59 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
-// A Lamport one-shot send_all: the phase's tile (a block's one, `first`),
-// loaded from the input, to every rank, at this rank's slot of its inbox, at
-// the block's own row, in the bank of the tile's step: the next after the one
-// the block's last tile left, read from the wave's slot (STEPS). Each pack
-// goes whole, a sentinel element made 0x7fff: the data is the signal, so
-// nothing is posted.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
-          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+// A Lamport one-shot send_all. A wave a peer: wave w sends peer w the block's
+// range, loaded from the input, to this rank's slot of peer w's inbox, at the
+// block's own row, in the bank of the range's step: the next after the one
+// the block's last range left, read from its slot (STEPS). A thread moves
+// BYTES_PER_THREAD bytes of the range, whole packs, each a sentinel element
+// made 0x7fff: the data is the signal, so nothing is posted. Wave `rank` sends
+// nothing: recv_reduce_copy reads this rank's own copy from the input.
+template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
-  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
-  static_assert(WORLD % BLOCK_Y == 0, "a row of threads has whole ranks");
-  static_assert(BLOCK_X % WAVE_SIZE == 0 && BLOCK_X >= kStepWaves,
-                "a row of threads is whole SIMD threads");
-  static_assert(!QUANTIZE_INT4 && sizeof(DTYPE) == 2,
-                "the sentinel is a 2-byte NaN");
+  constexpr int kWaveSize = 64;
+  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+  static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
-  static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
-                "the compiler's wave is not the one handed");
+  static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize, "a wave is 64 threads");
 #endif
-  // A row of threads deals with kRanks ranks (row y: ranks y * kRanks on); a
-  // thread with kPacks packs of the range, a pack one value in registers.
-  constexpr int kRanks = WORLD / BLOCK_Y;
-  constexpr int kPackElems =
-      kTilePackElems<Protocol::lamport, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
-  constexpr int kPacks =
-      (kTileN + kPackElems * BLOCK_X - 1) / (kPackElems * BLOCK_X);
-  constexpr int kWords = kPackElems * static_cast<int>(sizeof(DTYPE)) / 4;
+  constexpr int kPacks = BYTES_PER_THREAD / 16;
+  constexpr int kPackElems = 16 / static_cast<int>(sizeof(DTYPE));
+  constexpr int kWords = 4;
   using Words =
       __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
   using Unaligned = Words __attribute__((aligned(2)));
   (void)size_m;
-  // The tile is the range's packs; a thread's pack p is the tile's pack
-  // lane + p * BLOCK_X.
-  const int packs = min(kTileN, count) / kPackElems;
+  // The range is a wave's packs; a thread's pack p is the range's pack
+  // lane + p * 64.
+  const int packs = min(kWaveSize * kPacks, count / kPackElems);
   const int lane = static_cast<int>(threadIdx.x);
-  const int y =
-      BLOCK_Y == 1
-          ? 0
-          : __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = protocol_buffers.rank;
   // A debug build's checks: this rank's slot, and the block's row and step
-  // slots, exist.
+  // slots, exist; the range is whole packs and fits what a wave moves.
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot ||
        static_cast<int>(blockIdx.x) >=
            protocol_buffers.inbox.size_m / kLamportBanks ||
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
-       protocol_buffers.steps.size_wave != kStepWaves))
-    common::report_error(__FILE__, __LINE__);
-  // A debug build's check: the range is whole packs and fits the tile, an inbox
-  // row's share; past it a pack would not be moved.
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (count > kTileN || count % kPackElems != 0))
+       protocol_buffers.steps.size_wave != kStepWaves ||
+       count > kWaveSize * kPacks * kPackElems || count % kPackElems != 0))
     common::report_error(__FILE__, __LINE__);
 
   // This thread's packs of the range, read where they lie in the tensor:
   // before the step, so that the loads are on their way while the block's
-  // first thread reads it. A row that deals with this rank alone sends
-  // nothing: recv_reduce_copy reads this rank's own copy from the input.
-  const bool sends = kRanks > 1 || y != self;
+  // first thread reads it.
   Words mine[kPacks];
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
 #pragma unroll
     for (int j = 0; j < kWords; ++j) mine[p][j] = 0;
-    const int col = lane + p * BLOCK_X;
-    if (sends && col < packs) {
+    const int col = lane + p * kWaveSize;
+    if (peer != self && col < packs) {
       const int64_t e = int64_t{offset} + int64_t{col} * kPackElems;
       const DTYPE* at = input_ptr + e * input_stride_n;
       if (input_stride_m != int64_t{size_n} * input_stride_n) {
@@ -342,7 +324,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
     last_step = held;
   }
   const uint32_t last = last_step;
-  // This tile's step, and its row of each writer's slot: the block's row in
+  // This range's step, and its row of each writer's slot: the block's row in
   // the step's bank (CONNECTION, types.cuh).
   const uint32_t step = last == kLastStep ? 3u : last + 1u;
   const int64_t slot_bytes =
@@ -354,32 +336,26 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                            int64_t{step % kLamportBanks} * int64_t{bank_rows}) *
                           row_bytes;
 
+  // The range to the peer, at this rank's slot of its inbox.
+  if (peer == self) return;
+  Words* const to = reinterpret_cast<Words*>(
+      protocol_buffers.inbox.ptrs[peer] + int64_t{self} * slot_bytes + in_slot);
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both NaN.
+    const int col = lane + p * kWaveSize;
+    if (col < packs) {
+      // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both
+      // NaN.
 #pragma unroll
-    for (int j = 0; j < kWords; ++j) {
-      const uint32_t w = mine[p][j];
-      uint32_t m = 0;
-      if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
-      if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-      mine[p][j] = w ^ m;
-    }
-  }
-  // The range to each of the row's ranks, at this rank's slot of its inbox.
-#pragma unroll
-  for (int c = 0; c < kRanks; ++c) {
-    const int r = y * kRanks + c;
-    if (r == self) continue;
-    char* const inbox = protocol_buffers.inbox.ptrs[r];
-    Words* const to =
-        reinterpret_cast<Words*>(inbox + int64_t{self} * slot_bytes + in_slot);
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * BLOCK_X;
+      for (int j = 0; j < kWords; ++j) {
+        const uint32_t w = mine[p][j];
+        uint32_t m = 0;
+        if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
+        if ((w >> 16) == 0xffffu) m |= 0x80000000u;
+        mine[p][j] = w ^ m;
+      }
       // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
-      if (col < packs)
-        *(__attribute__((address_space(1))) Words*)(to + col) = mine[p];
+      *(__attribute__((address_space(1))) Words*)(to + col) = mine[p];
     }
   }
 }
@@ -656,12 +632,18 @@ DINLINE void send_all(
     ll<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y, WAVE_SIZE,
        PACK_BYTES>(input_ptr, input_stride_m, input_stride_n, size_m, size_n,
                    protocol_buffers.ll, offset, count);
-  else if constexpr (PROTOCOL == Protocol::lamport)
-    lamport<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
-            WAVE_SIZE, PACK_BYTES>(input_ptr, input_stride_m, input_stride_n,
-                                   size_m, size_n, protocol_buffers.lamport,
-                                   last_step, offset, count);
-  else if constexpr (PROTOCOL == Protocol::simple_push)
+  else if constexpr (PROTOCOL == Protocol::lamport) {
+    // THE BRIDGE (docs/plans/configs_from_the_leaves.md, steps 1 and 2): the
+    // leaf's knob from the flat config's fields, until the op passes it (step
+    // 3). A Lamport one-shot is a wave a peer, exact, 16-byte packs.
+    static_assert(TILE_M == 1 && !QUANTIZE_INT4 && PACK_BYTES == 16 &&
+                      BLOCK_X == WAVE_SIZE && BLOCK_Y == WORLD &&
+                      TILE_N * int{sizeof(DTYPE)} % (BLOCK_X * 16) == 0,
+                  "a Lamport one-shot is a wave a peer of whole packs");
+    lamport<DTYPE, WORLD, TILE_N* int{sizeof(DTYPE)} / BLOCK_X>(
+        input_ptr, input_stride_m, input_stride_n, size_m, size_n,
+        protocol_buffers.lamport, last_step, offset, count);
+  } else if constexpr (PROTOCOL == Protocol::simple_push)
     simple_push<QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, BLOCK_X, BLOCK_Y,
                 WAVE_SIZE, PACK_BYTES>(
         input_ptr, input_stride_m, input_stride_n, size_m, size_n,

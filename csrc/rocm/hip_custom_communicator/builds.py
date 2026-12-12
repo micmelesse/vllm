@@ -209,24 +209,20 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                     )
                 if build.block_z != 1:
                     raise SystemExit(f"{path}: {arch}: {build}: no block_z")
-                # A Lamport two-shot is a wave a peer, exact, its tile whole
-                # packs of a wave's threads (the leaves, step 1 of
+                # A Lamport build is a wave a peer, exact, its tile whole
+                # packs of a wave's threads (the leaves, steps 1 and 2 of
                 # docs/plans/configs_from_the_leaves.md); the fused ops' calls
                 # pass one row of threads until their kernels pass the knob.
-                if (
-                    build.protocol == "lamport"
-                    and build.algorithm == "two_shot"
-                    and (
-                        build.kernel != "all_reduce"
-                        or build.block_x != WAVE_SIZE
-                        or build.block_y not in WORLDS
-                        or build.quantization != "exact"
-                        or build.pack_bytes != PACK_BYTES
-                        or build.tile_n * 2 % (WAVE_SIZE * PACK_BYTES) != 0
-                    )
+                if build.protocol == "lamport" and (
+                    build.kernel != "all_reduce"
+                    or build.block_x != WAVE_SIZE
+                    or build.block_y not in WORLDS
+                    or build.quantization != "exact"
+                    or build.pack_bytes != PACK_BYTES
+                    or build.tile_n * 2 % (WAVE_SIZE * PACK_BYTES) != 0
                 ):
                     raise SystemExit(
-                        f"{path}: {arch}: {build}: a Lamport two-shot is the "
+                        f"{path}: {arch}: {build}: a Lamport build is the "
                         "plain all-reduce's, a wave a peer"
                     )
                 # simple_push and simple_pull are the exact one-shot's and
@@ -292,8 +288,8 @@ def instances(build: Build) -> list[Instance]:
         for world in WORLDS if "world" in params else (0,):
             if world % build.block_y != 0:
                 continue
-            # A Lamport two-shot's waves are its peers: built at its world.
-            if build.protocol == "lamport" and two_shot and world != build.block_y:
+            # A Lamport build's waves are its peers: built at its world.
+            if build.protocol == "lamport" and world != build.block_y:
                 continue
             for weight in (dtype, WEIGHT_DTYPE) if "W" in params else (dtype,):
                 for contiguous in (True, False) if plain and two_shot else (False,):
