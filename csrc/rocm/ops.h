@@ -138,7 +138,7 @@ std::optional<int64_t> all_reduce_add_rms_norm_simple(
     int64_t blocks_per_grid);
 }  // namespace all_reduce_add_rms_norm
 namespace all_reduce_add_attn_res_rms_norm {
-std::optional<int64_t> all_reduce_add_attn_res_rms_norm(
+std::optional<int64_t> all_reduce_add_attn_res_rms_norm_simple(
     int64_t state, torch::Tensor& input,
     const std::optional<torch::Tensor>& prefix, torch::Tensor& blocks,
     torch::Tensor& norm_weight, torch::Tensor& qk_weight,
@@ -146,9 +146,9 @@ std::optional<int64_t> all_reduce_add_attn_res_rms_norm(
     torch::Tensor& prefix_output, torch::Tensor& output,
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm,
-    const std::string& protocol, int64_t grid_x, int64_t grid_y, int64_t grid_z,
-    int64_t block_x, int64_t block_y, int64_t block_z, int64_t waves_per_eu,
-    int64_t tile_m, int64_t tile_n, int64_t tile_k,
-    const std::string& quantization, int64_t pack_bytes, int64_t chunk_size);
+    const std::string& protocol, const std::string& quantization,
+    int64_t bytes_per_thread, int64_t threads_per_block,
+    int64_t attn_res_blocks_per_step, int64_t chunk_size, int64_t waves_per_eu,
+    int64_t blocks_per_grid);
 }  // namespace all_reduce_add_attn_res_rms_norm
 }  // namespace hip_custom_communicator

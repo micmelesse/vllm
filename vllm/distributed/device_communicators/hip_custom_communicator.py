@@ -12,7 +12,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path
 from types import FrameType
@@ -35,6 +35,7 @@ __all__ = [
     "AllReduceAddRmsNormConfig",
     "AllReduceAddRmsNormSimpleConfig",
     "AllReduceAddAttnResRmsNormConfig",
+    "AllReduceAddAttnResRmsNormSimpleConfig",
     "get_hip_custom_communicator",
 ]
 
@@ -100,25 +101,6 @@ _QUALIFIED = "hip_custom_communicator."
 _MODES: Mapping[Quantization, str] = {"exact": "exact", "int4": "quantized"}
 
 _DTYPE_BYTES: Mapping[str, int] = {"bf16": 2, "f16": 2, "fp16": 2, "f32": 4}
-
-_CONFIG_KEYS = (
-    "kernel",
-    "algorithm",
-    "protocol",
-    "grid_x",
-    "grid_y",
-    "grid_z",
-    "block_x",
-    "block_y",
-    "block_z",
-    "waves_per_eu",
-    "tile_m",
-    "tile_n",
-    "tile_k",
-    "quantization",
-    "pack_bytes",
-    "chunk_size",
-)
 
 # The protocols whose inboxes are chunked (a block's region, a chunk a writer:
 # REGIONS, kernels/common/types.cuh); LL's and Lamport's are fixed lines.
@@ -191,42 +173,6 @@ class Error(IntEnum):
     capture_raised = 119
 
 
-@dataclass(frozen=True)
-class Build:
-    algorithm: str
-    protocol: Protocol
-    block_x: int
-    block_y: int
-    block_z: int
-    waves_per_eu: int
-    tile_m: int
-    tile_n: int
-    tile_k: int
-    quantization: Quantization
-    pack_bytes: int
-
-    @classmethod
-    def of(cls, config: "FlatConfig") -> "Build":
-        return cls(
-            algorithm=config.algorithm,
-            protocol=config.protocol,
-            block_x=config.block_x,
-            block_y=config.block_y,
-            block_z=config.block_z,
-            waves_per_eu=config.waves_per_eu,
-            tile_m=config.tile_m,
-            tile_n=config.tile_n,
-            tile_k=config.tile_k,
-            quantization=config.quantization,
-            pack_bytes=config.pack_bytes,
-        )
-
-    def runs_at(self, world: int) -> bool:
-        """Whether the build is built and launched at this world: its rows of
-        threads divide the ranks (builds.py)."""
-        return world % self.block_y == 0
-
-
 # The all-reduce on Simple, a case of its own: simple_push or simple_pull,
 # one-shot or two-shot, exact or INT4 (the two-shot). A block is one row of
 # threads_per_block threads covering a tile of bytes_per_thread each; the grid
@@ -246,6 +192,7 @@ _SIMPLE_KNOBS = (
 @dataclass(frozen=True)
 class AllReduceSimpleConfig:
     kernel: ClassVar[str] = "all_reduce"
+    knobs: ClassVar[tuple[str, ...]] = _SIMPLE_KNOBS
     algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAlgorithm)
     pack_bytes: ClassVar[int] = 16
     protocol: Protocol
@@ -264,6 +211,7 @@ class AllReduceSimpleConfig:
 @dataclass(frozen=True)
 class AllReduceAddRmsNormSimpleConfig:
     kernel: ClassVar[str] = "all_reduce_add_rms_norm"
+    knobs: ClassVar[tuple[str, ...]] = _SIMPLE_KNOBS
     algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAddRmsNormAlgorithm)
     pack_bytes: ClassVar[int] = 16
     protocol: Protocol
@@ -276,27 +224,31 @@ class AllReduceAddRmsNormSimpleConfig:
     blocks_per_grid: int
 
 
+# The all-reduce with AttnRes and RMSNorm on Simple, a case of its own: the
+# all-reduce's Simple fields and the AttnRes blocks its softmax takes a step,
+# attn_res_blocks_per_step (add_attn_res_rms_norm.cuh;
+# all_reduce_add_attn_res_rms_norm_simple).
 @dataclass(frozen=True)
-class AllReduceAddAttnResRmsNormConfig:
+class AllReduceAddAttnResRmsNormSimpleConfig:
     kernel: ClassVar[str] = "all_reduce_add_attn_res_rms_norm"
+    knobs: ClassVar[tuple[str, ...]] = (
+        *_SIMPLE_KNOBS[:2],
+        "attn_res_blocks_per_step",
+        *_SIMPLE_KNOBS[2:],
+    )
     algorithms: ClassVar[tuple[str, ...]] = get_args(
         AllReduceAddAttnResRmsNormAlgorithm
     )
-    algorithm: AllReduceAddAttnResRmsNormAlgorithm
+    pack_bytes: ClassVar[int] = 16
     protocol: Protocol
-    grid_x: int
-    grid_y: int
-    grid_z: int
-    block_x: int
-    block_y: int
-    block_z: int
-    waves_per_eu: int
-    tile_m: int
-    tile_n: int
-    tile_k: int
+    algorithm: AllReduceAddAttnResRmsNormAlgorithm
     quantization: Quantization
-    pack_bytes: int
+    bytes_per_thread: int
+    threads_per_block: int
+    attn_res_blocks_per_step: int
     chunk_size: int
+    waves_per_eu: int
+    blocks_per_grid: int
 
 
 # The all-reduce on Lamport, a case of the config of its own: its algorithm
@@ -364,17 +316,20 @@ class AllReduceLLConfig:
 
 
 # The fused ops' flat record; the all-reduce's configs are its cases.
-FlatConfig = AllReduceAddAttnResRmsNormConfig
 AllReduceConfig = AllReduceSimpleConfig | AllReduceLLConfig | AllReduceLamportConfig
 AllReduceAddRmsNormConfig = AllReduceAddRmsNormSimpleConfig
-# The Simple cases, of every op: their fields alike (_SIMPLE_KNOBS).
-SimpleConfig = AllReduceSimpleConfig | AllReduceAddRmsNormSimpleConfig
-Config = FlatConfig | AllReduceConfig | AllReduceAddRmsNormConfig
-_KERNELS = ("all_reduce", "all_reduce_add_rms_norm", FlatConfig.kernel)
-
-_CONFIGS: Mapping[str, type[FlatConfig]] = {
-    c.kernel: c for c in (AllReduceAddAttnResRmsNormConfig,)
+AllReduceAddAttnResRmsNormConfig = AllReduceAddAttnResRmsNormSimpleConfig
+# The Simple cases, of every op: the all-reduce's fields, and the op's own.
+SimpleConfig = (
+    AllReduceSimpleConfig
+    | AllReduceAddRmsNormSimpleConfig
+    | AllReduceAddAttnResRmsNormSimpleConfig
+)
+Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
+_SIMPLE_CONFIGS: Mapping[str, type[SimpleConfig]] = {
+    c.kernel: c for c in get_args(SimpleConfig)
 }
+_KERNELS = tuple(_SIMPLE_CONFIGS)
 
 
 @dataclass(frozen=True)
@@ -442,11 +397,6 @@ class TunedTable:
         world: int,
     ) -> Config | None:
         assert kernel in _KERNELS, f"no op's kernel is {kernel}"
-        builds = {
-            Build.of(c)
-            for c in self.configs
-            if c.kernel == kernel and isinstance(c, FlatConfig)
-        }
         # An LL or Simple config's build: its knobs but the launch's, and its
         # quantization.
         case_builds = {
@@ -475,15 +425,9 @@ class TunedTable:
                     replace(c, blocks_per_grid=1, quantization=quantization)
                     in case_builds
                 )
-            if isinstance(c, SimpleConfig):
-                return (
-                    replace(
-                        c, blocks_per_grid=1, chunk_size=0, quantization=quantization
-                    )
-                    in case_builds
-                )
-            return Build.of(c).runs_at(world) and (
-                replace(Build.of(c), quantization=quantization) in builds
+            return (
+                replace(c, blocks_per_grid=1, chunk_size=0, quantization=quantization)
+                in case_builds
             )
 
         for moving in (
@@ -607,8 +551,8 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     for i, c in enumerate(raw["configs"]):
         where = f"the tuned table: configs[{i}]"
         # The all-reduce's configs are its cases, decoded by protocol.
-        if c.get("kernel") == "all_reduce_add_rms_norm":
-            fused = _decode_simple(c, AllReduceAddRmsNormSimpleConfig)
+        if c.get("kernel") in _KERNELS and c.get("kernel") != "all_reduce":
+            fused = _decode_simple(c, _SIMPLE_CONFIGS[c["kernel"]])
             if isinstance(fused, str):
                 logger.error(
                     "HipCustomCommunicator open: %s: %s",
@@ -635,61 +579,12 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 return Error.tuned_table_unsound
             configs.append(case)
             continue
-        kernel = c.get("kernel")
-        if kernel not in _CONFIGS or c.get("op") != _QUALIFIED + kernel:
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: {kernel} is no kernel of {c.get('op')}",
-            )
-            return Error.tuned_table_unsound
-        cls = _CONFIGS[c["kernel"]]
-        own = {f.name for f in fields(cls)}
-        keys = ["op", *_CONFIG_KEYS]
-        if list(c) != keys:
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where} has keys {list(c)}, not {keys}",
-            )
-            return Error.tuned_table_unsound
-        if c["algorithm"] not in cls.algorithms:
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: {c['kernel']} has no algorithm {c['algorithm']}",
-            )
-            return Error.tuned_table_unsound
-        if c["protocol"] not in get_args(Protocol):
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: no protocol {c['protocol']}",
-            )
-            return Error.tuned_table_unsound
-        chunk = c["chunk_size"]
-        if not isinstance(chunk, int) or (
-            chunk < _CHUNK_ALIGN or chunk % _CHUNK_ALIGN
-            if c["protocol"] in _CHUNKED
-            else chunk != 0
-        ):
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: chunk_size {chunk}: a Simple config's is whole "
-                f"{_CHUNK_ALIGN}-byte units, LL's and Lamport's 0",
-            )
-            return Error.tuned_table_unsound
-        for k in ("algorithm", "tile_k"):
-            if k not in own and c[k] != getattr(cls, k):
-                logger.error(
-                    "HipCustomCommunicator open: %s: %s",
-                    Error.tuned_table_unsound.name,
-                    f"{where}: {c['kernel']}'s {k} is {getattr(cls, k)}, not {c[k]}",
-                )
-                return Error.tuned_table_unsound
-        config = cls(**{k: c[k] for k in keys if k in own})
-        configs.append(config)
+        logger.error(
+            "HipCustomCommunicator open: %s: %s",
+            Error.tuned_table_unsound.name,
+            f"{where}: {c.get('kernel')} is no kernel of {c.get('op')}",
+        )
+        return Error.tuned_table_unsound
     picks: dict[TunedInput, Config] = {}
     for i, k in enumerate(raw["picks"]):
         where = f"the tuned table: picks[{i}]"
@@ -860,10 +755,10 @@ def _decode_ll(c: Mapping[str, Any]) -> AllReduceLLConfig | str:
 def _decode_simple(
     c: Mapping[str, Any], cls: type[SimpleConfig] = AllReduceSimpleConfig
 ) -> SimpleConfig | str:
-    """An all-reduce config on Simple: its op, kernel, protocol, algorithm,
-    quantization and knobs, in order, each knob a whole number from 1; or what
-    is wrong with it."""
-    keys = ["op", "kernel", "protocol", "algorithm", "quantization", *_SIMPLE_KNOBS]
+    """An op's config on Simple: its op, kernel, protocol, algorithm,
+    quantization and knobs, in order, each knob a whole number from 1 and its
+    chunk whole INT4 scale alignments; or what is wrong with it."""
+    keys = ["op", "kernel", "protocol", "algorithm", "quantization", *cls.knobs]
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
     if c["op"] != _QUALIFIED + cls.kernel:
@@ -874,14 +769,16 @@ def _decode_simple(
         return f"{cls.kernel} has no algorithm {c['algorithm']}"
     if c["quantization"] not in get_args(Quantization):
         return f"no quantization {c['quantization']}"
-    for knob in _SIMPLE_KNOBS:
+    for knob in cls.knobs:
         if not isinstance(c[knob], int) or isinstance(c[knob], bool) or c[knob] < 1:
             return f"Simple's {knob} is a whole number from 1, not {c[knob]}"
+    if c["chunk_size"] % _CHUNK_ALIGN:
+        return f"chunk_size {c['chunk_size']}: whole {_CHUNK_ALIGN}-byte units"
     return cls(
         c["protocol"],
         c["algorithm"],
         c["quantization"],
-        *(c[k] for k in _SIMPLE_KNOBS),
+        *(c[k] for k in cls.knobs),
     )
 
 
@@ -890,17 +787,10 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
     blocks that own one, the widest Simple grid among the table's configs, and
     a region's chunk, the largest chunk_size among them, so every config's
     launch fits its region."""
-    chunked = [
-        c
-        for c in table.configs
-        if isinstance(c, SimpleConfig | FlatConfig) and c.protocol in _CHUNKED
-    ]
+    chunked = [c for c in table.configs if isinstance(c, SimpleConfig)]
     return (
         max(
-            (
-                c.blocks_per_grid if isinstance(c, SimpleConfig) else c.grid_x
-                for c in chunked
-            ),
+            (c.blocks_per_grid for c in chunked),
             default=1,
         ),
         max((c.chunk_size for c in chunked), default=_CHUNK_ALIGN),
@@ -1505,37 +1395,29 @@ class HipCustomCommunicator:
             self.lifecycle.captured.append(
                 f"all_reduce_add_attn_res_rms_norm {write_index} {config}"
             )
-        error = (
-            torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_attn_res_rms_norm(  # noqa: E501
-                state=self.state.handle,
-                input=input,
-                prefix=prefix,
-                blocks=blocks,
-                norm_weight=norm_weight,
-                qk_weight=qk_weight,
-                output_norm_weight=output_norm_weight,
-                prefix_output=prefix_output,
-                output=output,
-                block_output=block_output,
-                num_blocks=num_blocks,
-                eps=eps,
-                output_eps=output_eps,
-                algorithm=config.algorithm,
-                protocol=config.protocol,
-                grid_x=config.grid_x,
-                grid_y=config.grid_y,
-                grid_z=config.grid_z,
-                block_x=config.block_x,
-                block_y=config.block_y,
-                block_z=config.block_z,
-                waves_per_eu=config.waves_per_eu,
-                tile_m=config.tile_m,
-                tile_n=config.tile_n,
-                tile_k=config.tile_k,
-                quantization=config.quantization,
-                pack_bytes=config.pack_bytes,
-                chunk_size=config.chunk_size,
-            )
+        error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple(  # noqa: E501
+            state=self.state.handle,
+            input=input,
+            prefix=prefix,
+            blocks=blocks,
+            norm_weight=norm_weight,
+            qk_weight=qk_weight,
+            output_norm_weight=output_norm_weight,
+            prefix_output=prefix_output,
+            output=output,
+            block_output=block_output,
+            num_blocks=num_blocks,
+            eps=eps,
+            output_eps=output_eps,
+            algorithm=config.algorithm,
+            protocol=config.protocol,
+            quantization=config.quantization,
+            bytes_per_thread=config.bytes_per_thread,
+            threads_per_block=config.threads_per_block,
+            attn_res_blocks_per_step=config.attn_res_blocks_per_step,
+            chunk_size=config.chunk_size,
+            waves_per_eu=config.waves_per_eu,
+            blocks_per_grid=config.blocks_per_grid,
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")

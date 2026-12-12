@@ -377,11 +377,10 @@ def parse_table(
             kernel = config["kernel"]
             if kernel not in KERNELS:
                 raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
-            if kernel == "all_reduce":
-                raise SystemExit(
-                    f"{path}: {arch}: {config}: the all-reduce's configs are cases "
-                    "(Simple, LL, Lamport)"
-                )
+            raise SystemExit(
+                f"{path}: {arch}: {config}: every op's configs are cases "
+                "(Simple, LL, Lamport), not the flat record"
+            )
             for build in config_builds(config):
                 if (
                     "tile_k" not in TEMPLATE_ARGS[build.kernel].split()
