@@ -74,7 +74,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 
   // Lamport's launch, derived from its knob, the bytes a thread moves of a
   // part: a block is a wave a peer, and the grid covers the tensor with a
-  // part a peer a block, at most a block an inbox row (past that, each block
+  // part a peer a block, at most a block an inbox row and as many blocks as
+  // are resident (below, once the kernel is known; past that, each block
   // takes ranges b, b + grid, ...). THE BRIDGE (step 4 of
   // docs/plans/configs_from_the_leaves.md): the knob from the flat config's
   // tile and block, until the config has the field (step 5).
@@ -95,8 +96,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     grid_x = std::min<int64_t>((m * n + range - 1) / range,
                                s.symmetric.lamport_blocks);
   }
-  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
-                  static_cast<unsigned>(grid_z));
+  dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
+            static_cast<unsigned>(grid_z));
   const dim3 block(static_cast<unsigned>(block_x),
                    static_cast<unsigned>(block_y),
                    static_cast<unsigned>(block_z));
@@ -235,6 +236,12 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
           &blocks_a_cu, kernel, static_cast<int>(threads),
           shared_memory_bytes) != hipSuccess)
     return common::error_code(Error::hip_failed);
+  // Lamport's derived grid, at most the blocks that are resident: its blocks
+  // wait on each other's peers, so every one of them runs at once.
+  if (protocol == Protocol::lamport) {
+    grid_x = std::min<int64_t>(grid_x, blocks_a_cu * s.device.compute_units);
+    grid.x = static_cast<unsigned>(grid_x);
+  }
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return common::error_code(Error::grid_not_resident);
 
