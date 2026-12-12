@@ -303,10 +303,10 @@ _LAMPORT_KNOBS: Mapping[str, tuple[int, ...]] = {
     "bytes_per_thread": (16, 32),
     "waves_per_eu": (1,),
 }
-# Its grid's knob: the tiles (a block's range) a block takes, any whole
-# number from 1. A launch's, not a build's: the grid is the tiles over it, and
-# a grid past the inbox's rows or the resident blocks is refused.
-_LAMPORT_LAUNCH_KNOBS = ("tiles_per_block",)
+# Its grid's knob: the blocks, any whole number from 1, each taking ranges b,
+# b + grid, ... (one with none idles). A launch's, not a build's: a grid past
+# the inbox's rows or the resident blocks is refused.
+_LAMPORT_LAUNCH_KNOBS = ("blocks_per_grid",)
 
 
 @dataclass(frozen=True)
@@ -319,21 +319,21 @@ class AllReduceLamportConfig:
     algorithm: AllReduceAlgorithm
     bytes_per_thread: int
     waves_per_eu: int
-    tiles_per_block: int
+    blocks_per_grid: int
 
 
 # The all-reduce on LL, a case of its own: the one-shot, exact or INT4. A
 # block is rows_per_block rows of threads, each a share of the peers (world /
 # rows each), its threads_per_block / rows_per_block threads covering a tile
-# of bytes_per_thread each; the grid is the tiles over tiles_per_block, derived
-# at launch (all_reduce_ll, all_reduce.cuh). Each knob a whole number from 1,
-# checked by the host and by builds.py.
+# of bytes_per_thread each; the grid is blocks_per_grid blocks, each taking
+# tiles b, b + grid, ... (all_reduce_ll, all_reduce.cuh). Each knob a whole
+# number from 1, checked by the host and by builds.py.
 _LL_KNOBS = (
     "bytes_per_thread",
     "threads_per_block",
     "rows_per_block",
     "waves_per_eu",
-    "tiles_per_block",
+    "blocks_per_grid",
 )
 
 
@@ -349,7 +349,7 @@ class AllReduceLLConfig:
     threads_per_block: int
     rows_per_block: int
     waves_per_eu: int
-    tiles_per_block: int
+    blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
         """Its rows of threads share the peers evenly: built and launched at
@@ -447,7 +447,7 @@ class TunedTable:
         # An LL config's build: its knobs but the launch's, and its
         # quantization.
         ll_builds = {
-            replace(c, tiles_per_block=1)
+            replace(c, blocks_per_grid=1)
             for c in self.configs
             if isinstance(c, AllReduceLLConfig)
         }
@@ -467,7 +467,7 @@ class TunedTable:
             # quantization asked for.
             if isinstance(c, AllReduceLLConfig):
                 return c.runs_at(world) and (
-                    replace(c, tiles_per_block=1, quantization=quantization)
+                    replace(c, blocks_per_grid=1, quantization=quantization)
                     in ll_builds
                 )
             return Build.of(c).runs_at(world) and (
@@ -1182,7 +1182,7 @@ class HipCustomCommunicator:
                 threads_per_block=config.threads_per_block,
                 rows_per_block=config.rows_per_block,
                 waves_per_eu=config.waves_per_eu,
-                tiles_per_block=config.tiles_per_block,
+                blocks_per_grid=config.blocks_per_grid,
             )
             if error is not None:
                 raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
@@ -1195,7 +1195,7 @@ class HipCustomCommunicator:
                 algorithm=config.algorithm,
                 bytes_per_thread=config.bytes_per_thread,
                 waves_per_eu=config.waves_per_eu,
-                tiles_per_block=config.tiles_per_block,
+                blocks_per_grid=config.blocks_per_grid,
             )
             if error is not None:
                 raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")

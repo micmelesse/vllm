@@ -151,10 +151,10 @@ class LamportBuild:
 # The all-reduce on LL, a case of its own: the one-shot, exact or INT4, and
 # its knobs. A block is rows_per_block rows of threads, each a share of the
 # peers, threads_per_block / rows_per_block threads a row covering a tile of
-# bytes_per_thread each; tiles_per_block is the launch's, not the build's.
+# bytes_per_thread each; blocks_per_grid is the launch's, not the build's.
 LL_KEYS = (
     "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
-    "threads_per_block", "rows_per_block", "waves_per_eu", "tiles_per_block",
+    "threads_per_block", "rows_per_block", "waves_per_eu", "blocks_per_grid",
 )  # fmt: skip
 
 
@@ -247,9 +247,9 @@ def config_builds(config: dict) -> list[Build]:
 
 
 def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
-    # tiles_per_block is the launch's, not the build's: configs that differ in
+    # blocks_per_grid is the launch's, not the build's: configs that differ in
     # it share a build.
-    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS, "tiles_per_block"]
+    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS, "blocks_per_grid"]
     if (
         list(config) != keys
         or config["kernel"] != "all_reduce"

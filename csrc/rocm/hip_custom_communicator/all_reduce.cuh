@@ -246,7 +246,7 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
                              torch::Tensor& output,
                              const std::string& algorithm_name,
                              int64_t bytes_per_thread, int64_t waves_per_eu,
-                             int64_t tiles_per_block) {
+                             int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -289,15 +289,11 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
       s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
     return common::error_code(Error::not_built);
-  if (tiles_per_block < 1) return common::error_code(Error::not_built);
-  // The part a wave moves to its peer, the range (a tile) a block covers at
-  // a step, and the grid: the tiles, tiles_per_block a block (a block takes
-  // tiles b, b + grid, ...). A block holds an inbox row: no more blocks than
-  // rows.
-  const int64_t part = s.device.wave_size * bytes_per_thread / e;
-  const int64_t range = two_shot ? s.world * part : part;
-  const int64_t tiles = (m * n + range - 1) / range;
-  const int64_t grid_x = (tiles + tiles_per_block - 1) / tiles_per_block;
+  // The grid, blocks_per_grid blocks: a block covers a range (a part a peer)
+  // a step and takes ranges b, b + grid, ...; one with none idles. A block
+  // holds an inbox row: no more blocks than rows.
+  if (blocks_per_grid < 1) return common::error_code(Error::not_built);
+  const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.lamport_blocks)
     return common::error_code(Error::unfenced_too_small);
   const bool contiguous =
@@ -381,16 +377,16 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
 // The all-reduce's LL case: its algorithm (the one-shot), quantization and
 // knobs. A block is rows_per_block rows of threads, each row a share of the
 // peers (WORLD / rows each) and threads_per_block / rows_per_block threads
-// that cover a tile, bytes_per_thread of it each. The grid is the tiles over
-// tiles_per_block (a block takes tiles b, b + grid, ...): a block an inbox
-// row of LL's, every block resident.
+// that cover a tile, bytes_per_thread of it each. The grid is blocks_per_grid
+// blocks (a block takes tiles b, b + grid, ...): a block an inbox row of
+// LL's, every block resident.
 ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
                         torch::Tensor& output,
                         const std::string& algorithm_name,
                         const std::string& quantization_name,
                         int64_t bytes_per_thread, int64_t threads_per_block,
                         int64_t rows_per_block, int64_t waves_per_eu,
-                        int64_t tiles_per_block) {
+                        int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -432,19 +428,16 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
     return common::error_code(Error::block_rows_do_not_divide_world);
   if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
       threads_per_block / rows_per_block % s.device.wave_size != 0 ||
-      bytes_per_thread < 1 || tiles_per_block < 1)
+      bytes_per_thread < 1 || blocks_per_grid < 1)
     return common::error_code(Error::not_built);
   const int64_t row_threads = threads_per_block / rows_per_block;
   if (row_threads * bytes_per_thread % e != 0)
     return common::error_code(Error::not_built);
-  // The tile, a row's threads by bytes_per_thread, in whole units (a line's
-  // payload, or an INT4 group): the kernel's step (kernels/all_reduce.cuh).
+  // The tile, a row's threads by bytes_per_thread: the kernel's step
+  // (kernels/all_reduce.cuh). The grid, blocks_per_grid blocks, each taking
+  // tiles b, b + grid, ...; one with none idles.
   const int64_t tile_n = row_threads * bytes_per_thread / e;
-  const int64_t unit =
-      int4 ? kInt4Group : std::min<int64_t>(kPackBytes, kLinePayloadBytes) / e;
-  const int64_t tile = (tile_n + unit - 1) / unit * unit;
-  const int64_t tiles = (m * n + tile - 1) / tile;
-  const int64_t grid_x = (tiles + tiles_per_block - 1) / tiles_per_block;
+  const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
   const bool tail = int4 && n % kInt4Group != 0;

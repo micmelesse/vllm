@@ -179,27 +179,6 @@ def _compare(got, want, config, where, exact=False):
         )
 
 
-def _fitting(config, rows, cols, dtype, world):
-    """A config whose grid is derived (Lamport, LL) at a shape with at most 64
-    blocks, which fits the inboxes' rows and is resident at every build:
-    tiles_per_block the tiles over 64. A block takes several tiles once there
-    are more than 64, so the loop over them is tested too. Any other config
-    as it is."""
-    e = dtype.itemsize
-    if isinstance(config, AllReduceLamportConfig):
-        part = 64 * config.bytes_per_thread // e
-        tile = part * (world if config.algorithm == "two_shot" else 1)
-    elif isinstance(config, AllReduceLLConfig):
-        tile_n = config.threads_per_block // config.rows_per_block
-        tile_n = tile_n * config.bytes_per_thread // e
-        unit = 32 if config.quantization == "int4" else 8 // e
-        tile = -(-tile_n // unit) * unit
-    else:
-        return config
-    tiles = -(-rows * cols // tile)
-    return replace(config, tiles_per_block=max(1, -(-tiles // 64)))
-
-
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
@@ -225,7 +204,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 and c.quantization == q
                 and c.runs_at(world)
             ):
-                builds.setdefault(replace(c, tiles_per_block=1), c)
+                builds.setdefault(replace(c, blocks_per_grid=1), c)
             elif (
                 isinstance(c, AllReduceConfig)
                 and c.quantization == q
@@ -255,8 +234,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                     for p in get_args(Protocol)
                 ]
                 forced = dict.fromkeys(
-                    _fitting(c, rows, HIDDEN, dtype, world)
-                    for c in [*(c for c in nearest if c is not None), *builds.values()]
+                    [*(c for c in nearest if c is not None), *builds.values()]
                 )
                 first: dict[str, torch.Tensor] = {}
                 for config in [None, *forced]:
@@ -881,7 +859,7 @@ def test_hip_custom_communicator_independence(monkeypatch, tp_size, quantization
                 ]:
                     q = comm.arguments.quantization
                     forced = [
-                        _fitting(c, rows, cols, x.dtype, comm.arguments.world)
+                        c
                         for a in config_type.algorithms
                         for p in get_args(Protocol)
                         if (c := comm.kernel_config(op, a, p, rows, cols, q))
@@ -972,17 +950,16 @@ def test_hip_custom_communicator_refusal(monkeypatch):
         with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
             comm.all_reduce(x, config=rows_of_threads)
 
-        # A Lamport grid past the inbox's 1024 rows: a one-shot tile of 16
-        # bytes a thread is 512 elements, 1792 of them at 128 by HIDDEN, a
-        # block each. A limit refuses; it does not cap.
-        lamport = AllReduceLamportConfig("one_shot", 16, 1, 1)
+        # A Lamport grid past the inbox's 1024 rows is refused, not capped; 4
+        # blocks cover 128 by HIDDEN, each taking 448 of its 1792 ranges.
+        lamport = AllReduceLamportConfig("one_shot", 16, 1, 2048)
         wide = torch.ones(128, HIDDEN, dtype=torch.bfloat16, device=device)
         with pytest.raises(RuntimeError, match="^unfenced_too_small:"):
             comm.all_reduce(wide, config=lamport)
         want = wide.clone()
         dist.all_reduce(want, group=group.device_group)
         assert torch.equal(
-            comm.all_reduce(wide, config=replace(lamport, tiles_per_block=4)), want
+            comm.all_reduce(wide, config=replace(lamport, blocks_per_grid=4)), want
         )
 
         want = x.clone()
