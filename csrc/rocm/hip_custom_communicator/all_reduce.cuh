@@ -74,7 +74,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 
   // Lamport's launch, derived from its knob, the bytes a thread moves of a
   // part: a block is a wave a peer, and the grid covers the tensor with a
-  // part a peer a block. THE BRIDGE (step 4 of
+  // part a peer a block, at most a block an inbox row (past that, each block
+  // takes ranges b, b + grid, ...). THE BRIDGE (step 4 of
   // docs/plans/configs_from_the_leaves.md): the knob from the flat config's
   // tile and block, until the config has the field (step 5).
   int64_t bytes_per_thread = 0;
@@ -91,7 +92,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     const int64_t range = algorithm == kernels::all_reduce::Algorithm::two_shot
                               ? s.world * part
                               : part;
-    grid_x = (m * n + range - 1) / range;
+    grid_x = std::min<int64_t>((m * n + range - 1) / range,
+                               s.symmetric.lamport_blocks);
   }
   const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
                   static_cast<unsigned>(grid_z));
