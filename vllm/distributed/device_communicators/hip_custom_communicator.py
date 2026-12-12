@@ -36,9 +36,13 @@ __all__ = [
     "AllReduceAddRmsNormConfig",
     "AllReduceAddRmsNormSimplePushConfig",
     "AllReduceAddRmsNormSimplePullConfig",
+    "AllReduceAddRmsNormLamportConfig",
+    "AllReduceAddRmsNormLLConfig",
     "AllReduceAddAttnResRmsNormConfig",
     "AllReduceAddAttnResRmsNormSimplePushConfig",
     "AllReduceAddAttnResRmsNormSimplePullConfig",
+    "AllReduceAddAttnResRmsNormLamportConfig",
+    "AllReduceAddAttnResRmsNormLLConfig",
     "get_hip_custom_communicator",
 ]
 
@@ -262,6 +266,71 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
     blocks_per_grid: int
 
 
+# The all-reduce with RMSNorm on Lamport: one-shot or two-shot, exact. A
+# block is a wave a peer (64 by world threads), derived at launch; the knobs
+# are the all-reduce's Lamport's (bytes_per_thread 16 or 32, the compiler's
+# waves an EU, the grid's blocks, a band of whole rows each).
+@dataclass(frozen=True)
+class AllReduceAddRmsNormLamportConfig:
+    algorithm: AllReduceAddRmsNormAlgorithm
+    quantization: Quantization
+    bytes_per_thread: int
+    waves_per_eu: int
+    blocks_per_grid: int
+
+
+# The all-reduce with RMSNorm on LL: the one-shot, exact. A block is
+# rows_per_block rows of threads, each a share of the peers, its
+# threads_per_block / rows_per_block threads covering a tile of
+# bytes_per_thread each; the grid is blocks_per_grid blocks, a band of whole
+# rows each.
+@dataclass(frozen=True)
+class AllReduceAddRmsNormLLConfig:
+    algorithm: Literal["one_shot"]
+    quantization: Quantization
+    bytes_per_thread: int
+    threads_per_block: int
+    rows_per_block: int
+    waves_per_eu: int
+    blocks_per_grid: int
+
+    def runs_at(self, world: int) -> bool:
+        """Its rows of threads share the peers evenly: built and launched at
+        the worlds they divide."""
+        return world % self.rows_per_block == 0
+
+
+# The all-reduce with AttnRes and RMSNorm on Lamport: RMSNorm on Lamport's
+# knobs, and its softmax's AttnRes blocks a step.
+@dataclass(frozen=True)
+class AllReduceAddAttnResRmsNormLamportConfig:
+    algorithm: AllReduceAddAttnResRmsNormAlgorithm
+    quantization: Quantization
+    bytes_per_thread: int
+    attn_res_blocks_per_step: int
+    waves_per_eu: int
+    blocks_per_grid: int
+
+
+# The all-reduce with AttnRes and RMSNorm on LL: RMSNorm on LL's knobs, and
+# its softmax's AttnRes blocks a step.
+@dataclass(frozen=True)
+class AllReduceAddAttnResRmsNormLLConfig:
+    algorithm: Literal["one_shot"]
+    quantization: Quantization
+    bytes_per_thread: int
+    threads_per_block: int
+    rows_per_block: int
+    attn_res_blocks_per_step: int
+    waves_per_eu: int
+    blocks_per_grid: int
+
+    def runs_at(self, world: int) -> bool:
+        """Its rows of threads share the peers evenly: built and launched at
+        the worlds they divide."""
+        return world % self.rows_per_block == 0
+
+
 # The all-reduce on Lamport: 16-byte packs. A block is a wave a peer (64 by
 # world threads), derived at launch. The knobs: the bytes a thread moves of a
 # part (16 or 32: a part, 64 threads of it, fits an inbox row), the compiler's
@@ -307,11 +376,16 @@ AllReduceConfig = (
     | AllReduceLamportConfig
 )
 AllReduceAddRmsNormConfig = (
-    AllReduceAddRmsNormSimplePushConfig | AllReduceAddRmsNormSimplePullConfig
+    AllReduceAddRmsNormSimplePushConfig
+    | AllReduceAddRmsNormSimplePullConfig
+    | AllReduceAddRmsNormLamportConfig
+    | AllReduceAddRmsNormLLConfig
 )
 AllReduceAddAttnResRmsNormConfig = (
     AllReduceAddAttnResRmsNormSimplePushConfig
     | AllReduceAddAttnResRmsNormSimplePullConfig
+    | AllReduceAddAttnResRmsNormLamportConfig
+    | AllReduceAddAttnResRmsNormLLConfig
 )
 Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
 
@@ -463,20 +537,36 @@ class TunedTable:
                 case (
                     AllReduceAddRmsNormSimplePushConfig()
                     | AllReduceAddRmsNormSimplePullConfig()
+                    | AllReduceAddRmsNormLamportConfig()
+                    | AllReduceAddRmsNormLLConfig()
                 ):
                     configs.append(c)
-        # A config's build: the config with its launch's knobs zeroed.
-        builds = {replace(c, blocks_per_grid=0, chunk_size=0) for c in configs}
+
+        def strip_launch(c: AllReduceAddRmsNormConfig) -> AllReduceAddRmsNormConfig:
+            """A config's build: the config with its launch's knobs zeroed."""
+            match c:
+                case AllReduceAddRmsNormLamportConfig() | AllReduceAddRmsNormLLConfig():
+                    return replace(c, blocks_per_grid=0)
+                case (
+                    AllReduceAddRmsNormSimplePushConfig()
+                    | AllReduceAddRmsNormSimplePullConfig()
+                ):
+                    return replace(c, blocks_per_grid=0, chunk_size=0)
+
+        builds = {strip_launch(c) for c in configs}
 
         def takes(c: AllReduceAddRmsNormConfig, moving: Quantization) -> bool:
+            match c:
+                case AllReduceAddRmsNormLLConfig():
+                    runs = c.runs_at(world)
+                case _:
+                    runs = True
             return (
                 type(c) is kind
                 and c.algorithm == algorithm
                 and c.quantization == moving
-                and replace(
-                    c, blocks_per_grid=0, chunk_size=0, quantization=quantization
-                )
-                in builds
+                and runs
+                and strip_launch(replace(c, quantization=quantization)) in builds
             )
 
         for moving in (quantization, "exact") if quantization == "int4" else ("exact",):
@@ -486,6 +576,8 @@ class TunedTable:
                     case (
                         AllReduceAddRmsNormSimplePushConfig()
                         | AllReduceAddRmsNormSimplePullConfig()
+                        | AllReduceAddRmsNormLamportConfig()
+                        | AllReduceAddRmsNormLLConfig()
                     ) if i.world == world and takes(pick, moving):
                         found.append((i, pick))
             config: AllReduceAddRmsNormConfig | None
@@ -525,20 +617,41 @@ class TunedTable:
                 case (
                     AllReduceAddAttnResRmsNormSimplePushConfig()
                     | AllReduceAddAttnResRmsNormSimplePullConfig()
+                    | AllReduceAddAttnResRmsNormLamportConfig()
+                    | AllReduceAddAttnResRmsNormLLConfig()
                 ):
                     configs.append(c)
-        # A config's build: the config with its launch's knobs zeroed.
-        builds = {replace(c, blocks_per_grid=0, chunk_size=0) for c in configs}
+
+        def strip_launch(
+            c: AllReduceAddAttnResRmsNormConfig,
+        ) -> AllReduceAddAttnResRmsNormConfig:
+            """A config's build: the config with its launch's knobs zeroed."""
+            match c:
+                case (
+                    AllReduceAddAttnResRmsNormLamportConfig()
+                    | AllReduceAddAttnResRmsNormLLConfig()
+                ):
+                    return replace(c, blocks_per_grid=0)
+                case (
+                    AllReduceAddAttnResRmsNormSimplePushConfig()
+                    | AllReduceAddAttnResRmsNormSimplePullConfig()
+                ):
+                    return replace(c, blocks_per_grid=0, chunk_size=0)
+
+        builds = {strip_launch(c) for c in configs}
 
         def takes(c: AllReduceAddAttnResRmsNormConfig, moving: Quantization) -> bool:
+            match c:
+                case AllReduceAddAttnResRmsNormLLConfig():
+                    runs = c.runs_at(world)
+                case _:
+                    runs = True
             return (
                 type(c) is kind
                 and c.algorithm == algorithm
                 and c.quantization == moving
-                and replace(
-                    c, blocks_per_grid=0, chunk_size=0, quantization=quantization
-                )
-                in builds
+                and runs
+                and strip_launch(replace(c, quantization=quantization)) in builds
             )
 
         for moving in (quantization, "exact") if quantization == "int4" else ("exact",):
@@ -548,6 +661,8 @@ class TunedTable:
                     case (
                         AllReduceAddAttnResRmsNormSimplePushConfig()
                         | AllReduceAddAttnResRmsNormSimplePullConfig()
+                        | AllReduceAddAttnResRmsNormLamportConfig()
+                        | AllReduceAddAttnResRmsNormLLConfig()
                     ) if i.world == world and takes(pick, moving):
                         found.append((i, pick))
             config: AllReduceAddAttnResRmsNormConfig | None
@@ -683,6 +798,14 @@ def _decode_tuned_table(tables: Any, path: Path, arch: str) -> TunedTable | Erro
                 decoded = _decode_all_reduce_add_attn_res_rms_norm_simple_push(c)
             case "all_reduce_add_attn_res_rms_norm", "simple_pull":
                 decoded = _decode_all_reduce_add_attn_res_rms_norm_simple_pull(c)
+            case "all_reduce_add_rms_norm", "lamport":
+                decoded = _decode_all_reduce_add_rms_norm_lamport(c)
+            case "all_reduce_add_rms_norm", "ll":
+                decoded = _decode_all_reduce_add_rms_norm_ll(c)
+            case "all_reduce_add_attn_res_rms_norm", "lamport":
+                decoded = _decode_all_reduce_add_attn_res_rms_norm_lamport(c)
+            case "all_reduce_add_attn_res_rms_norm", "ll":
+                decoded = _decode_all_reduce_add_attn_res_rms_norm_ll(c)
             case kernel, protocol:
                 decoded = f"no {kernel} on {protocol}"
         if isinstance(decoded, str):
@@ -783,11 +906,15 @@ def _decode_tuned_table(tables: Any, path: Path, arch: str) -> TunedTable | Erro
                 case "all_reduce_add_rms_norm", (
                     AllReduceAddRmsNormSimplePushConfig()
                     | AllReduceAddRmsNormSimplePullConfig()
+                    | AllReduceAddRmsNormLamportConfig()
+                    | AllReduceAddRmsNormLLConfig()
                 ):
                     belongs = True
                 case "all_reduce_add_attn_res_rms_norm", (
                     AllReduceAddAttnResRmsNormSimplePushConfig()
                     | AllReduceAddAttnResRmsNormSimplePullConfig()
+                    | AllReduceAddAttnResRmsNormLamportConfig()
+                    | AllReduceAddAttnResRmsNormLLConfig()
                 ):
                     belongs = True
                 case _:
@@ -1221,6 +1348,213 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
     )
 
 
+def _decode_all_reduce_add_rms_norm_lamport(
+    c: Mapping[str, int | str],
+) -> AllReduceAddRmsNormLamportConfig | str:
+    """An all_reduce_add_rms_norm config on Lamport: its op, kernel,
+    protocol, algorithm, quantization and knobs, in order: bytes_per_thread 16
+    or 32, the others whole numbers from 1; or what is wrong with it."""
+    keys = [
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "waves_per_eu", "blocks_per_grid",
+    ]  # fmt: skip
+    if list(c) != keys:
+        return f"has keys {list(c)}, not {keys}"
+    if c["op"] != _QUALIFIED + "all_reduce_add_rms_norm":
+        return f"an all_reduce_add_rms_norm config, not {c['op']}'s"
+    algorithm: AllReduceAddRmsNormAlgorithm
+    match c["algorithm"]:
+        case "one_shot" | "two_shot" as algorithm:
+            pass
+        case other:
+            return f"all_reduce_add_rms_norm on Lamport has no algorithm {other}"
+    quantization: Quantization
+    match c["quantization"]:
+        case "exact" | "int4" as quantization:
+            pass
+        case other:
+            return f"no quantization {other}"
+    match c["bytes_per_thread"]:
+        case 16 | 32 as bytes_per_thread:
+            pass
+        case other:
+            return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
+    knobs = [
+        c["waves_per_eu"],
+        c["blocks_per_grid"],
+    ]  # fmt: skip
+    ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
+    if len(ints) != len(knobs) or min(ints) < 1:
+        return f"Lamport's knobs are whole numbers from 1, not {knobs}"
+    waves_per_eu, blocks = ints
+    return AllReduceAddRmsNormLamportConfig(
+        algorithm=algorithm,
+        quantization=quantization,
+        bytes_per_thread=bytes_per_thread,
+        waves_per_eu=waves_per_eu,
+        blocks_per_grid=blocks,
+    )
+
+
+def _decode_all_reduce_add_rms_norm_ll(
+    c: Mapping[str, int | str],
+) -> AllReduceAddRmsNormLLConfig | str:
+    """An all_reduce_add_rms_norm config on LL: its op, kernel, protocol,
+    algorithm (the one-shot), quantization and knobs, in order, each knob a
+    whole number from 1; or what is wrong with it."""
+    keys = [
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "waves_per_eu", "blocks_per_grid",
+    ]  # fmt: skip
+    if list(c) != keys:
+        return f"has keys {list(c)}, not {keys}"
+    if c["op"] != _QUALIFIED + "all_reduce_add_rms_norm":
+        return f"an all_reduce_add_rms_norm config, not {c['op']}'s"
+    match c["algorithm"]:
+        case "one_shot" as algorithm:
+            pass
+        case other:
+            return f"LL has no algorithm {other}"
+    quantization: Quantization
+    match c["quantization"]:
+        case "exact" | "int4" as quantization:
+            pass
+        case other:
+            return f"no quantization {other}"
+    knobs = [
+        c["bytes_per_thread"],
+        c["threads_per_block"],
+        c["rows_per_block"],
+        c["waves_per_eu"],
+        c["blocks_per_grid"],
+    ]
+    ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
+    if len(ints) != len(knobs) or min(ints) < 1:
+        return f"LL's knobs are whole numbers from 1, not {knobs}"
+    bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu, blocks = ints
+    return AllReduceAddRmsNormLLConfig(
+        algorithm=algorithm,
+        quantization=quantization,
+        bytes_per_thread=bytes_per_thread,
+        threads_per_block=threads_per_block,
+        rows_per_block=rows_per_block,
+        waves_per_eu=waves_per_eu,
+        blocks_per_grid=blocks,
+    )
+
+
+def _decode_all_reduce_add_attn_res_rms_norm_lamport(
+    c: Mapping[str, int | str],
+) -> AllReduceAddAttnResRmsNormLamportConfig | str:
+    """An all_reduce_add_attn_res_rms_norm config on Lamport: its op,
+    kernel, protocol, algorithm, quantization and knobs, in order:
+    bytes_per_thread 16 or 32, the others whole numbers from 1; or what is
+    wrong with it."""
+    keys = [
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "attn_res_blocks_per_step", "waves_per_eu",
+        "blocks_per_grid",
+    ]  # fmt: skip
+    if list(c) != keys:
+        return f"has keys {list(c)}, not {keys}"
+    if c["op"] != _QUALIFIED + "all_reduce_add_attn_res_rms_norm":
+        return f"an all_reduce_add_attn_res_rms_norm config, not {c['op']}'s"
+    algorithm: AllReduceAddAttnResRmsNormAlgorithm
+    match c["algorithm"]:
+        case "one_shot" | "two_shot" as algorithm:
+            pass
+        case other:
+            return (
+                f"all_reduce_add_attn_res_rms_norm on Lamport has no algorithm {other}"
+            )
+    quantization: Quantization
+    match c["quantization"]:
+        case "exact" | "int4" as quantization:
+            pass
+        case other:
+            return f"no quantization {other}"
+    match c["bytes_per_thread"]:
+        case 16 | 32 as bytes_per_thread:
+            pass
+        case other:
+            return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
+    knobs = [
+        c["attn_res_blocks_per_step"],
+        c["waves_per_eu"],
+        c["blocks_per_grid"],
+    ]  # fmt: skip
+    ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
+    if len(ints) != len(knobs) or min(ints) < 1:
+        return f"Lamport's knobs are whole numbers from 1, not {knobs}"
+    attn_res_blocks_per_step, waves_per_eu, blocks = ints
+    return AllReduceAddAttnResRmsNormLamportConfig(
+        algorithm=algorithm,
+        quantization=quantization,
+        bytes_per_thread=bytes_per_thread,
+        attn_res_blocks_per_step=attn_res_blocks_per_step,
+        waves_per_eu=waves_per_eu,
+        blocks_per_grid=blocks,
+    )
+
+
+def _decode_all_reduce_add_attn_res_rms_norm_ll(
+    c: Mapping[str, int | str],
+) -> AllReduceAddAttnResRmsNormLLConfig | str:
+    """An all_reduce_add_attn_res_rms_norm config on LL: its op, kernel,
+    protocol, algorithm (the one-shot), quantization and knobs, in order, each
+    knob a whole number from 1; or what is wrong with it."""
+    keys = [
+        "op", "kernel", "protocol", "algorithm", "quantization",
+        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "attn_res_blocks_per_step", "waves_per_eu", "blocks_per_grid",
+    ]  # fmt: skip
+    if list(c) != keys:
+        return f"has keys {list(c)}, not {keys}"
+    if c["op"] != _QUALIFIED + "all_reduce_add_attn_res_rms_norm":
+        return f"an all_reduce_add_attn_res_rms_norm config, not {c['op']}'s"
+    match c["algorithm"]:
+        case "one_shot" as algorithm:
+            pass
+        case other:
+            return f"LL has no algorithm {other}"
+    quantization: Quantization
+    match c["quantization"]:
+        case "exact" | "int4" as quantization:
+            pass
+        case other:
+            return f"no quantization {other}"
+    knobs = [
+        c["bytes_per_thread"],
+        c["threads_per_block"],
+        c["rows_per_block"],
+        c["attn_res_blocks_per_step"],
+        c["waves_per_eu"],
+        c["blocks_per_grid"],
+    ]
+    ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
+    if len(ints) != len(knobs) or min(ints) < 1:
+        return f"LL's knobs are whole numbers from 1, not {knobs}"
+    (
+        bytes_per_thread,
+        threads_per_block,
+        rows_per_block,
+        attn_res_blocks_per_step,
+        waves_per_eu,
+        blocks,
+    ) = ints
+    return AllReduceAddAttnResRmsNormLLConfig(
+        algorithm=algorithm,
+        quantization=quantization,
+        bytes_per_thread=bytes_per_thread,
+        threads_per_block=threads_per_block,
+        rows_per_block=rows_per_block,
+        attn_res_blocks_per_step=attn_res_blocks_per_step,
+        waves_per_eu=waves_per_eu,
+        blocks_per_grid=blocks,
+    )
+
+
 def simple_regions(table: TunedTable) -> tuple[int, int]:
     """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
     blocks that own one, the widest Simple grid among the table's configs, and
@@ -1239,7 +1573,14 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
             ):
                 blocks = max(blocks, c.blocks_per_grid)
                 chunk = max(chunk, c.chunk_size)
-            case AllReduceLLConfig() | AllReduceLamportConfig():
+            case (
+                AllReduceLLConfig()
+                | AllReduceLamportConfig()
+                | AllReduceAddRmsNormLamportConfig()
+                | AllReduceAddRmsNormLLConfig()
+                | AllReduceAddAttnResRmsNormLamportConfig()
+                | AllReduceAddAttnResRmsNormLLConfig()
+            ):
                 # Fixed lines of their own, not regions of the Simple inbox.
                 pass
     return blocks, chunk
@@ -1742,6 +2083,38 @@ class HipCustomCommunicator:
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
+            case AllReduceAddRmsNormLamportConfig():
+                error = ops.hip_custom_communicator_all_reduce_add_rms_norm_lamport(
+                    state=self.state.handle,
+                    input=input,
+                    residual=residual,
+                    weight=weight,
+                    output=output,
+                    residual_output=residual_output,
+                    eps=eps,
+                    algorithm=config.algorithm,
+                    quantization=config.quantization,
+                    bytes_per_thread=config.bytes_per_thread,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
+            case AllReduceAddRmsNormLLConfig():
+                error = ops.hip_custom_communicator_all_reduce_add_rms_norm_ll(
+                    state=self.state.handle,
+                    input=input,
+                    residual=residual,
+                    weight=weight,
+                    output=output,
+                    residual_output=residual_output,
+                    eps=eps,
+                    algorithm=config.algorithm,
+                    quantization=config.quantization,
+                    bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
+                    rows_per_block=config.rows_per_block,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
         return (output, residual_output) if add else output
@@ -1922,6 +2295,52 @@ class HipCustomCommunicator:
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
                     chunk_size=config.chunk_size,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
+            case AllReduceAddAttnResRmsNormLamportConfig():
+                error = ops.hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport(  # noqa: E501
+                    state=self.state.handle,
+                    input=input,
+                    prefix=prefix,
+                    blocks=blocks,
+                    norm_weight=norm_weight,
+                    qk_weight=qk_weight,
+                    output_norm_weight=output_norm_weight,
+                    prefix_output=prefix_output,
+                    output=output,
+                    block_output=block_output,
+                    num_blocks=num_blocks,
+                    eps=eps,
+                    output_eps=output_eps,
+                    algorithm=config.algorithm,
+                    quantization=config.quantization,
+                    bytes_per_thread=config.bytes_per_thread,
+                    attn_res_blocks_per_step=config.attn_res_blocks_per_step,
+                    waves_per_eu=config.waves_per_eu,
+                    blocks_per_grid=config.blocks_per_grid,
+                )
+            case AllReduceAddAttnResRmsNormLLConfig():
+                error = ops.hip_custom_communicator_all_reduce_add_attn_res_rms_norm_ll(
+                    state=self.state.handle,
+                    input=input,
+                    prefix=prefix,
+                    blocks=blocks,
+                    norm_weight=norm_weight,
+                    qk_weight=qk_weight,
+                    output_norm_weight=output_norm_weight,
+                    prefix_output=prefix_output,
+                    output=output,
+                    block_output=block_output,
+                    num_blocks=num_blocks,
+                    eps=eps,
+                    output_eps=output_eps,
+                    algorithm=config.algorithm,
+                    quantization=config.quantization,
+                    bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
+                    rows_per_block=config.rows_per_block,
+                    attn_res_blocks_per_step=config.attn_res_blocks_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )

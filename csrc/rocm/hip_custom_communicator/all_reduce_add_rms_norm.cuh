@@ -565,4 +565,486 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
   return std::nullopt;
 }
 
+// The op on Lamport: its algorithm, quantization (exact; builds.py builds no
+// INT4 Lamport) and knobs, the bytes a thread moves of a part and the
+// compiler's waves an EU. Its launch is derived, as the all-reduce's: a block
+// is a wave a peer, the grid blocks_per_grid blocks, a band of whole rows
+// each, every block resident.
+ErrorCode all_reduce_add_rms_norm_lamport(
+    int64_t state, torch::Tensor& input,
+    const std::optional<torch::Tensor>& residual, torch::Tensor& weight,
+    torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
+    double eps, const std::string& algorithm_name,
+    const std::string& quantization_name, int64_t bytes_per_thread,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
+  if (state == 0) return common::error_code(Error::not_open);
+  CommsState& s = *reinterpret_cast<CommsState*>(state);
+  if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
+    return common::error_code(Error::not_on_device);
+
+  if (input.dim() != 2 || input.size(0) < 1 || input.size(1) < 1 ||
+      output.sizes() != input.sizes() || weight.dim() != 1 ||
+      weight.numel() != input.size(1))
+    return common::error_code(Error::shape_mismatch);
+  if (output.scalar_type() != input.scalar_type())
+    return common::error_code(Error::dtype_mismatch);
+
+  const bool add = residual.has_value();
+  if (residual_output.has_value() != add)
+    return common::error_code(Error::shape_mismatch);
+  if (add && (!residual->is_cuda() || !residual_output->is_cuda()))
+    return common::error_code(Error::not_on_device);
+  if (add && (residual->sizes() != input.sizes() ||
+              residual_output->sizes() != input.sizes()))
+    return common::error_code(Error::shape_mismatch);
+  if (add && (residual->scalar_type() != input.scalar_type() ||
+              residual_output->scalar_type() != input.scalar_type()))
+    return common::error_code(Error::dtype_mismatch);
+  for (const int64_t v : {bytes_per_thread, waves_per_eu, blocks_per_grid})
+    if (v < std::numeric_limits<int>::min() ||
+        v > std::numeric_limits<int>::max())
+      return common::error_code(Error::field_out_of_range);
+
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm{};
+  if (algorithm_name == "one_shot")
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::one_shot;
+  else if (algorithm_name == "two_shot")
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::two_shot;
+  else
+    return common::error_code(Error::no_such_kernel);
+  const void* input_ptr = input.data_ptr();
+  const int64_t input_stride_m = input.stride(0),
+                input_stride_n = input.stride(1);
+  const int64_t input_size_m = input.size(0), input_size_n = input.size(1);
+  const void* weight_ptr = weight.data_ptr();
+  const int64_t weight_stride_n = weight.stride(0),
+                weight_size_n = weight.size(0);
+
+  const void* residual_ptr = add ? residual->data_ptr() : nullptr;
+  const int64_t residual_stride_m = add ? residual->stride(0) : 0,
+                residual_stride_n = add ? residual->stride(1) : 0,
+                residual_size_m = add ? residual->size(0) : 0,
+                residual_size_n = add ? residual->size(1) : 0;
+  void* residual_output_ptr = add ? residual_output->data_ptr() : nullptr;
+  const int64_t residual_output_stride_m = add ? residual_output->stride(0) : 0,
+                residual_output_stride_n = add ? residual_output->stride(1) : 0,
+                residual_output_size_m = add ? residual_output->size(0) : 0,
+                residual_output_size_n = add ? residual_output->size(1) : 0;
+  void* output_ptr = output.data_ptr();
+  const int64_t output_stride_m = output.stride(0),
+                output_stride_n = output.stride(1);
+  const int64_t output_size_m = output.size(0), output_size_n = output.size(1);
+  const at::ScalarType dtype = input.scalar_type();
+  const at::ScalarType weight_dtype = weight.scalar_type();
+  const int64_t e = input.element_size();
+
+  const int64_t m = input_size_m, n = input_size_n;
+  const hipStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  Quantization quantization;
+  if (quantization_name == "exact")
+    quantization = Quantization::exact;
+  else if (quantization_name == "int4")
+    quantization = Quantization::int4;
+  else
+    return common::error_code(Error::no_such_quantization);
+
+  // A thread moves whole packs; past an inbox row a part would not fit.
+  if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
+      s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
+    return common::error_code(Error::not_built);
+  // The block, a wave a peer (wave_size by world threads); the op's span, the
+  // block's threads by bytes_per_thread (tile_n elements); the grid,
+  // blocks_per_grid blocks, a band of rows each, at most a block an inbox
+  // row.
+  if (blocks_per_grid < 1) return common::error_code(Error::not_built);
+  const int64_t grid_x = blocks_per_grid;
+  if (grid_x > s.symmetric.lamport_blocks)
+    return common::error_code(Error::unfenced_too_small);
+  const int64_t threads = s.device.wave_size * s.world;
+  const int64_t tile_n = threads * bytes_per_thread / e;
+  const dim3 grid(static_cast<unsigned>(grid_x));
+  const dim3 block(static_cast<unsigned>(s.device.wave_size),
+                   static_cast<unsigned>(s.world));
+  if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
+    return common::error_code(Error::dtype_not_built);
+  if (n * e % kPackBytes != 0) return common::error_code(Error::row_not_packs);
+
+  if (reinterpret_cast<uintptr_t>(weight_ptr) %
+          (kPackBytes / e * weight.element_size()) !=
+      0)
+    return common::error_code(Error::not_aligned);
+
+  if (input_stride_n != 1 || output_stride_n != 1 || weight_stride_n != 1 ||
+      (add && (residual_stride_n != 1 || residual_output_stride_n != 1)))
+    return common::error_code(Error::inner_stride_not_one);
+  if (input_stride_m * e % kPackBytes != 0 ||
+      output_stride_m * e % kPackBytes != 0 ||
+      (add && (residual_stride_m * e % kPackBytes != 0 ||
+               residual_output_stride_m * e % kPackBytes != 0)))
+    return common::error_code(Error::row_stride_not_packs);
+
+  if (m > 0 && n > 0) {
+    const auto first = [](const void* p) {
+      return static_cast<const char*>(p);
+    };
+    const auto last = [&](const void* p, int64_t stride_m, int64_t stride_n,
+                          int64_t rows, int64_t elem) {
+      return first(p) + ((rows - 1) * stride_m + (n - 1) * stride_n + 1) * elem;
+    };
+    const auto meet = [&](const void* a, const char* a_last, const void* b,
+                          const char* b_last) {
+      return a != nullptr && b != nullptr && first(a) < b_last &&
+             first(b) < a_last;
+    };
+    const char* input_last =
+        last(input_ptr, input_stride_m, input_stride_n, m, e);
+    const char* weight_last =
+        last(weight_ptr, 0, weight_stride_n, 1, weight.element_size());
+    const char* residual_last =
+        add ? last(residual_ptr, residual_stride_m, residual_stride_n, m, e)
+            : nullptr;
+    const char* output_last =
+        last(output_ptr, output_stride_m, output_stride_n, m, e);
+    const char* residual_output_last =
+        add ? last(residual_output_ptr, residual_output_stride_m,
+                   residual_output_stride_n, m, e)
+            : nullptr;
+    for (const auto& [out, out_last] :
+         {std::pair{static_cast<const void*>(output_ptr), output_last},
+          std::pair{static_cast<const void*>(residual_output_ptr),
+                    residual_output_last}})
+      if (meet(input_ptr, input_last, out, out_last) ||
+          meet(weight_ptr, weight_last, out, out_last) ||
+          meet(residual_ptr, residual_last, out, out_last))
+        return common::error_code(Error::inputs_overlap_outputs);
+    if (meet(output_ptr, output_last, residual_output_ptr,
+             residual_output_last))
+      return common::error_code(Error::inputs_overlap_outputs);
+  }
+
+  const int shared_memory_bytes = 0;
+
+  void* kernel = nullptr;
+  const bool chunked = n > tile_n;
+
+  for (const auto& i : kAllReduceAddRmsNormLamportInstances)
+    if (i.algorithm == algorithm && i.quantization == quantization &&
+        i.residual == add && i.bytes_per_thread == bytes_per_thread &&
+        i.waves_per_eu == waves_per_eu && i.world == s.world &&
+        i.wave_size == s.device.wave_size && i.dtype == dtype &&
+        i.weight_dtype == weight_dtype && i.chunked == chunked)
+      kernel = i.kernel;
+  if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (threads > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
+      s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(threads),
+          shared_memory_bytes) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
+
+  // Lamport's buffers, as the all-reduce's: fixed rows, a row a block in each
+  // of kLamportBanks banks, so a row keeps its place from launch to launch
+  // (the data is the signal); each rank's inbox a slot a writer. A part fits
+  // a row and the grid the rows (both checked above).
+  const SymmetricMemory& memory = s.symmetric;
+  const int64_t lamport_row = memory.unfenced_slot_bytes / e;
+  ProtocolBuffers protocol_buffers;
+  protocol_buffers.protocol = Protocol::lamport;
+  LamportBuffers& lamport = protocol_buffers.lamport;
+  lamport = LamportBuffers{};
+  lamport.rank = s.rank;
+  for (int r = 0; r < s.world; ++r)
+    lamport.inbox.ptrs[r] = memory.lamport_inboxes[r];
+  lamport.inbox.own = memory.lamport_inboxes[s.rank];
+  lamport.inbox.stride_slot =
+      kLamportBanks * memory.lamport_blocks * lamport_row;
+  lamport.inbox.stride_m = lamport_row;
+  lamport.inbox.stride_n = 1;
+  lamport.inbox.size_slot = s.world;
+  lamport.inbox.size_m =
+      static_cast<int>(kLamportBanks * memory.lamport_blocks);
+  lamport.inbox.size_n = static_cast<int>(lamport_row);
+  lamport.steps = {s.steps + static_cast<int>(Protocol::lamport) *
+                                 s.step_blocks * kStepWaves,
+                   int64_t{kStepWaves}, int64_t{1},
+                   static_cast<int>(s.step_blocks), kStepWaves};
+  const auto launch = [&]<typename T, typename W>() {
+    const auto typed =
+        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+    typed<<<grid, block, shared_memory_bytes, stream>>>(
+        static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
+        static_cast<int>(input_size_m), static_cast<int>(input_size_n),
+        static_cast<const T*>(residual_ptr), residual_stride_m,
+        residual_stride_n, static_cast<int>(residual_size_m),
+        static_cast<int>(residual_size_n), static_cast<const W*>(weight_ptr),
+        weight_stride_n, static_cast<int>(weight_size_n),
+        static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
+        static_cast<int>(output_size_m), static_cast<int>(output_size_n),
+        static_cast<T*>(residual_output_ptr), residual_output_stride_m,
+        residual_output_stride_n, static_cast<int>(residual_output_size_m),
+        static_cast<int>(residual_output_size_n), protocol_buffers,
+        common::empty_inputs_buffer(), 0, eps);
+  };
+  if (dtype == at::ScalarType::BFloat16 &&
+      weight_dtype == at::ScalarType::Float)
+    launch.template operator()<c10::BFloat16, float>();
+  else if (dtype == at::ScalarType::BFloat16)
+    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+  else if (weight_dtype == at::ScalarType::Float)
+    launch.template operator()<c10::Half, float>();
+  else
+    launch.template operator()<c10::Half, c10::Half>();
+
+  if (hipGetLastError() != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  return std::nullopt;
+}
+
+// The op on LL: its one-shot, quantization (exact: the fused one-shot is) and
+// knobs, as the all-reduce's: a block rows_per_block rows of threads that
+// share the peers, a tile a row's threads by bytes_per_thread; the grid
+// blocks_per_grid blocks, a band of whole rows each, every block resident.
+ErrorCode all_reduce_add_rms_norm_ll(
+    int64_t state, torch::Tensor& input,
+    const std::optional<torch::Tensor>& residual, torch::Tensor& weight,
+    torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
+    double eps, const std::string& algorithm_name,
+    const std::string& quantization_name, int64_t bytes_per_thread,
+    int64_t threads_per_block, int64_t rows_per_block, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
+  if (state == 0) return common::error_code(Error::not_open);
+  CommsState& s = *reinterpret_cast<CommsState*>(state);
+  if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
+    return common::error_code(Error::not_on_device);
+
+  if (input.dim() != 2 || input.size(0) < 1 || input.size(1) < 1 ||
+      output.sizes() != input.sizes() || weight.dim() != 1 ||
+      weight.numel() != input.size(1))
+    return common::error_code(Error::shape_mismatch);
+  if (output.scalar_type() != input.scalar_type())
+    return common::error_code(Error::dtype_mismatch);
+
+  const bool add = residual.has_value();
+  if (residual_output.has_value() != add)
+    return common::error_code(Error::shape_mismatch);
+  if (add && (!residual->is_cuda() || !residual_output->is_cuda()))
+    return common::error_code(Error::not_on_device);
+  if (add && (residual->sizes() != input.sizes() ||
+              residual_output->sizes() != input.sizes()))
+    return common::error_code(Error::shape_mismatch);
+  if (add && (residual->scalar_type() != input.scalar_type() ||
+              residual_output->scalar_type() != input.scalar_type()))
+    return common::error_code(Error::dtype_mismatch);
+  for (const int64_t v : {bytes_per_thread, threads_per_block, rows_per_block,
+                          waves_per_eu, blocks_per_grid})
+    if (v < std::numeric_limits<int>::min() ||
+        v > std::numeric_limits<int>::max())
+      return common::error_code(Error::field_out_of_range);
+
+  if (algorithm_name != "one_shot")
+    return common::error_code(Error::no_such_kernel);
+  const void* input_ptr = input.data_ptr();
+  const int64_t input_stride_m = input.stride(0),
+                input_stride_n = input.stride(1);
+  const int64_t input_size_m = input.size(0), input_size_n = input.size(1);
+  const void* weight_ptr = weight.data_ptr();
+  const int64_t weight_stride_n = weight.stride(0),
+                weight_size_n = weight.size(0);
+
+  const void* residual_ptr = add ? residual->data_ptr() : nullptr;
+  const int64_t residual_stride_m = add ? residual->stride(0) : 0,
+                residual_stride_n = add ? residual->stride(1) : 0,
+                residual_size_m = add ? residual->size(0) : 0,
+                residual_size_n = add ? residual->size(1) : 0;
+  void* residual_output_ptr = add ? residual_output->data_ptr() : nullptr;
+  const int64_t residual_output_stride_m = add ? residual_output->stride(0) : 0,
+                residual_output_stride_n = add ? residual_output->stride(1) : 0,
+                residual_output_size_m = add ? residual_output->size(0) : 0,
+                residual_output_size_n = add ? residual_output->size(1) : 0;
+  void* output_ptr = output.data_ptr();
+  const int64_t output_stride_m = output.stride(0),
+                output_stride_n = output.stride(1);
+  const int64_t output_size_m = output.size(0), output_size_n = output.size(1);
+  const at::ScalarType dtype = input.scalar_type();
+  const at::ScalarType weight_dtype = weight.scalar_type();
+  const int64_t e = input.element_size();
+
+  const int64_t m = input_size_m, n = input_size_n;
+  const hipStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  Quantization quantization;
+  if (quantization_name == "exact")
+    quantization = Quantization::exact;
+  else if (quantization_name == "int4")
+    quantization = Quantization::int4;
+  else
+    return common::error_code(Error::no_such_quantization);
+
+  // The block: rows of threads that share the peers evenly, each row whole
+  // waves; the tile, a row's threads by bytes_per_thread (tile_n elements);
+  // the grid, blocks_per_grid blocks, a band of rows each.
+  if (rows_per_block < 1 || s.world % rows_per_block != 0)
+    return common::error_code(Error::block_rows_do_not_divide_world);
+  if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
+      threads_per_block / rows_per_block % s.device.wave_size != 0 ||
+      bytes_per_thread < 1 || blocks_per_grid < 1)
+    return common::error_code(Error::not_built);
+  const int64_t row_threads = threads_per_block / rows_per_block;
+  if (row_threads * bytes_per_thread % e != 0)
+    return common::error_code(Error::not_built);
+  const int64_t tile_n = row_threads * bytes_per_thread / e;
+  const int64_t grid_x = blocks_per_grid;
+  if (grid_x > s.symmetric.max_blocks)
+    return common::error_code(Error::launch_out_of_range);
+  const int64_t threads = threads_per_block;
+  const dim3 grid(static_cast<unsigned>(grid_x));
+  const dim3 block(static_cast<unsigned>(row_threads),
+                   static_cast<unsigned>(rows_per_block));
+  if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
+    return common::error_code(Error::dtype_not_built);
+  if (n * e % kPackBytes != 0) return common::error_code(Error::row_not_packs);
+
+  if (reinterpret_cast<uintptr_t>(weight_ptr) %
+          (kPackBytes / e * weight.element_size()) !=
+      0)
+    return common::error_code(Error::not_aligned);
+
+  if (input_stride_n != 1 || output_stride_n != 1 || weight_stride_n != 1 ||
+      (add && (residual_stride_n != 1 || residual_output_stride_n != 1)))
+    return common::error_code(Error::inner_stride_not_one);
+  if (input_stride_m * e % kPackBytes != 0 ||
+      output_stride_m * e % kPackBytes != 0 ||
+      (add && (residual_stride_m * e % kPackBytes != 0 ||
+               residual_output_stride_m * e % kPackBytes != 0)))
+    return common::error_code(Error::row_stride_not_packs);
+
+  if (m > 0 && n > 0) {
+    const auto first = [](const void* p) {
+      return static_cast<const char*>(p);
+    };
+    const auto last = [&](const void* p, int64_t stride_m, int64_t stride_n,
+                          int64_t rows, int64_t elem) {
+      return first(p) + ((rows - 1) * stride_m + (n - 1) * stride_n + 1) * elem;
+    };
+    const auto meet = [&](const void* a, const char* a_last, const void* b,
+                          const char* b_last) {
+      return a != nullptr && b != nullptr && first(a) < b_last &&
+             first(b) < a_last;
+    };
+    const char* input_last =
+        last(input_ptr, input_stride_m, input_stride_n, m, e);
+    const char* weight_last =
+        last(weight_ptr, 0, weight_stride_n, 1, weight.element_size());
+    const char* residual_last =
+        add ? last(residual_ptr, residual_stride_m, residual_stride_n, m, e)
+            : nullptr;
+    const char* output_last =
+        last(output_ptr, output_stride_m, output_stride_n, m, e);
+    const char* residual_output_last =
+        add ? last(residual_output_ptr, residual_output_stride_m,
+                   residual_output_stride_n, m, e)
+            : nullptr;
+    for (const auto& [out, out_last] :
+         {std::pair{static_cast<const void*>(output_ptr), output_last},
+          std::pair{static_cast<const void*>(residual_output_ptr),
+                    residual_output_last}})
+      if (meet(input_ptr, input_last, out, out_last) ||
+          meet(weight_ptr, weight_last, out, out_last) ||
+          meet(residual_ptr, residual_last, out, out_last))
+        return common::error_code(Error::inputs_overlap_outputs);
+    if (meet(output_ptr, output_last, residual_output_ptr,
+             residual_output_last))
+      return common::error_code(Error::inputs_overlap_outputs);
+  }
+
+  const int shared_memory_bytes = 0;
+
+  void* kernel = nullptr;
+  const bool chunked = n > tile_n;
+
+  for (const auto& i : kAllReduceAddRmsNormLlInstances)
+    if (i.quantization == quantization && i.residual == add &&
+        i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
+        i.rows_per_block == rows_per_block && i.waves_per_eu == waves_per_eu &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.weight_dtype == weight_dtype &&
+        i.chunked == chunked)
+      kernel = i.kernel;
+  if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (threads > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
+      s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(threads),
+          shared_memory_bytes) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
+
+  // LL's buffers, as the all-reduce's: fixed lines, a row a block in each
+  // bank (the arrival signal is in the data); none when a tile's lines pass a
+  // row or the grid the rows.
+  const std::optional<LlBuffers> ll =
+      common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, false);
+  if (!ll) return common::error_code(Error::unfenced_too_small);
+  ProtocolBuffers protocol_buffers;
+  protocol_buffers.protocol = Protocol::ll;
+  protocol_buffers.ll = *ll;
+  const auto launch = [&]<typename T, typename W>() {
+    const auto typed =
+        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+    typed<<<grid, block, shared_memory_bytes, stream>>>(
+        static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
+        static_cast<int>(input_size_m), static_cast<int>(input_size_n),
+        static_cast<const T*>(residual_ptr), residual_stride_m,
+        residual_stride_n, static_cast<int>(residual_size_m),
+        static_cast<int>(residual_size_n), static_cast<const W*>(weight_ptr),
+        weight_stride_n, static_cast<int>(weight_size_n),
+        static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
+        static_cast<int>(output_size_m), static_cast<int>(output_size_n),
+        static_cast<T*>(residual_output_ptr), residual_output_stride_m,
+        residual_output_stride_n, static_cast<int>(residual_output_size_m),
+        static_cast<int>(residual_output_size_n), protocol_buffers,
+        common::empty_inputs_buffer(), 1, eps);
+  };
+  if (dtype == at::ScalarType::BFloat16 &&
+      weight_dtype == at::ScalarType::Float)
+    launch.template operator()<c10::BFloat16, float>();
+  else if (dtype == at::ScalarType::BFloat16)
+    launch.template operator()<c10::BFloat16, c10::BFloat16>();
+  else if (weight_dtype == at::ScalarType::Float)
+    launch.template operator()<c10::Half, float>();
+  else
+    launch.template operator()<c10::Half, c10::Half>();
+
+  if (hipGetLastError() != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  return std::nullopt;
+}
+
 }  // namespace hip_custom_communicator::all_reduce_add_rms_norm

@@ -483,7 +483,19 @@
    {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":93},
    {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":102},
    {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":109},
-   {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":30}
+   {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":30},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"one_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"one_shot","quantization":"exact","bytes_per_thread":32,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":16,"threads_per_block":512,"rows_per_block":8,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":16,"threads_per_block":128,"rows_per_block":2,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":8,"threads_per_block":128,"rows_per_block":1,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"one_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":3,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":16,"threads_per_block":512,"rows_per_block":8,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":8,"threads_per_block":128,"rows_per_block":1,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16}
   ],
   "picks": [
    {"input":0,"configs":[32,33]},

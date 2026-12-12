@@ -110,6 +110,28 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
   void* kernel;
 };
 
+// The all-reduce with AttnRes and RMSNorm on Lamport: a wave a peer, exact.
+struct AllReduceAddAttnResRmsNormLamportInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked;
+  void* kernel;
+};
+
+// The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
+struct AllReduceAddAttnResRmsNormLlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block,
+      attn_res_blocks_per_step, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked;
+  void* kernel;
+};
+
 // The all-reduce with RMSNorm's instances, a struct a protocol: its knobs,
 // and what its host picks an instance by (builds.py writes a table of each).
 
@@ -134,6 +156,27 @@ struct AllReduceAddRmsNormSimplePullInstance {
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, tail, residual, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on Lamport: a wave a peer, exact.
+struct AllReduceAddRmsNormLamportInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, residual;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on LL: its one-shot, exact.
+struct AllReduceAddRmsNormLlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, residual;
   void* kernel;
 };
 
