@@ -168,8 +168,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
                 &hip_custom_communicator::all_reduce::all_reduce_simple_pull);
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_lamport(int state, Tensor input, "
-      "Tensor! output, str algorithm, int bytes_per_thread, int waves_per_eu, "
-      "int blocks_per_grid) -> int?");
+      "Tensor! output, str algorithm, str quantization, int bytes_per_thread, "
+      "int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_lamport", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_lamport);
   rocm_ops.def(

@@ -135,9 +135,10 @@ struct AllReduceLlInstance {
   void* kernel;
 };
 
-// The all-reduce on Lamport: exact.
+// The all-reduce on Lamport.
 struct AllReduceLamportInstance {
   kernels::all_reduce::Algorithm algorithm;
+  Quantization quantization;
   int bytes_per_thread, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
