@@ -121,6 +121,11 @@ std::optional<int64_t> all_reduce_lamport(int64_t state, torch::Tensor& input,
                                           int64_t bytes_per_thread,
                                           int64_t waves_per_eu,
                                           int64_t tiles_per_block);
+std::optional<int64_t> all_reduce_ll(
+    int64_t state, torch::Tensor& input, torch::Tensor& output,
+    const std::string& algorithm, const std::string& quantization,
+    int64_t bytes_per_thread, int64_t threads_per_block, int64_t rows_per_block,
+    int64_t waves_per_eu, int64_t tiles_per_block);
 }  // namespace all_reduce
 namespace all_reduce_add_rms_norm {
 std::optional<int64_t> all_reduce_add_rms_norm(

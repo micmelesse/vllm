@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 __all__ = [
     "HipCustomCommunicator",
     "AllReduceConfig",
+    "AllReduceLLConfig",
     "AllReduceLamportConfig",
     "AllReduceAddRmsNormConfig",
     "AllReduceAddAttnResRmsNormConfig",
@@ -321,11 +322,46 @@ class AllReduceLamportConfig:
     tiles_per_block: int
 
 
+# The all-reduce on LL, a case of its own: the one-shot, exact or INT4. A
+# block is rows_per_block rows of threads, each a share of the peers (world /
+# rows each), its threads_per_block / rows_per_block threads covering a tile
+# of bytes_per_thread each; the grid is the tiles over tiles_per_block, derived
+# at launch (all_reduce_ll, all_reduce.cuh). Each knob a whole number from 1,
+# checked by the host and by builds.py.
+_LL_KNOBS = (
+    "bytes_per_thread",
+    "threads_per_block",
+    "rows_per_block",
+    "waves_per_eu",
+    "tiles_per_block",
+)
+
+
+@dataclass(frozen=True)
+class AllReduceLLConfig:
+    kernel: ClassVar[str] = "all_reduce"
+    protocol: ClassVar[Protocol] = "ll"
+    algorithms: ClassVar[tuple[str, ...]] = ("one_shot",)
+    pack_bytes: ClassVar[int] = 16
+    algorithm: AllReduceAlgorithm
+    quantization: Quantization
+    bytes_per_thread: int
+    threads_per_block: int
+    rows_per_block: int
+    waves_per_eu: int
+    tiles_per_block: int
+
+    def runs_at(self, world: int) -> bool:
+        """Its rows of threads share the peers evenly: built and launched at
+        the worlds they divide."""
+        return world % self.rows_per_block == 0
+
+
 # The flat record, every protocol not yet a case of its own.
 FlatConfig = (
     AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
 )
-Config = FlatConfig | AllReduceLamportConfig
+Config = FlatConfig | AllReduceLamportConfig | AllReduceLLConfig
 
 _CONFIGS: Mapping[str, type[FlatConfig]] = {
     c.kernel: c
@@ -405,7 +441,15 @@ class TunedTable:
         builds = {
             Build.of(c)
             for c in self.configs
-            if c.kernel == kernel and not isinstance(c, AllReduceLamportConfig)
+            if c.kernel == kernel
+            and not isinstance(c, AllReduceLamportConfig | AllReduceLLConfig)
+        }
+        # An LL config's build: its knobs but the launch's, and its
+        # quantization.
+        ll_builds = {
+            replace(c, tiles_per_block=1)
+            for c in self.configs
+            if isinstance(c, AllReduceLLConfig)
         }
 
         def takes(c: Config, moving: Quantization) -> bool:
@@ -419,6 +463,13 @@ class TunedTable:
             # A Lamport config is built at every world, and exact.
             if isinstance(c, AllReduceLamportConfig):
                 return quantization == "exact"
+            # An LL config at the worlds its rows divide, its build in the
+            # quantization asked for.
+            if isinstance(c, AllReduceLLConfig):
+                return c.runs_at(world) and (
+                    replace(c, tiles_per_block=1, quantization=quantization)
+                    in ll_builds
+                )
             return Build.of(c).runs_at(world) and (
                 replace(Build.of(c), quantization=quantization) in builds
             )
@@ -543,7 +594,19 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     configs: list[Config] = []
     for i, c in enumerate(raw["configs"]):
         where = f"the tuned table: configs[{i}]"
-        # A config is decoded by its protocol: Lamport's is a case of its own.
+        # A config is decoded by its protocol: Lamport's and the all-reduce's
+        # LL are cases of their own.
+        if c.get("protocol") == "ll" and c.get("kernel") == "all_reduce":
+            ll = _decode_ll(c)
+            if isinstance(ll, str):
+                logger.error(
+                    "HipCustomCommunicator open: %s: %s",
+                    Error.tuned_table_unsound.name,
+                    f"{where}: {ll}",
+                )
+                return Error.tuned_table_unsound
+            configs.append(ll)
+            continue
         if c.get("protocol") == "lamport":
             lamport = _decode_lamport(c)
             if isinstance(lamport, str):
@@ -757,6 +820,26 @@ def _decode_lamport(c: Mapping[str, Any]) -> AllReduceLamportConfig | str:
     )
 
 
+def _decode_ll(c: Mapping[str, Any]) -> AllReduceLLConfig | str:
+    """An all-reduce config on LL: its op, kernel, protocol, algorithm,
+    quantization and knobs, in order, each knob a whole number from 1; or what
+    is wrong with it."""
+    cls = AllReduceLLConfig
+    keys = ["op", "kernel", "protocol", "algorithm", "quantization", *_LL_KNOBS]
+    if list(c) != keys:
+        return f"has keys {list(c)}, not {keys}"
+    if c["op"] != _QUALIFIED + cls.kernel:
+        return f"LL is {cls.kernel}'s, not {c['op']}'s"
+    if c["algorithm"] not in cls.algorithms:
+        return f"LL's {cls.kernel} has no algorithm {c['algorithm']}"
+    if c["quantization"] not in get_args(Quantization):
+        return f"no quantization {c['quantization']}"
+    for knob in _LL_KNOBS:
+        if not isinstance(c[knob], int) or isinstance(c[knob], bool) or c[knob] < 1:
+            return f"LL's {knob} is a whole number from 1, not {c[knob]}"
+    return cls(c["algorithm"], c["quantization"], *(c[k] for k in _LL_KNOBS))
+
+
 def simple_regions(table: TunedTable) -> tuple[int, int]:
     """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
     blocks that own one, the widest Simple grid among the table's configs, and
@@ -765,7 +848,8 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
     chunked = [
         c
         for c in table.configs
-        if not isinstance(c, AllReduceLamportConfig) and c.protocol in _CHUNKED
+        if not isinstance(c, AllReduceLamportConfig | AllReduceLLConfig)
+        and c.protocol in _CHUNKED
     ]
     return (
         max((c.grid_x for c in chunked), default=1),
@@ -1036,7 +1120,10 @@ class HipCustomCommunicator:
         self,
         input: torch.Tensor,
         *,
-        config: AllReduceConfig | AllReduceLamportConfig | None = None,
+        config: AllReduceConfig
+        | AllReduceLamportConfig
+        | AllReduceLLConfig
+        | None = None,
     ) -> torch.Tensor:
         """Sum `input` over the TP group."""
         if self.lifecycle.status == "broken":
@@ -1073,7 +1160,9 @@ class HipCustomCommunicator:
                 rows,
                 cols,
             )
-            assert isinstance(picked, AllReduceConfig | AllReduceLamportConfig), picked
+            assert isinstance(
+                picked, AllReduceConfig | AllReduceLamportConfig | AllReduceLLConfig
+            ), picked
             config = picked
         if self.arguments.quantization == "exact" and config.quantization != "exact":
             raise AssertionError(
@@ -1082,6 +1171,22 @@ class HipCustomCommunicator:
 
         if capturing:
             self.lifecycle.captured.append(f"all_reduce {config}")
+        if isinstance(config, AllReduceLLConfig):
+            error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_ll(
+                state=self.state.handle,
+                input=input,
+                output=output,
+                algorithm=config.algorithm,
+                quantization=config.quantization,
+                bytes_per_thread=config.bytes_per_thread,
+                threads_per_block=config.threads_per_block,
+                rows_per_block=config.rows_per_block,
+                waves_per_eu=config.waves_per_eu,
+                tiles_per_block=config.tiles_per_block,
+            )
+            if error is not None:
+                raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
+            return output
         if isinstance(config, AllReduceLamportConfig):
             error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_lamport(
                 state=self.state.handle,

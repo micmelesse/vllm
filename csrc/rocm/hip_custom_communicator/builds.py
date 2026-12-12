@@ -148,6 +148,41 @@ class LamportBuild:
         )
 
 
+# The all-reduce on LL, a case of its own: the one-shot, exact or INT4, and
+# its knobs. A block is rows_per_block rows of threads, each a share of the
+# peers, threads_per_block / rows_per_block threads a row covering a tile of
+# bytes_per_thread each; tiles_per_block is the launch's, not the build's.
+LL_KEYS = (
+    "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
+    "threads_per_block", "rows_per_block", "waves_per_eu", "tiles_per_block",
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class LlBuild:
+    quantization: str
+    bytes_per_thread: int
+    threads_per_block: int
+    rows_per_block: int
+    waves_per_eu: int
+    kernel = "all_reduce"
+    algorithm = "one_shot"
+
+    def flat(self) -> Build:
+        """The kernel's template fields: the flat template's (a row of
+        threads is block_x, the rows block_y, the tile tile_n elements of 2
+        bytes)."""
+        block_x = self.threads_per_block // self.rows_per_block
+        return Build(
+            "all_reduce", "one_shot", "ll", block_x, self.rows_per_block, 1,
+            self.waves_per_eu, 1, block_x * self.bytes_per_thread // 2, 1,
+            self.quantization, PACK_BYTES,
+        )  # fmt: skip
+
+    def file_name(self) -> str:
+        return self.flat().file_name()
+
+
 @dataclass(frozen=True)
 class Instance:
     build: Build
@@ -192,7 +227,7 @@ class Instance:
 
 @dataclass(frozen=True)
 class Generated:
-    build: Build | LamportBuild
+    build: Build | LamportBuild | LlBuild
     instances: tuple[Instance, ...]
 
 
@@ -227,11 +262,33 @@ def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
     return LamportBuild(config["algorithm"], *(config[k] for k in LAMPORT_KNOBS))
 
 
-def parse_table(path: Path) -> dict[str, list[Build | LamportBuild]]:
-    out: dict[str, list[Build | LamportBuild]] = {}
+def ll_build(path: Path, arch: str, config: dict) -> LlBuild:
+    if list(config) != list(LL_KEYS) or config["algorithm"] != "one_shot":
+        raise SystemExit(f"{path}: {arch}: {config}: an LL config has {LL_KEYS}")
+    b = LlBuild(*(config[k] for k in LL_KEYS[4:9]))
+    rows, threads = b.rows_per_block, b.threads_per_block
+    if (
+        b.quantization not in QUANTIZATIONS
+        or rows not in (1, *WORLDS)
+        or threads % rows
+        or threads // rows % WAVE_SIZE
+        or threads // rows * b.bytes_per_thread % 2
+        or b.bytes_per_thread < 1
+    ):
+        raise SystemExit(f"{path}: {arch}: {config}: not an LL build")
+    return b
+
+
+def parse_table(path: Path) -> dict[str, list[Build | LamportBuild | LlBuild]]:
+    out: dict[str, list[Build | LamportBuild | LlBuild]] = {}
     for arch, table in json.loads(path.read_text()).items():
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
+            if config.get("protocol") == "ll" and config["kernel"] == "all_reduce":
+                ll = ll_build(path, arch, config)
+                if ll not in builds:
+                    builds.append(ll)
+                continue
             if config.get("protocol") == "lamport":
                 lamport = lamport_build(path, arch, config)
                 if lamport not in builds:
@@ -331,9 +388,11 @@ def lamport_instances(build: LamportBuild) -> list[Instance]:
     ]
 
 
-def instances(build: Build | LamportBuild) -> list[Instance]:
+def instances(build: Build | LamportBuild | LlBuild) -> list[Instance]:
     if isinstance(build, LamportBuild):
         return lamport_instances(build)
+    if isinstance(build, LlBuild):
+        return instances(build.flat())
     params = TEMPLATE_ARGS[build.kernel].split()
     int4 = build.quantization == "int4" and build.pack_bytes == PACK_BYTES
     two_shot = build.algorithm.startswith("two_shot")
@@ -380,7 +439,7 @@ def instances(build: Build | LamportBuild) -> list[Instance]:
     return out
 
 
-def generate(builds: list[Build | LamportBuild]) -> list[Generated]:
+def generate(builds: list[Build | LamportBuild | LlBuild]) -> list[Generated]:
     return [Generated(b, tuple(instances(b))) for b in builds]
 
 
@@ -394,12 +453,14 @@ def emit(generated: list[Generated], out: Path) -> None:
     out_dir = out
     rows: dict[str, list[Instance]] = {}
     held: dict[str, str] = {}
-    files: list[tuple[Build | LamportBuild, list[Instance]]] = []
+    files: list[tuple[Build | LamportBuild | LlBuild, list[Instance]]] = []
     manifest: dict[str, list[dict]] = {}
     for g in generated:
         group = (
             "all_reduce_lamport"
             if isinstance(g.build, LamportBuild)
+            else "all_reduce_ll"
+            if isinstance(g.build, LlBuild)
             else g.build.kernel
         )
         kernel_rows = rows.setdefault(group, [])
@@ -491,6 +552,29 @@ def emit(generated: list[Generated], out: Path) -> None:
                         f".wave_size = {i.wave_size}, "
                         f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
                         f".contiguous = {str(i.contiguous).lower()},\n"
+                        f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                    )
+                table.append("};")
+            # The LL case's own table: its knobs (from its template's fields),
+            # and what the host picks an instance by.
+            ll = rows.get("all_reduce_ll", [])
+            if not ll:
+                table.append(
+                    "inline const std::array<LlInstance, 0> kAllReduceLlInstances{};"
+                )
+            else:
+                table.append("inline const LlInstance kAllReduceLlInstances[] = {")
+                for i in ll:
+                    b = i.build
+                    table.append(
+                        f"    {{.quantization = {QUANTIZATIONS[b.quantization]}, "
+                        f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
+                        f".threads_per_block = {b.block_x * b.block_y}, "
+                        f".rows_per_block = {b.block_y}, "
+                        f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
+                        f".wave_size = {i.wave_size}, "
+                        f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
+                        f".tail = {str(i.tail).lower()},\n"
                         f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
                     )
                 table.append("};")

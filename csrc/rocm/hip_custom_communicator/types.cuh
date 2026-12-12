@@ -107,6 +107,17 @@ struct LamportInstance {
   void* kernel;
 };
 
+// An LL instance of the all-reduce: its quantization and knobs, and what the
+// host picks it by (builds.py). LL's all-reduce is the one-shot.
+struct LlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool tail;
+  void* kernel;
+};
+
 template <typename T, typename W>
 using AllReduceKernel =
     decltype(&kernels::all_reduce::all_reduce<

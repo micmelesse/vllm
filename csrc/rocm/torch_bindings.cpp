@@ -167,6 +167,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hip_custom_communicator_all_reduce_lamport", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_lamport);
   rocm_ops.def(
+      "hip_custom_communicator_all_reduce_ll(int state, Tensor input, Tensor! "
+      "output, str algorithm, str quantization, int bytes_per_thread, int "
+      "threads_per_block, int rows_per_block, int waves_per_eu, int "
+      "tiles_per_block) -> int?");
+  rocm_ops.impl("hip_custom_communicator_all_reduce_ll", torch::kCUDA,
+                &hip_custom_communicator::all_reduce::all_reduce_ll);
+  rocm_ops.def(
       "hip_custom_communicator_all_reduce_add_rms_norm(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str protocol, int "

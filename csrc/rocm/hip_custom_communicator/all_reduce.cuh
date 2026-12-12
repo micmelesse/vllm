@@ -58,10 +58,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   else
     return common::error_code(Error::no_such_kernel);
   Protocol protocol;
-  // Lamport is a case of its own (all_reduce_lamport, below).
-  if (protocol_name == "ll")
-    protocol = Protocol::ll;
-  else if (protocol_name == "simple_push")
+  // LL and Lamport are cases of their own (all_reduce_ll, all_reduce_lamport,
+  // below).
+  if (protocol_name == "simple_push")
     protocol = Protocol::simple_push;
   else if (protocol_name == "simple_pull")
     protocol = Protocol::simple_pull;
@@ -369,6 +368,137 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
         static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
         static_cast<int>(m), static_cast<int>(n), protocol_buffers,
         common::empty_inputs_buffer(), 0);
+  };
+  if (dtype == at::ScalarType::BFloat16)
+    launch.template operator()<c10::BFloat16>();
+  else
+    launch.template operator()<c10::Half>();
+  if (hipGetLastError() != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  return std::nullopt;
+}
+
+// The all-reduce's LL case: its algorithm (the one-shot), quantization and
+// knobs. A block is rows_per_block rows of threads, each row a share of the
+// peers (WORLD / rows each) and threads_per_block / rows_per_block threads
+// that cover a tile, bytes_per_thread of it each. The grid is the tiles over
+// tiles_per_block (a block takes tiles b, b + grid, ...): a block an inbox
+// row of LL's, every block resident.
+ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
+                        torch::Tensor& output,
+                        const std::string& algorithm_name,
+                        const std::string& quantization_name,
+                        int64_t bytes_per_thread, int64_t threads_per_block,
+                        int64_t rows_per_block, int64_t waves_per_eu,
+                        int64_t tiles_per_block) {
+  if (state == 0) return common::error_code(Error::not_open);
+  CommsState& s = *reinterpret_cast<CommsState*>(state);
+  if (!input.is_cuda() || !output.is_cuda())
+    return common::error_code(Error::not_on_device);
+  if (input.dim() != 2 || input.size(0) < 1 || input.size(1) < 1 ||
+      output.sizes() != input.sizes())
+    return common::error_code(Error::shape_mismatch);
+  if (output.scalar_type() != input.scalar_type())
+    return common::error_code(Error::dtype_mismatch);
+  if (algorithm_name != "one_shot")
+    return common::error_code(Error::no_such_kernel);
+  if (quantization_name != "exact" && quantization_name != "int4")
+    return common::error_code(Error::no_such_quantization);
+  const bool int4 = quantization_name == "int4";
+  const at::ScalarType dtype = input.scalar_type();
+  if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
+    return common::error_code(Error::dtype_not_built);
+  const int64_t e = input.element_size();
+  const int64_t m = input.size(0), n = input.size(1);
+  if (n * e % kPackBytes != 0) return common::error_code(Error::row_not_packs);
+  if (input.stride(1) != 1 || output.stride(1) != 1)
+    return common::error_code(Error::inner_stride_not_one);
+  if (input.stride(0) * e % kPackBytes != 0 ||
+      output.stride(0) * e % kPackBytes != 0)
+    return common::error_code(Error::row_stride_not_packs);
+  {
+    const char* input_first = static_cast<const char*>(input.data_ptr());
+    const char* output_first = static_cast<const char*>(output.data_ptr());
+    const char* input_last = input_first + ((m - 1) * input.stride(0) + n) * e;
+    const char* output_last =
+        output_first + ((m - 1) * output.stride(0) + n) * e;
+    if (input_first < output_last && output_first < input_last)
+      return common::error_code(Error::inputs_overlap_outputs);
+  }
+
+  // The block: rows of threads that share the peers evenly, each row whole
+  // waves.
+  if (rows_per_block < 1 || s.world % rows_per_block != 0)
+    return common::error_code(Error::block_rows_do_not_divide_world);
+  if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
+      threads_per_block / rows_per_block % s.device.wave_size != 0 ||
+      bytes_per_thread < 1 || tiles_per_block < 1)
+    return common::error_code(Error::not_built);
+  const int64_t row_threads = threads_per_block / rows_per_block;
+  if (row_threads * bytes_per_thread % e != 0)
+    return common::error_code(Error::not_built);
+  // The tile, a row's threads by bytes_per_thread, in whole units (a line's
+  // payload, or an INT4 group): the kernel's step (kernels/all_reduce.cuh).
+  const int64_t tile_n = row_threads * bytes_per_thread / e;
+  const int64_t unit =
+      int4 ? kInt4Group : std::min<int64_t>(kPackBytes, kLinePayloadBytes) / e;
+  const int64_t tile = (tile_n + unit - 1) / unit * unit;
+  const int64_t tiles = (m * n + tile - 1) / tile;
+  const int64_t grid_x = (tiles + tiles_per_block - 1) / tiles_per_block;
+  if (grid_x > s.symmetric.max_blocks)
+    return common::error_code(Error::launch_out_of_range);
+  const bool tail = int4 && n % kInt4Group != 0;
+
+  void* kernel = nullptr;
+  for (const auto& i : kAllReduceLlInstances)
+    if (i.quantization == (int4 ? Quantization::int4 : Quantization::exact) &&
+        i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
+        i.rows_per_block == rows_per_block && i.waves_per_eu == waves_per_eu &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.tail == tail)
+      kernel = i.kernel;
+  if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (threads_per_block > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) > s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(threads_per_block), 0) !=
+      hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
+
+  // LL's buffers: fixed lines, a row a block in each bank (the arrival signal
+  // is in the data); none when a tile's lines pass a row or the grid the rows.
+  const std::optional<LlBuffers> ll =
+      common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, int4);
+  if (!ll) return common::error_code(Error::unfenced_too_small);
+  ProtocolBuffers protocol_buffers;
+  protocol_buffers.protocol = Protocol::ll;
+  protocol_buffers.ll = *ll;
+
+  const dim3 grid(static_cast<unsigned>(grid_x));
+  const dim3 block(static_cast<unsigned>(row_threads),
+                   static_cast<unsigned>(rows_per_block));
+  const hipStream_t stream = at::cuda::getCurrentCUDAStream();
+  // The kernel's last argument: LL's rows a chunk, one.
+  const auto launch = [&]<typename T>() {
+    const auto typed = reinterpret_cast<AllReduceKernel<T, T>>(kernel);
+    typed<<<grid, block, 0, stream>>>(
+        static_cast<const T*>(input.data_ptr()), input.stride(0),
+        input.stride(1), static_cast<int>(m), static_cast<int>(n),
+        static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
+        static_cast<int>(m), static_cast<int>(n), protocol_buffers,
+        common::empty_inputs_buffer(), 1);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16>();
