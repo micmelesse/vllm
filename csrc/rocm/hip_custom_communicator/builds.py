@@ -287,10 +287,6 @@ def parse_args(argv: list[str]) -> Command:
     )
 
 
-def config_builds(config: dict) -> list[Build]:
-    return [Build(config["kernel"], *(config[f] for f in FIELDS))]
-
-
 def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
     # blocks_per_grid is the launch's, not the build's: configs that differ in
     # it share a build.
@@ -381,84 +377,6 @@ def parse_table(
                 f"{path}: {arch}: {config}: every op's configs are cases "
                 "(Simple, LL, Lamport), not the flat record"
             )
-            for build in config_builds(config):
-                if (
-                    "tile_k" not in TEMPLATE_ARGS[build.kernel].split()
-                    and build.tile_k != 1
-                ):
-                    raise SystemExit(f"{path}: {arch}: {build}: its kernel has no K")
-                if (
-                    "protocol" not in TEMPLATE_ARGS[build.kernel].split()
-                    and build.protocol != "simple"
-                ):
-                    raise SystemExit(
-                        f"{path}: {arch}: {build}: its kernel runs only simple"
-                    )
-                # Simple is gone from the kernels that take a protocol: their
-                # stages synchronize in send and recv.
-                if (
-                    "protocol" in TEMPLATE_ARGS[build.kernel].split()
-                    and build.protocol == "simple"
-                ):
-                    raise SystemExit(f"{path}: {arch}: {build}: Simple is gone")
-                # Rows of threads, each a peer's sends and receives, are the
-                # one-shot's on LL or Lamport and the plain two-shot's on
-                # Lamport, in whole waves; every other kernel is one row.
-                if build.block_y != 1 and (
-                    "block_y" not in TEMPLATE_ARGS[build.kernel].split()
-                    or not (
-                        build.algorithm == "one_shot"
-                        or (
-                            build.algorithm == "two_shot"
-                            and build.protocol == "lamport"
-                            and build.kernel == "all_reduce"
-                        )
-                    )
-                    or build.protocol == "simple"
-                    or build.block_y not in WORLDS
-                    or build.block_x % WAVE_SIZE != 0
-                ):
-                    raise SystemExit(
-                        f"{path}: {arch}: {build}: its kernel is one row of threads"
-                    )
-                if build.block_z != 1:
-                    raise SystemExit(f"{path}: {arch}: {build}: no block_z")
-                # simple_push and simple_pull are the exact one-shot's and
-                # two-shot's so far and the fused norms' one-shots and columns
-                # two-shots, one row of whole waves.
-                moved = {
-                    "all_reduce": ("one_shot", "two_shot"),
-                    "all_reduce_add_rms_norm": (
-                        "one_shot",
-                        "two_shot",
-                    ),
-                    "all_reduce_add_attn_res_rms_norm": (
-                        "one_shot",
-                        "two_shot",
-                    ),
-                }
-                # INT4 so far: the two-shots.
-                moved_int4 = {
-                    ("all_reduce", "two_shot"),
-                    ("all_reduce_add_rms_norm", "two_shot"),
-                    ("all_reduce_add_attn_res_rms_norm", "two_shot"),
-                }
-                if build.protocol in ("simple_push", "simple_pull") and (
-                    build.algorithm not in moved.get(build.kernel, ())
-                    or (
-                        build.quantization != "exact"
-                        and (build.kernel, build.algorithm) not in moved_int4
-                    )
-                    or build.block_y != 1
-                    or build.tile_m != 1
-                    or build.block_x % WAVE_SIZE != 0
-                ):
-                    raise SystemExit(
-                        f"{path}: {arch}: {build}: {build.protocol} is not "
-                        "this kernel's, or not exact and one row, yet"
-                    )
-                if build not in builds:
-                    builds.append(build)
     return out
 
 
@@ -590,28 +508,27 @@ def emit(generated: list[Generated], out: Path) -> None:
             pass  # the all-reduce's tables are its cases' (below)
         elif not kernel_rows:
             table.append(
-                f"inline const std::array<Instance<kernels::{kernel}::Algorithm>, 0> "
-                f"{name}{{}};"
+                "inline const std::array<FusedSimpleInstance<"
+                f"kernels::{kernel}::Algorithm>, 0> {name}{{}};"
             )
         else:
             table.append(
-                f"inline const Instance<kernels::{kernel}::Algorithm> {name}[] = {{"
+                f"inline const FusedSimpleInstance<kernels::{kernel}::Algorithm> "
+                f"{name}[] = {{"
             )
             for i in kernel_rows:
                 b = i.build
                 table.append(
                     f"    {{.algorithm = kernels::{kernel}::Algorithm::{b.algorithm}, "
                     f".protocol = {PROTOCOLS[b.protocol]}, "
-                    f".block_x = {b.block_x}, .block_y = {b.block_y}, "
-                    f".block_z = {b.block_z}, .waves_per_eu = {b.waves_per_eu}, "
-                    f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, "
-                    f".tile_k = {b.tile_k}, "
                     f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                    f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
+                    f".bytes_per_thread = {b.tile_n * 2 // b.block_x}, "
+                    f".threads_per_block = {b.block_x}, "
+                    f".attn_res_blocks_per_step = {b.tile_k}, "
+                    f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
                     f".wave_size = {i.wave_size}, "
                     f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
                     f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
-                    f".contiguous = {str(i.contiguous).lower()}, "
                     f".chunked = {str(i.chunked).lower()}, "
                     f".tail = {str(i.tail).lower()}, "
                     f".quantize_int4 = {str(i.quantize_int4).lower()}, "

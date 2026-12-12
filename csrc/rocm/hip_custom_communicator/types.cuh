@@ -78,16 +78,20 @@ enum class Error : int {
   block_rows_do_not_divide_world = 44,
 };
 
+// An instance of a fused op's Simple case: its algorithm, protocol,
+// quantization and knobs, and what the host picks it by (builds.py).
 template <typename ALGORITHM>
-struct Instance {
+struct FusedSimpleInstance {
   ALGORITHM algorithm;
   Protocol protocol;
-  int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
   Quantization quantization;
-  int pack_bytes;
+  // The Simple knobs; attn_res_blocks_per_step is the AttnRes op's, 1 for the
+  // others.
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
+      waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
-  bool contiguous, chunked, tail, quantize_int4, residual;
+  bool chunked, tail, quantize_int4, residual;
   // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
   // an exact two-shot (the plain one's simple_pull, a fused one's first
   // shot), picked for a captured launch, not tuned.

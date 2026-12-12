@@ -213,16 +213,15 @@ ErrorCode all_reduce_add_rms_norm_simple(
 
   for (const auto& i : kInstances)
     if (i.algorithm == algorithm && i.protocol == protocol &&
-        i.residual == add && i.block_x == block_x && i.block_y == 1 &&
-        i.block_z == 1 && i.waves_per_eu == waves_per_eu && i.tile_m == 1 &&
-        i.tile_n == tile_n &&
+        i.residual == add && i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
+        i.waves_per_eu == waves_per_eu &&
         i.quantization ==
             (int4_config ? Quantization::int4 : Quantization::exact) &&
-        i.pack_bytes == pack_bytes && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.weight_dtype == weight_dtype && i.chunked == chunked &&
-        i.tail == tail && i.quantize_int4 == quantize_int4 &&
-        i.zero_copy == zero_copy)
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.weight_dtype == weight_dtype &&
+        i.chunked == chunked && i.tail == tail &&
+        i.quantize_int4 == quantize_int4 && i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
