@@ -547,6 +547,11 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
+  // A debug build's check: the range is whole packs and fits the tile, an inbox
+  // row's share; past it a pack would not be moved.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (count > kTileN || count % kPackElems != 0))
+    common::report_error(__FILE__, __LINE__);
 
   // The block's step (STEPS), read once a launch by the block's first thread
   // and handed to the others through shared memory; the leaves after the

@@ -46,7 +46,7 @@ DINLINE void one_shot(
     ProtocolBuffers& protocol_buffers, int chunk_size_m, int num_blocks,
     float eps, float output_eps) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "the Simple protocols' fused one-shot is exact, a row a tile");
+                "the fused one-shot is exact, a row a tile");
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   const int m = input_size_m, n = input_size_n;
@@ -112,8 +112,7 @@ DINLINE void two_shot(
     int64_t block_output_stride_m, int64_t block_output_stride_n,
     ProtocolBuffers& protocol_buffers, const InputsBuffer& inputs_buffer,
     int chunk_size_m, int num_blocks, float eps, float output_eps) {
-  static_assert(TILE_M == 1,
-                "the Simple protocols' fused two-shot is a row a tile");
+  static_assert(TILE_M == 1, "the fused two-shot is a row a tile");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "an INT4 part is quantized on the send, so it is not the "
                 "source");
@@ -202,11 +201,14 @@ __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y, WAVES_PER_EU)
         int block_output_size_n, ProtocolBuffers protocol_buffers,
         InputsBuffer inputs_buffer, int chunk_size_m, int num_blocks, float eps,
         float output_eps) {
-  // The ranks meet inside the primitives (primitives/), which wait and post
-  // as a Simple protocol does: simple_push or simple_pull.
-  static_assert(
-      PROTOCOL == Protocol::simple_push || PROTOCOL == Protocol::simple_pull,
-      "the fused add_attn_res_rms_norm is simple_push or simple_pull");
+  // The ranks meet inside the primitives (primitives/): a Simple protocol's
+  // or Lamport's. Lamport's leaves move exact values, a range of at most an
+  // inbox row a peer, which the host's chunk (one tile) keeps to.
+  static_assert(PROTOCOL == Protocol::simple_push ||
+                    PROTOCOL == Protocol::simple_pull ||
+                    (PROTOCOL == Protocol::lamport && !QUANTIZE_INT4),
+                "the fused add_attn_res_rms_norm is simple_push, simple_pull "
+                "or an exact lamport");
   if constexpr (ALGORITHM == Algorithm::one_shot)
     one_shot<PROTOCOL, QUANTIZE_INT4, DTYPE, WORLD, TILE_M, TILE_N, TILE_K,
              BLOCK_X, BLOCK_Y, WAVE_SIZE, PACK_BYTES, CHUNKED, TAIL>(

@@ -299,6 +299,11 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves))
     common::report_error(__FILE__, __LINE__);
+  // A debug build's check: the range is whole packs and fits the tile, an inbox
+  // row's share; past it a pack would not be moved.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (count > kTileN || count % kPackElems != 0))
+    common::report_error(__FILE__, __LINE__);
 
   // This thread's packs of the range, read where they lie in the tensor:
   // before the step, so that the loads are on their way while the block's
