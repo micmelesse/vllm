@@ -58,10 +58,9 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   else
     return common::error_code(Error::no_such_kernel);
   Protocol protocol;
+  // Lamport is a case of its own (all_reduce_lamport, below).
   if (protocol_name == "ll")
     protocol = Protocol::ll;
-  else if (protocol_name == "lamport")
-    protocol = Protocol::lamport;
   else if (protocol_name == "simple_push")
     protocol = Protocol::simple_push;
   else if (protocol_name == "simple_pull")
@@ -72,32 +71,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
 
-  // Lamport's launch, derived from its knob, the bytes a thread moves of a
-  // part: a block is a wave a peer, and the grid covers the tensor with a
-  // part a peer a block, at most a block an inbox row and as many blocks as
-  // are resident (below, once the kernel is known; past that, each block
-  // takes ranges b, b + grid, ...). THE BRIDGE (step 4 of
-  // docs/plans/configs_from_the_leaves.md): the knob from the flat config's
-  // tile and block, until the config has the field (step 5).
-  int64_t bytes_per_thread = 0;
-  if (protocol == Protocol::lamport) {
-    if (block_x < 1 || tile_n * e % block_x != 0)
-      return common::error_code(Error::not_built);
-    bytes_per_thread = tile_n * e / block_x;
-    if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0)
-      return common::error_code(Error::not_built);
-    block_x = s.device.wave_size;
-    block_y = s.world;
-    block_z = 1;
-    const int64_t part = s.device.wave_size * bytes_per_thread / e;
-    const int64_t range = algorithm == kernels::all_reduce::Algorithm::two_shot
-                              ? s.world * part
-                              : part;
-    grid_x = std::min<int64_t>((m * n + range - 1) / range,
-                               s.symmetric.lamport_blocks);
-  }
-  dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
-            static_cast<unsigned>(grid_z));
+  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y),
+                  static_cast<unsigned>(grid_z));
   const dim3 block(static_cast<unsigned>(block_x),
                    static_cast<unsigned>(block_y),
                    static_cast<unsigned>(block_z));
@@ -203,12 +178,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 
   for (const auto& i : kAllReduceInstances)
     if (i.algorithm == algorithm && i.protocol == protocol &&
-        // Lamport's build is its knob's; the others', their tile and block.
-        (protocol == Protocol::lamport
-             ? i.bytes_per_thread == bytes_per_thread
-             : i.block_x == block_x && i.block_y == block_y &&
-                   i.block_z == block_z && i.tile_m == tile_m &&
-                   i.tile_n == tile_n) &&
+        i.block_x == block_x && i.block_y == block_y && i.block_z == block_z &&
+        i.tile_m == tile_m && i.tile_n == tile_n &&
         i.waves_per_eu == waves_per_eu &&
         i.quantization ==
             (int4_config ? Quantization::int4 : Quantization::exact) &&
@@ -236,12 +207,6 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
           &blocks_a_cu, kernel, static_cast<int>(threads),
           shared_memory_bytes) != hipSuccess)
     return common::error_code(Error::hip_failed);
-  // Lamport's derived grid, at most the blocks that are resident: its blocks
-  // wait on each other's peers, so every one of them runs at once.
-  if (protocol == Protocol::lamport) {
-    grid_x = std::min<int64_t>(grid_x, blocks_a_cu * s.device.compute_units);
-    grid.x = static_cast<unsigned>(grid_x);
-  }
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return common::error_code(Error::grid_not_resident);
 
@@ -250,8 +215,7 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
-  // The kernel's last argument: a Simple or LL launch's rows a chunk. A
-  // Lamport launch's range is the kernel's own, from its knob.
+  // The kernel's last argument: a Simple or LL launch's rows a chunk.
   const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed = reinterpret_cast<AllReduceKernel<T, W>>(kernel);
@@ -267,6 +231,126 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
   else
     launch.template operator()<c10::Half, c10::Half>();
 
+  if (hipGetLastError() != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  return std::nullopt;
+}
+
+// The all-reduce's Lamport case: its algorithm and its knobs, the bytes a
+// thread moves of a part and the compiler's waves an EU. Its launch is
+// derived: a block is a wave a peer (64 by world threads), and the grid
+// covers the tensor with a part a peer a block, at most a block an inbox row
+// and as many blocks as are resident (a block waits on its peers, so every
+// one of them runs at once); past that, each block takes ranges b, b + grid,
+// ... (kernels/all_reduce.cuh). Lamport moves exact values, 16-byte packs.
+ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
+                             torch::Tensor& output,
+                             const std::string& algorithm_name,
+                             int64_t bytes_per_thread, int64_t waves_per_eu) {
+  if (state == 0) return common::error_code(Error::not_open);
+  CommsState& s = *reinterpret_cast<CommsState*>(state);
+  if (!input.is_cuda() || !output.is_cuda())
+    return common::error_code(Error::not_on_device);
+  if (input.dim() != 2 || input.size(0) < 1 || input.size(1) < 1 ||
+      output.sizes() != input.sizes())
+    return common::error_code(Error::shape_mismatch);
+  if (output.scalar_type() != input.scalar_type())
+    return common::error_code(Error::dtype_mismatch);
+  kernels::all_reduce::Algorithm algorithm;
+  if (algorithm_name == "one_shot")
+    algorithm = kernels::all_reduce::Algorithm::one_shot;
+  else if (algorithm_name == "two_shot")
+    algorithm = kernels::all_reduce::Algorithm::two_shot;
+  else
+    return common::error_code(Error::no_such_kernel);
+  const bool two_shot = algorithm == kernels::all_reduce::Algorithm::two_shot;
+  const at::ScalarType dtype = input.scalar_type();
+  if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
+    return common::error_code(Error::dtype_not_built);
+  const int64_t e = input.element_size();
+  const int64_t m = input.size(0), n = input.size(1);
+  if (n * e % kPackBytes != 0) return common::error_code(Error::row_not_packs);
+  if (input.stride(1) != 1 || output.stride(1) != 1)
+    return common::error_code(Error::inner_stride_not_one);
+  if (input.stride(0) * e % kPackBytes != 0 ||
+      output.stride(0) * e % kPackBytes != 0)
+    return common::error_code(Error::row_stride_not_packs);
+  {
+    const char* input_first = static_cast<const char*>(input.data_ptr());
+    const char* output_first = static_cast<const char*>(output.data_ptr());
+    const char* input_last = input_first + ((m - 1) * input.stride(0) + n) * e;
+    const char* output_last =
+        output_first + ((m - 1) * output.stride(0) + n) * e;
+    if (input_first < output_last && output_first < input_last)
+      return common::error_code(Error::inputs_overlap_outputs);
+  }
+
+  // A thread moves whole packs; past an inbox row a part would not fit.
+  if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
+      s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
+    return common::error_code(Error::not_built);
+  // The part a wave moves to its peer, and the range a block covers.
+  const int64_t part = s.device.wave_size * bytes_per_thread / e;
+  const int64_t range = two_shot ? s.world * part : part;
+  int64_t grid_x = std::min<int64_t>((m * n + range - 1) / range,
+                                     s.symmetric.lamport_blocks);
+  const bool contiguous =
+      two_shot && input.stride(0) == n && output.stride(0) == n;
+
+  void* kernel = nullptr;
+  for (const auto& i : kAllReduceLamportInstances)
+    if (i.algorithm == algorithm && i.bytes_per_thread == bytes_per_thread &&
+        i.waves_per_eu == waves_per_eu && i.world == s.world &&
+        i.wave_size == s.device.wave_size && i.dtype == dtype &&
+        i.contiguous == contiguous)
+      kernel = i.kernel;
+  if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  const int64_t threads = s.device.wave_size * s.world;
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (threads > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) > s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(threads), 0) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  grid_x = std::min<int64_t>(grid_x, blocks_a_cu * s.device.compute_units);
+
+  // A row of the inbox: a part (the two-shot's no longer than its share).
+  int64_t row_elems = part;
+  if (two_shot) {
+    const int64_t units = (m * n + kPackBytes / e - 1) / (kPackBytes / e);
+    row_elems =
+        std::min(part, (units + s.world - 1) / s.world * (kPackBytes / e));
+  }
+  const std::optional<ProtocolBuffers> protocol_buffers =
+      common::layout_protocol_buffers(s, Protocol::lamport, grid_x, row_elems,
+                                      e, kPackBytes, false, 0);
+  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+
+  const dim3 grid(static_cast<unsigned>(grid_x));
+  const dim3 block(static_cast<unsigned>(s.device.wave_size),
+                   static_cast<unsigned>(s.world));
+  const hipStream_t stream = at::cuda::getCurrentCUDAStream();
+  const auto launch = [&]<typename T>() {
+    const auto typed = reinterpret_cast<AllReduceKernel<T, T>>(kernel);
+    typed<<<grid, block, 0, stream>>>(
+        static_cast<const T*>(input.data_ptr()), input.stride(0),
+        input.stride(1), static_cast<int>(m), static_cast<int>(n),
+        static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
+        static_cast<int>(m), static_cast<int>(n), *protocol_buffers,
+        common::empty_inputs_buffer(), 0);
+  };
+  if (dtype == at::ScalarType::BFloat16)
+    launch.template operator()<c10::BFloat16>();
+  else
+    launch.template operator()<c10::Half>();
   if (hipGetLastError() != hipSuccess)
     return common::error_code(Error::hip_failed);
   return std::nullopt;

@@ -85,9 +85,6 @@ struct Instance {
   int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
   Quantization quantization;
   int pack_bytes;
-  // Lamport's knob, the bytes a thread moves of a part; 0 for the protocols
-  // that do not have it.
-  int bytes_per_thread;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool contiguous, chunked, tail, quantize_int4, residual;
@@ -95,6 +92,18 @@ struct Instance {
   // an exact two-shot (the plain one's simple_pull, a fused one's first
   // shot), picked for a captured launch, not tuned.
   bool zero_copy;
+  void* kernel;
+};
+
+// An instance of the all-reduce's Lamport case: its algorithm and knobs, and
+// what the host picks it by (builds.py).
+template <typename ALGORITHM>
+struct LamportInstance {
+  ALGORITHM algorithm;
+  int bytes_per_thread, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool contiguous;
   void* kernel;
 };
 

@@ -91,10 +91,8 @@ class Build:
 
     @property
     def bytes_per_thread(self) -> int:
-        """Lamport's knob, the bytes a thread moves of a part; 0 for the
-        protocols that do not have it. THE BRIDGE (step 4 of
-        docs/plans/configs_from_the_leaves.md): from the flat config's tile
-        and block, 2-byte elements, until the config has the field (step 5)."""
+        """The kernel template's Lamport knob: a Lamport case's (its part,
+        tile_n, is 64 threads of it, 2-byte elements); 0 for the others."""
         if self.protocol != "lamport":
             return 0
         return self.tile_n * 2 // self.block_x
@@ -105,6 +103,48 @@ class Build:
             f"{self.block_x}x"
             f"{self.block_y}x{self.block_z}_w{self.waves_per_eu}_t{self.tile_m}x"
             f"{self.tile_n}x{self.tile_k}_{self.quantization}_p{self.pack_bytes}.hip"
+        )
+
+
+# The all-reduce on Lamport, a case of its own: its algorithms, and each
+# knob's allowed values: a part (64 threads by bytes_per_thread) fits an inbox
+# row of 2048 bytes.
+LAMPORT_ALGORITHMS = ("one_shot", "two_shot")
+LAMPORT_KNOBS = {"bytes_per_thread": (16, 32), "waves_per_eu": (1,)}
+
+
+@dataclass(frozen=True)
+class LamportBuild:
+    """The all-reduce on Lamport: its algorithm and knobs. A block is a wave
+    a peer, so it is built at each world, its block 64 by the world."""
+
+    algorithm: str
+    bytes_per_thread: int
+    waves_per_eu: int
+    kernel = "all_reduce"
+
+    def at(self, world: int) -> Build:
+        """The kernel's template fields at a world: the flat template's,
+        which the Lamport path reads only as its shape (kernels/all_reduce.cuh)."""
+        return Build(
+            "all_reduce",
+            self.algorithm,
+            "lamport",
+            WAVE_SIZE,
+            world,
+            1,
+            self.waves_per_eu,
+            1,
+            WAVE_SIZE * self.bytes_per_thread // 2,
+            1,
+            "exact",
+            PACK_BYTES,
+        )
+
+    def file_name(self) -> str:
+        return (
+            f"hip_custom_communicator_all_reduce_lamport_{self.algorithm}"
+            f"__b{self.bytes_per_thread}_w{self.waves_per_eu}.hip"
         )
 
 
@@ -152,7 +192,7 @@ class Instance:
 
 @dataclass(frozen=True)
 class Generated:
-    build: Build
+    build: Build | LamportBuild
     instances: tuple[Instance, ...]
 
 
@@ -171,11 +211,30 @@ def config_builds(config: dict) -> list[Build]:
     return [Build(config["kernel"], *(config[f] for f in FIELDS))]
 
 
-def parse_table(path: Path) -> dict[str, list[Build]]:
-    out: dict[str, list[Build]] = {}
+def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
+    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS]
+    if (
+        list(config) != keys
+        or config["kernel"] != "all_reduce"
+        or config["algorithm"] not in LAMPORT_ALGORITHMS
+    ):
+        raise SystemExit(f"{path}: {arch}: {config}: a Lamport config has {keys}")
+    for knob, allowed in LAMPORT_KNOBS.items():
+        if config[knob] not in allowed:
+            raise SystemExit(f"{path}: {arch}: {config}: {knob} is one of {allowed}")
+    return LamportBuild(config["algorithm"], *(config[k] for k in LAMPORT_KNOBS))
+
+
+def parse_table(path: Path) -> dict[str, list[Build | LamportBuild]]:
+    out: dict[str, list[Build | LamportBuild]] = {}
     for arch, table in json.loads(path.read_text()).items():
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
+            if config.get("protocol") == "lamport":
+                lamport = lamport_build(path, arch, config)
+                if lamport not in builds:
+                    builds.append(lamport)
+                continue
             kernel = config["kernel"]
             if kernel not in KERNELS:
                 raise SystemExit(f"{path}: {arch}: no kernel {kernel}")
@@ -221,22 +280,6 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
                     )
                 if build.block_z != 1:
                     raise SystemExit(f"{path}: {arch}: {build}: no block_z")
-                # A Lamport build is a wave a peer, exact, its tile whole
-                # packs of a wave's threads (the leaves, steps 1 and 2 of
-                # docs/plans/configs_from_the_leaves.md); the fused ops' calls
-                # pass one row of threads until their kernels pass the knob.
-                if build.protocol == "lamport" and (
-                    build.kernel != "all_reduce"
-                    or build.block_x != WAVE_SIZE
-                    or build.block_y not in WORLDS
-                    or build.quantization != "exact"
-                    or build.pack_bytes != PACK_BYTES
-                    or build.tile_n * 2 % (WAVE_SIZE * PACK_BYTES) != 0
-                ):
-                    raise SystemExit(
-                        f"{path}: {arch}: {build}: a Lamport build is the "
-                        "plain all-reduce's, a wave a peer"
-                    )
                 # simple_push and simple_pull are the exact one-shot's and
                 # two-shot's so far and the fused norms' one-shots and columns
                 # two-shots, one row of whole waves.
@@ -276,7 +319,19 @@ def parse_table(path: Path) -> dict[str, list[Build]]:
     return out
 
 
-def instances(build: Build) -> list[Instance]:
+def lamport_instances(build: LamportBuild) -> list[Instance]:
+    two_shot = build.algorithm == "two_shot"
+    return [
+        Instance(build.at(world), world, dtype, dtype, contiguous, *(False,) * 5)
+        for dtype in DTYPES
+        for world in WORLDS
+        for contiguous in ((True, False) if two_shot else (False,))
+    ]
+
+
+def instances(build: Build | LamportBuild) -> list[Instance]:
+    if isinstance(build, LamportBuild):
+        return lamport_instances(build)
     params = TEMPLATE_ARGS[build.kernel].split()
     int4 = build.quantization == "int4" and build.pack_bytes == PACK_BYTES
     two_shot = build.algorithm.startswith("two_shot")
@@ -299,9 +354,6 @@ def instances(build: Build) -> list[Instance]:
     for dtype in DTYPES:
         for world in WORLDS if "world" in params else (0,):
             if world % build.block_y != 0:
-                continue
-            # A Lamport build's waves are its peers: built at its world.
-            if build.protocol == "lamport" and world != build.block_y:
                 continue
             for weight in (dtype, WEIGHT_DTYPE) if "W" in params else (dtype,):
                 for contiguous in (True, False) if plain and two_shot else (False,):
@@ -326,7 +378,7 @@ def instances(build: Build) -> list[Instance]:
     return out
 
 
-def generate(builds: list[Build]) -> list[Generated]:
+def generate(builds: list[Build | LamportBuild]) -> list[Generated]:
     return [Generated(b, tuple(instances(b))) for b in builds]
 
 
@@ -340,10 +392,15 @@ def emit(generated: list[Generated], out: Path) -> None:
     out_dir = out
     rows: dict[str, list[Instance]] = {}
     held: dict[str, str] = {}
-    files: list[tuple[Build, list[Instance]]] = []
+    files: list[tuple[Build | LamportBuild, list[Instance]]] = []
     manifest: dict[str, list[dict]] = {}
     for g in generated:
-        kernel_rows = rows.setdefault(g.build.kernel, [])
+        group = (
+            "all_reduce_lamport"
+            if isinstance(g.build, LamportBuild)
+            else g.build.kernel
+        )
+        kernel_rows = rows.setdefault(group, [])
         kernel_rows += [i for i in g.instances if i not in kernel_rows]
         new = list(
             {i.template(): i for i in g.instances if i.template() not in held}.values()
@@ -395,8 +452,7 @@ def emit(generated: list[Generated], out: Path) -> None:
                     f".tile_m = {b.tile_m}, .tile_n = {b.tile_n}, "
                     f".tile_k = {b.tile_k}, "
                     f".quantization = {QUANTIZATIONS[b.quantization]}, "
-                    f".pack_bytes = {b.pack_bytes}, "
-                    f".bytes_per_thread = {b.bytes_per_thread}, .world = {i.world}, "
+                    f".pack_bytes = {b.pack_bytes}, .world = {i.world}, "
                     f".wave_size = {i.wave_size}, "
                     f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
                     f".weight_dtype = at::ScalarType::{SCALAR_TYPES[i.weight_dtype]}, "
@@ -409,6 +465,33 @@ def emit(generated: list[Generated], out: Path) -> None:
                     f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
                 )
             table.append("};")
+        if kernel == "all_reduce":
+            # The Lamport case's own table: its knobs, and what the host
+            # picks an instance by.
+            lamport = rows.get("all_reduce_lamport", [])
+            algorithm = "kernels::all_reduce::Algorithm"
+            if not lamport:
+                table.append(
+                    f"inline const std::array<LamportInstance<{algorithm}>, 0> "
+                    "kAllReduceLamportInstances{};"
+                )
+            else:
+                table.append(
+                    f"inline const LamportInstance<{algorithm}> "
+                    "kAllReduceLamportInstances[] = {"
+                )
+                for i in lamport:
+                    b = i.build
+                    table.append(
+                        f"    {{.algorithm = {algorithm}::{b.algorithm}, "
+                        f".bytes_per_thread = {b.bytes_per_thread}, "
+                        f".waves_per_eu = {b.waves_per_eu}, .world = {i.world}, "
+                        f".wave_size = {i.wave_size}, "
+                        f".dtype = at::ScalarType::{SCALAR_TYPES[i.dtype]}, "
+                        f".contiguous = {str(i.contiguous).lower()},\n"
+                        f"     .kernel = reinterpret_cast<void*>(&{i.template()})}},"
+                    )
+                table.append("};")
         write(
             out_dir / f"hip_custom_communicator_{kernel}_builds.inc",
             "\n".join(table) + "\n",

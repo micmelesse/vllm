@@ -13,6 +13,7 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormConfig,
     AllReduceAddRmsNormConfig,
     AllReduceConfig,
+    AllReduceLamportConfig,
     Build,
     HipCustomCommunicator,
     Protocol,
@@ -190,10 +191,14 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
     def body(comm, group, device, rank):
         world = comm.arguments.world
         q = comm.arguments.quantization
-        builds: dict[Build, AllReduceConfig] = {}
+        # Every build of the table at this world: a flat config's build, or
+        # a Lamport case (built at every world).
+        builds: dict[object, AllReduceConfig | AllReduceLamportConfig] = {}
         for c in comm.state.tuned_table.configs:
-            if (
-                c.kernel == "all_reduce"
+            if isinstance(c, AllReduceLamportConfig) and c.quantization == q:
+                builds.setdefault(c, c)
+            elif (
+                isinstance(c, AllReduceConfig)
                 and c.quantization == q
                 and Build.of(c).runs_at(world)
             ):
@@ -928,7 +933,9 @@ def test_hip_custom_communicator_refusal(monkeypatch):
         rows_of_threads = next(
             c
             for c in comm.state.tuned_table.configs
-            if c.kernel == "all_reduce" and c.block_y == 8 and c.quantization == "exact"
+            if isinstance(c, AllReduceConfig)
+            and c.block_y == 8
+            and c.quantization == "exact"
         )
         with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
             comm.all_reduce(x, config=rows_of_threads)
