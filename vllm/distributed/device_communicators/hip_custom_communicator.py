@@ -33,6 +33,7 @@ __all__ = [
     "AllReduceLLConfig",
     "AllReduceLamportConfig",
     "AllReduceAddRmsNormConfig",
+    "AllReduceAddRmsNormSimpleConfig",
     "AllReduceAddAttnResRmsNormConfig",
     "get_hip_custom_communicator",
 ]
@@ -257,25 +258,22 @@ class AllReduceSimpleConfig:
     blocks_per_grid: int
 
 
+# The all-reduce with RMSNorm on Simple, a case of its own: the all-reduce's
+# Simple fields (a block one row of threads, a tile a piece of a row, the grid
+# blocks_per_grid blocks; all_reduce_add_rms_norm_simple).
 @dataclass(frozen=True)
-class AllReduceAddRmsNormConfig:
+class AllReduceAddRmsNormSimpleConfig:
     kernel: ClassVar[str] = "all_reduce_add_rms_norm"
     algorithms: ClassVar[tuple[str, ...]] = get_args(AllReduceAddRmsNormAlgorithm)
-    tile_k: ClassVar[int] = 1
-    algorithm: AllReduceAddRmsNormAlgorithm
+    pack_bytes: ClassVar[int] = 16
     protocol: Protocol
-    grid_x: int
-    grid_y: int
-    grid_z: int
-    block_x: int
-    block_y: int
-    block_z: int
-    waves_per_eu: int
-    tile_m: int
-    tile_n: int
+    algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
-    pack_bytes: int
+    bytes_per_thread: int
+    threads_per_block: int
     chunk_size: int
+    waves_per_eu: int
+    blocks_per_grid: int
 
 
 @dataclass(frozen=True)
@@ -366,17 +364,16 @@ class AllReduceLLConfig:
 
 
 # The fused ops' flat record; the all-reduce's configs are its cases.
-FlatConfig = AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
+FlatConfig = AllReduceAddAttnResRmsNormConfig
 AllReduceConfig = AllReduceSimpleConfig | AllReduceLLConfig | AllReduceLamportConfig
-Config = FlatConfig | AllReduceConfig
-_KERNELS = ("all_reduce", *(c.kernel for c in get_args(FlatConfig)))
+AllReduceAddRmsNormConfig = AllReduceAddRmsNormSimpleConfig
+# The Simple cases, of every op: their fields alike (_SIMPLE_KNOBS).
+SimpleConfig = AllReduceSimpleConfig | AllReduceAddRmsNormSimpleConfig
+Config = FlatConfig | AllReduceConfig | AllReduceAddRmsNormConfig
+_KERNELS = ("all_reduce", "all_reduce_add_rms_norm", FlatConfig.kernel)
 
 _CONFIGS: Mapping[str, type[FlatConfig]] = {
-    c.kernel: c
-    for c in (
-        AllReduceAddRmsNormConfig,
-        AllReduceAddAttnResRmsNormConfig,
-    )
+    c.kernel: c for c in (AllReduceAddAttnResRmsNormConfig,)
 }
 
 
@@ -448,16 +445,16 @@ class TunedTable:
         builds = {
             Build.of(c)
             for c in self.configs
-            if c.kernel == kernel and isinstance(c, get_args(FlatConfig))
+            if c.kernel == kernel and isinstance(c, FlatConfig)
         }
         # An LL or Simple config's build: its knobs but the launch's, and its
         # quantization.
         case_builds = {
             replace(c, blocks_per_grid=1, chunk_size=0)
-            if isinstance(c, AllReduceSimpleConfig)
+            if isinstance(c, SimpleConfig)
             else replace(c, blocks_per_grid=1)
             for c in self.configs
-            if isinstance(c, AllReduceLLConfig | AllReduceSimpleConfig)
+            if isinstance(c, AllReduceLLConfig | SimpleConfig)
         }
 
         def takes(c: Config, moving: Quantization) -> bool:
@@ -478,7 +475,7 @@ class TunedTable:
                     replace(c, blocks_per_grid=1, quantization=quantization)
                     in case_builds
                 )
-            if isinstance(c, AllReduceSimpleConfig):
+            if isinstance(c, SimpleConfig):
                 return (
                     replace(
                         c, blocks_per_grid=1, chunk_size=0, quantization=quantization
@@ -610,6 +607,17 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     for i, c in enumerate(raw["configs"]):
         where = f"the tuned table: configs[{i}]"
         # The all-reduce's configs are its cases, decoded by protocol.
+        if c.get("kernel") == "all_reduce_add_rms_norm":
+            fused = _decode_simple(c, AllReduceAddRmsNormSimpleConfig)
+            if isinstance(fused, str):
+                logger.error(
+                    "HipCustomCommunicator open: %s: %s",
+                    Error.tuned_table_unsound.name,
+                    f"{where}: {fused}",
+                )
+                return Error.tuned_table_unsound
+            configs.append(fused)
+            continue
         if c.get("kernel") == "all_reduce":
             case = (
                 _decode_lamport(c)
@@ -849,11 +857,12 @@ def _decode_ll(c: Mapping[str, Any]) -> AllReduceLLConfig | str:
     return cls(c["algorithm"], c["quantization"], *(c[k] for k in _LL_KNOBS))
 
 
-def _decode_simple(c: Mapping[str, Any]) -> AllReduceSimpleConfig | str:
+def _decode_simple(
+    c: Mapping[str, Any], cls: type[SimpleConfig] = AllReduceSimpleConfig
+) -> SimpleConfig | str:
     """An all-reduce config on Simple: its op, kernel, protocol, algorithm,
     quantization and knobs, in order, each knob a whole number from 1; or what
     is wrong with it."""
-    cls = AllReduceSimpleConfig
     keys = ["op", "kernel", "protocol", "algorithm", "quantization", *_SIMPLE_KNOBS]
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -884,12 +893,12 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
     chunked = [
         c
         for c in table.configs
-        if isinstance(c, AllReduceSimpleConfig | FlatConfig) and c.protocol in _CHUNKED
+        if isinstance(c, SimpleConfig | FlatConfig) and c.protocol in _CHUNKED
     ]
     return (
         max(
             (
-                c.blocks_per_grid if isinstance(c, AllReduceSimpleConfig) else c.grid_x
+                c.blocks_per_grid if isinstance(c, SimpleConfig) else c.grid_x
                 for c in chunked
             ),
             default=1,
@@ -1345,28 +1354,24 @@ class HipCustomCommunicator:
 
         if torch.cuda.is_current_stream_capturing():
             self.lifecycle.captured.append(f"all_reduce_add_rms_norm {add} {config}")
-        error = torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_rms_norm(
-            state=self.state.handle,
-            input=input,
-            residual=residual,
-            weight=weight,
-            output=output,
-            residual_output=residual_output,
-            eps=eps,
-            algorithm=config.algorithm,
-            protocol=config.protocol,
-            grid_x=config.grid_x,
-            grid_y=config.grid_y,
-            grid_z=config.grid_z,
-            block_x=config.block_x,
-            block_y=config.block_y,
-            block_z=config.block_z,
-            waves_per_eu=config.waves_per_eu,
-            tile_m=config.tile_m,
-            tile_n=config.tile_n,
-            quantization=config.quantization,
-            pack_bytes=config.pack_bytes,
-            chunk_size=config.chunk_size,
+        error = (
+            torch.ops._rocm_C.hip_custom_communicator_all_reduce_add_rms_norm_simple(
+                state=self.state.handle,
+                input=input,
+                residual=residual,
+                weight=weight,
+                output=output,
+                residual_output=residual_output,
+                eps=eps,
+                algorithm=config.algorithm,
+                protocol=config.protocol,
+                quantization=config.quantization,
+                bytes_per_thread=config.bytes_per_thread,
+                threads_per_block=config.threads_per_block,
+                chunk_size=config.chunk_size,
+                waves_per_eu=config.waves_per_eu,
+                blocks_per_grid=config.blocks_per_grid,
+            )
         )
         if error is not None:
             raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")

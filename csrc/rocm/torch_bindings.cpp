@@ -173,16 +173,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hip_custom_communicator_all_reduce_ll", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_ll);
   rocm_ops.def(
-      "hip_custom_communicator_all_reduce_add_rms_norm(int state,"
+      "hip_custom_communicator_all_reduce_add_rms_norm_simple(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
-      " Tensor!? residual_output, float eps, str algorithm, str protocol, int "
-      "grid_x,"
-      " int grid_y, int grid_z, int block_x, int block_y, int block_z,"
-      " int waves_per_eu, int tile_m, int tile_n, str quantization,"
-      " int pack_bytes, int chunk_size) -> int?");
-  rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm", torch::kCUDA,
+      " Tensor!? residual_output, float eps, str algorithm, str protocol,"
+      " str quantization, int bytes_per_thread, int threads_per_block,"
+      " int chunk_size, int waves_per_eu, int blocks_per_grid) -> int?");
+  rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple",
+                torch::kCUDA,
                 &hip_custom_communicator::all_reduce_add_rms_norm::
-                    all_reduce_add_rms_norm);
+                    all_reduce_add_rms_norm_simple);
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm(int state,"
       " Tensor input, Tensor? prefix, Tensor blocks, Tensor norm_weight,"

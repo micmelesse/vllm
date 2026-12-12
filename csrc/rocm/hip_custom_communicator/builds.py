@@ -191,6 +191,15 @@ SIMPLE_KEYS = (
     "op", "kernel", "protocol", "algorithm", "quantization", "bytes_per_thread",
     "threads_per_block", "chunk_size", "waves_per_eu", "blocks_per_grid",
 )  # fmt: skip
+# Each op's Simple keys: the AttnRes's adds the AttnRes blocks its softmax takes a
+# step (its template's tile_k).
+SIMPLE_KEYS_OF = {
+    "all_reduce": SIMPLE_KEYS,
+    "all_reduce_add_rms_norm": SIMPLE_KEYS,
+    "all_reduce_add_attn_res_rms_norm": (
+        *SIMPLE_KEYS[:7], "attn_res_blocks_per_step", *SIMPLE_KEYS[7:],
+    ),
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -201,16 +210,18 @@ class SimpleBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    kernel = "all_reduce"
+    kernel: str = "all_reduce"
+    attn_res_blocks_per_step: int = 1
 
     def flat(self) -> Build:
         """The kernel's template fields: the flat template's (block_x the
-        threads, the tile tile_n elements of 2 bytes)."""
+        threads, the tile tile_n elements of 2 bytes, tile_k the AttnRes's
+        blocks a step)."""
         return Build(
-            "all_reduce", self.algorithm, self.protocol, self.threads_per_block,
+            self.kernel, self.algorithm, self.protocol, self.threads_per_block,
             1, 1, self.waves_per_eu, 1,
-            self.threads_per_block * self.bytes_per_thread // 2, 1,
-            self.quantization, PACK_BYTES,
+            self.threads_per_block * self.bytes_per_thread // 2,
+            self.attn_res_blocks_per_step, self.quantization, PACK_BYTES,
         )  # fmt: skip
 
     def file_name(self) -> str:
@@ -314,16 +325,18 @@ def ll_build(path: Path, arch: str, config: dict) -> LlBuild:
 
 
 def simple_build(path: Path, arch: str, config: dict) -> SimpleBuild:
+    keys = SIMPLE_KEYS_OF[config["kernel"]]
     if (
-        list(config) != list(SIMPLE_KEYS)
+        list(config) != list(keys)
         or config["algorithm"] not in ("one_shot", "two_shot")
         or config["quantization"] not in QUANTIZATIONS
     ):
-        raise SystemExit(f"{path}: {arch}: {config}: a Simple config has {SIMPLE_KEYS}")
+        raise SystemExit(f"{path}: {arch}: {config}: a Simple config has {keys}")
     b = SimpleBuild(
         config["algorithm"], config["protocol"], config["quantization"],
         config["bytes_per_thread"], config["threads_per_block"],
-        config["waves_per_eu"],
+        config["waves_per_eu"], config["kernel"],
+        config.get("attn_res_blocks_per_step", 1),
     )  # fmt: skip
     if (
         b.threads_per_block % WAVE_SIZE
@@ -342,9 +355,10 @@ def parse_table(
     for arch, table in json.loads(path.read_text()).items():
         builds = out.setdefault(arch, [])
         for config in table["configs"]:
-            if config["kernel"] == "all_reduce" and config.get("protocol") in (
-                "simple_push",
-                "simple_pull",
+            if (
+                config.get("protocol") in ("simple_push", "simple_pull")
+                and "threads_per_block" in config
+                and config["kernel"] in SIMPLE_KEYS_OF
             ):
                 simple = simple_build(path, arch, config)
                 if simple not in builds:
@@ -537,7 +551,7 @@ def emit(generated: list[Generated], out: Path) -> None:
             else "all_reduce_ll"
             if isinstance(g.build, LlBuild)
             else "all_reduce_simple"
-            if isinstance(g.build, SimpleBuild)
+            if isinstance(g.build, SimpleBuild) and g.build.kernel == "all_reduce"
             else g.build.kernel
         )
         kernel_rows = rows.setdefault(group, [])
