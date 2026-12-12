@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from typing import get_args
 
 import pytest
@@ -177,6 +178,20 @@ def _compare(got, want, config, where, exact=False):
         )
 
 
+def _fitting(config, rows, dtype, world):
+    """A Lamport config at a shape with a grid of at most 64 blocks, which fits
+    the inbox's rows and is resident at every build: tiles_per_block the
+    tiles (a block's range) over 64. A block takes several tiles once there
+    are more than 64, so the loop over them is tested too. Any other config as
+    it is."""
+    if not isinstance(config, AllReduceLamportConfig):
+        return config
+    part = 64 * config.bytes_per_thread // dtype.itemsize
+    tile = part * (world if config.algorithm == "two_shot" else 1)
+    tiles = -(-rows * HIDDEN // tile)
+    return replace(config, tiles_per_block=max(1, -(-tiles // 64)))
+
+
 @pytest.mark.parametrize("tp_size", TP_SIZES)
 @pytest.mark.parametrize("quantization", QUANTIZATIONS)
 def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
@@ -226,7 +241,10 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                     for p in get_args(Protocol)
                 ]
                 forced = dict.fromkeys(
-                    [*(c for c in nearest if c is not None), *builds.values()]
+                    [
+                        *(c for c in nearest if c is not None),
+                        *(_fitting(c, rows, dtype, world) for c in builds.values()),
+                    ]
                 )
                 first: dict[str, torch.Tensor] = {}
                 for config in [None, *forced]:
@@ -939,6 +957,19 @@ def test_hip_custom_communicator_refusal(monkeypatch):
         )
         with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
             comm.all_reduce(x, config=rows_of_threads)
+
+        # A Lamport grid past the inbox's 1024 rows: a one-shot tile of 16
+        # bytes a thread is 512 elements, 1792 of them at 128 by HIDDEN, a
+        # block each. A limit refuses; it does not cap.
+        lamport = AllReduceLamportConfig("one_shot", 16, 1, 1)
+        wide = torch.ones(128, HIDDEN, dtype=torch.bfloat16, device=device)
+        with pytest.raises(RuntimeError, match="^unfenced_too_small:"):
+            comm.all_reduce(wide, config=lamport)
+        want = wide.clone()
+        dist.all_reduce(want, group=group.device_group)
+        assert torch.equal(
+            comm.all_reduce(wide, config=replace(lamport, tiles_per_block=4)), want
+        )
 
         want = x.clone()
         dist.all_reduce(want, group=group.device_group)

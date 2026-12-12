@@ -212,7 +212,9 @@ def config_builds(config: dict) -> list[Build]:
 
 
 def lamport_build(path: Path, arch: str, config: dict) -> LamportBuild:
-    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS]
+    # tiles_per_block is the launch's, not the build's: configs that differ in
+    # it share a build.
+    keys = ["op", "kernel", "protocol", "algorithm", *LAMPORT_KNOBS, "tiles_per_block"]
     if (
         list(config) != keys
         or config["kernel"] != "all_reduce"

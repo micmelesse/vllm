@@ -246,7 +246,8 @@ ErrorCode all_reduce(int64_t state, torch::Tensor& input, torch::Tensor& output,
 ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
                              torch::Tensor& output,
                              const std::string& algorithm_name,
-                             int64_t bytes_per_thread, int64_t waves_per_eu) {
+                             int64_t bytes_per_thread, int64_t waves_per_eu,
+                             int64_t tiles_per_block) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -289,11 +290,17 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
       s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
     return common::error_code(Error::not_built);
-  // The part a wave moves to its peer, and the range a block covers.
+  if (tiles_per_block < 1) return common::error_code(Error::not_built);
+  // The part a wave moves to its peer, the range (a tile) a block covers at
+  // a step, and the grid: the tiles, tiles_per_block a block (a block takes
+  // tiles b, b + grid, ...). A block holds an inbox row: no more blocks than
+  // rows.
   const int64_t part = s.device.wave_size * bytes_per_thread / e;
   const int64_t range = two_shot ? s.world * part : part;
-  int64_t grid_x = std::min<int64_t>((m * n + range - 1) / range,
-                                     s.symmetric.lamport_blocks);
+  const int64_t tiles = (m * n + range - 1) / range;
+  const int64_t grid_x = (tiles + tiles_per_block - 1) / tiles_per_block;
+  if (grid_x > s.symmetric.lamport_blocks)
+    return common::error_code(Error::unfenced_too_small);
   const bool contiguous =
       two_shot && input.stride(0) == n && output.stride(0) == n;
 
@@ -320,12 +327,14 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
           &blocks_a_cu, kernel, static_cast<int>(threads), 0) != hipSuccess)
     return common::error_code(Error::hip_failed);
-  grid_x = std::min<int64_t>(grid_x, blocks_a_cu * s.device.compute_units);
+  // A block waits on its peers' blocks: every block is resident at once.
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
 
   // Lamport's buffers: fixed rows, a row a block in each of kLamportBanks
   // banks, so a row keeps its place from launch to launch (the data is the
   // signal); each rank's inbox a slot a writer. A part fits a row and the
-  // grid the rows (above).
+  // grid the rows (both checked above).
   const SymmetricMemory& memory = s.symmetric;
   const int64_t row = memory.unfenced_slot_bytes / e;
   ProtocolBuffers protocol_buffers;

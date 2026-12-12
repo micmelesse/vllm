@@ -302,6 +302,10 @@ _LAMPORT_KNOBS: Mapping[str, tuple[int, ...]] = {
     "bytes_per_thread": (16, 32),
     "waves_per_eu": (1,),
 }
+# Its grid's knob: the tiles (a block's range) a block takes, any whole
+# number from 1. A launch's, not a build's: the grid is the tiles over it, and
+# a grid past the inbox's rows or the resident blocks is refused.
+_LAMPORT_LAUNCH_KNOBS = ("tiles_per_block",)
 
 
 @dataclass(frozen=True)
@@ -314,6 +318,7 @@ class AllReduceLamportConfig:
     algorithm: AllReduceAlgorithm
     bytes_per_thread: int
     waves_per_eu: int
+    tiles_per_block: int
 
 
 # The flat record, every protocol not yet a case of its own.
@@ -725,7 +730,14 @@ def _decode_lamport(c: Mapping[str, Any]) -> AllReduceLamportConfig | str:
     and knobs, in order, each knob one of its allowed values; or what is wrong
     with it."""
     cls = AllReduceLamportConfig
-    keys = ["op", "kernel", "protocol", "algorithm", *_LAMPORT_KNOBS]
+    keys = [
+        "op",
+        "kernel",
+        "protocol",
+        "algorithm",
+        *_LAMPORT_KNOBS,
+        *_LAMPORT_LAUNCH_KNOBS,
+    ]
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
     if c["kernel"] != cls.kernel or c["op"] != _QUALIFIED + cls.kernel:
@@ -735,7 +747,14 @@ def _decode_lamport(c: Mapping[str, Any]) -> AllReduceLamportConfig | str:
     for knob, allowed in _LAMPORT_KNOBS.items():
         if c[knob] not in allowed:
             return f"Lamport's {knob} is one of {allowed}, not {c[knob]}"
-    return cls(c["algorithm"], *(c[k] for k in _LAMPORT_KNOBS))
+    for knob in _LAMPORT_LAUNCH_KNOBS:
+        if not isinstance(c[knob], int) or isinstance(c[knob], bool) or c[knob] < 1:
+            return f"Lamport's {knob} is a whole number from 1, not {c[knob]}"
+    return cls(
+        c["algorithm"],
+        *(c[k] for k in _LAMPORT_KNOBS),
+        *(c[k] for k in _LAMPORT_LAUNCH_KNOBS),
+    )
 
 
 def simple_regions(table: TunedTable) -> tuple[int, int]:
@@ -1071,6 +1090,7 @@ class HipCustomCommunicator:
                 algorithm=config.algorithm,
                 bytes_per_thread=config.bytes_per_thread,
                 waves_per_eu=config.waves_per_eu,
+                tiles_per_block=config.tiles_per_block,
             )
             if error is not None:
                 raise RuntimeError(f"{Error(error).name}: {config} on {input.shape}")
