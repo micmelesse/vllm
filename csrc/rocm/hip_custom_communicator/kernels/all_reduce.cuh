@@ -53,7 +53,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
   // A step's rows: as many as a chunk of the inbox holds (REGIONS).
   const int chunk_size_m = buffers.inbox.size_m;
   const int grid = static_cast<int>(gridDim.x);
@@ -87,8 +87,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums stored (recv_copy).
     constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
+        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
         kUnit;
@@ -96,16 +95,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range) {
       const int count = min(range, total - offset);
-      send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+      send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, false, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, CONTIGUOUS, TAIL, false,
+      recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, CONTIGUOUS, TAIL, false,
                                     QUANTIZE_INT4>(
           input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+      recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
@@ -131,7 +130,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
   // A step's rows: as many as a chunk of the inbox holds (REGIONS).
   const int chunk_size_m = buffers.inbox.size_m;
   const int grid = static_cast<int>(gridDim.x);
@@ -158,8 +157,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
     constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
+        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
         kUnit;
@@ -167,16 +165,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range) {
       const int count = min(range, total - offset);
-      send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+      send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, CONTIGUOUS, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(
+      recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, CONTIGUOUS, TAIL,
+                                    ZERO_COPY, QUANTIZE_INT4>(
           input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+      recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
@@ -204,7 +202,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           ? traits<DTYPE, kPackBytes>::N
           : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
                 static_cast<int>(sizeof(DTYPE));
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
+  constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
   constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;

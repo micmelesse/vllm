@@ -123,24 +123,22 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     // (send), the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums stored (recv_copy), the op on the rows
     // that end in it.
-    constexpr int kShareN = (kTileN + WORLD - 1) / WORLD;
     constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
+        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
     const int step = WORLD * chunk_size_m * kPartN;
     const int range = step >= n ? step / n * n : step;
     for (int offset = row0 * n; offset < row1 * n; offset += range) {
       const int count = min(range, row1 * n - offset);
-      send::simple_push<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize, kPackBytes,
+      send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
           count);
-      recv_reduce_send::simple_push<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, false, TAIL, ZERO_COPY,
+      recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
           m, n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_push<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
-                             kPackBytes, false, TAIL, QUANTIZE_INT4>(
+      recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.
@@ -242,24 +240,22 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     // (recv_reduce_send), the sums stored (recv_copy), the op on the rows
     // that end in it. ZERO_COPY: the parts are read from
     // each rank's registered input where they lie.
-    constexpr int kShareN = (kTileN + WORLD - 1) / WORLD;
     constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kShareN + kPackElems - 1) / kPackElems * kPackElems;
+        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
     const int step = WORLD * chunk_size_m * kPartN;
     const int range = step >= n ? step / n * n : step;
     for (int offset = row0 * n; offset < row1 * n; offset += range) {
       const int count = min(range, row1 * n - offset);
-      send::simple_pull<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize, kPackBytes,
+      send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
           count);
-      recv_reduce_send::simple_pull<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, false, TAIL, ZERO_COPY,
+      recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
           m, n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_pull<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
-                             kPackBytes, false, TAIL, QUANTIZE_INT4>(
+      recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.

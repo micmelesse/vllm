@@ -64,6 +64,19 @@ constexpr uint32_t kInt4ZeroWord = 0x88888888u;
 
 constexpr int kInt4GroupPacks = kInt4Group / (2 * kInt4WordBytes);
 
+// A Simple two-shot's part: a rank's share of a tile, its lanes
+// (threads_per_block / world) by bytes_per_thread. The ops cut their ranges in
+// parts; the leaves lay a part out (INT4: whole groups a lane).
+template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
+          int THREADS_PER_BLOCK>
+inline constexpr int kSimplePartN =
+    THREADS_PER_BLOCK / WORLD * BYTES_PER_THREAD /
+    static_cast<int>(sizeof(DTYPE));
+// The unit a Simple range is cut in: a pack (exact) or a group (INT4).
+template <typename DTYPE, bool QUANTIZE_INT4>
+inline constexpr int kSimpleUnitN =
+    QUANTIZE_INT4 ? kInt4Group : kPackBytes / static_cast<int>(sizeof(DTYPE));
+
 // Whether an INT4 two-shot sums a tile in one lane group's registers, every
 // rank's part of it in each thread, quantized once and sent to every rank
 // (true), or a lane group a rank, reduced across them (false). Measured on

@@ -244,12 +244,10 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
   // A row of the inbox is what the kernel moves a trip: the one-shot's tile
   // row; the two-shot's piece of a part (exact, a rank's share of the tile;
   // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t share_n = (tile_n + s.world - 1) / s.world;
   const int64_t row_elems =
       algorithm == kernels::all_reduce_add_rms_norm::Algorithm::one_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-      : quantize_int4 ? block_x / s.world * kInt4Group
-                      : (share_n + elems - 1) / elems * elems;
+          : block_x / s.world * bytes_per_thread / e;
   const std::optional<SimplePushBuffers> buffers =
       common::layout_simple_push_buffers(s, grid_x, row_elems, e, quantize_int4,
                                          chunk_size);
@@ -516,12 +514,10 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
   // A row of the inbox is what the kernel moves a trip: the one-shot's tile
   // row; the two-shot's piece of a part (exact, a rank's share of the tile;
   // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t share_n = (tile_n + s.world - 1) / s.world;
   const int64_t row_elems =
       algorithm == kernels::all_reduce_add_rms_norm::Algorithm::one_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-      : quantize_int4 ? block_x / s.world * kInt4Group
-                      : (share_n + elems - 1) / elems * elems;
+          : block_x / s.world * bytes_per_thread / e;
   const std::optional<SimplePullBuffers> buffers =
       common::layout_simple_pull_buffers(s, grid_x, row_elems, e, quantize_int4,
                                          chunk_size);

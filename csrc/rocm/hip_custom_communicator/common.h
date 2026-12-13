@@ -30,6 +30,21 @@ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
   return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
 }
 
+// A Simple chunk's rows: as many as chunk_bytes holds, a row counted at what
+// crosses: exact, its elements; INT4, its payload (values and scales, every
+// writer's slot together, as the inbox lays them out).
+constexpr int64_t simple_rows_a_chunk(int64_t world, int64_t row_elems,
+                                      int64_t elem_bytes, bool quantize_int4,
+                                      int64_t chunk_bytes) {
+  if (!quantize_int4) return chunk_bytes / (row_elems * elem_bytes);
+  int64_t rows =
+      chunk_bytes / (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
+  while (rows > 0 &&
+         int4_payload_bytes(world * rows, row_elems) > world * chunk_bytes)
+    --rows;
+  return rows;
+}
+
 template <typename ERROR>
 std::optional<int64_t> error_code(ERROR error) {
   return static_cast<int64_t>(error);
@@ -120,11 +135,9 @@ inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
     bool quantize_int4, int64_t chunk_bytes) {
   const SimplePushMemory& m = s.symmetric.simple_push;
   if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
-  const int64_t rows_a_chunk = chunk_bytes / (row_elems * elem_bytes);
-  if (rows_a_chunk < 1 || blocks > m.blocks ||
-      blocks > s.symmetric.max_blocks ||
-      (quantize_int4 && int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
-                            s.world * chunk_bytes))
+  const int64_t rows_a_chunk = simple_rows_a_chunk(
+      s.world, row_elems, elem_bytes, quantize_int4, chunk_bytes);
+  if (rows_a_chunk < 1 || blocks > m.blocks || blocks > s.symmetric.max_blocks)
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePushBuffers{
@@ -149,11 +162,9 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
     bool quantize_int4, int64_t chunk_bytes) {
   const SimplePullMemory& m = s.symmetric.simple_pull;
   if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
-  const int64_t rows_a_chunk = chunk_bytes / (row_elems * elem_bytes);
-  if (rows_a_chunk < 1 || blocks > m.blocks ||
-      blocks > s.symmetric.max_blocks ||
-      (quantize_int4 && int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
-                            s.world * chunk_bytes))
+  const int64_t rows_a_chunk = simple_rows_a_chunk(
+      s.world, row_elems, elem_bytes, quantize_int4, chunk_bytes);
+  if (rows_a_chunk < 1 || blocks > m.blocks || blocks > s.symmetric.max_blocks)
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePullBuffers{

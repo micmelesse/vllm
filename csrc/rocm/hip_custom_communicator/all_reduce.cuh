@@ -112,14 +112,12 @@ ErrorCode all_reduce_simple_push(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // The message a block sends a round, in elements: the two-shot's tile
-  // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
+  // The message a block sends a round, in elements: the two-shot's part (its
+  // lanes, threads / world, by bytes_per_thread), the one-shot's tile row.
   const int64_t elems = pack_bytes / e;
-  const int64_t row_elems =
-      two_shot ? (quantize_int4 ? block_x / s.world * kInt4Group
-                                : (tile_n + elems - 1) / elems * elems)
-               : (tile_n + elems * block_x - 1) / (elems * block_x) * elems *
-                     block_x;
+  const int64_t row_elems = two_shot ? block_x / s.world * bytes_per_thread / e
+                                     : (tile_n + elems * block_x - 1) /
+                                           (elems * block_x) * elems * block_x;
   // A row of the inbox: the two-shot's no longer than its share. A phase is
   // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t layout_row_elems = row_elems;
@@ -286,14 +284,12 @@ ErrorCode all_reduce_simple_pull(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // The message a block sends a round, in elements: the two-shot's tile
-  // (exact, the tile; INT4, a group a lane), the one-shot's tile row.
+  // The message a block sends a round, in elements: the two-shot's part (its
+  // lanes, threads / world, by bytes_per_thread), the one-shot's tile row.
   const int64_t elems = pack_bytes / e;
-  const int64_t row_elems =
-      two_shot ? (quantize_int4 ? block_x / s.world * kInt4Group
-                                : (tile_n + elems - 1) / elems * elems)
-               : (tile_n + elems * block_x - 1) / (elems * block_x) * elems *
-                     block_x;
+  const int64_t row_elems = two_shot ? block_x / s.world * bytes_per_thread / e
+                                     : (tile_n + elems * block_x - 1) /
+                                           (elems * block_x) * elems * block_x;
   // A row of the inbox: the two-shot's no longer than its share. A phase is
   // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t layout_row_elems = row_elems;
