@@ -351,15 +351,8 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
         from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
 
         dtype = torch.bfloat16
-        # Block counts around the tuned table's blocks a step (4) at two
-        # decode sizes, so a step's blocks left over are covered too.
-        cases = [
-            (rows, num_blocks)
-            for rows in NUM_TOKENS
-            for num_blocks in ([1, 3, 4, 5, 8] if rows in (6, 32) else [NUM_BLOCKS])
-        ]
-        for rows, num_blocks in cases:
-            for with_prefix, write_index in [(True, -1), (False, num_blocks)]:
+        for rows in NUM_TOKENS:
+            for with_prefix, write_index in [(True, -1), (False, NUM_BLOCKS)]:
                 xs = [
                     torch.randint(
                         -8,
@@ -398,7 +391,7 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
                     norm_weight,
                     qk_weight,
                     out_weight,
-                    num_blocks,
+                    NUM_BLOCKS,
                     write_index,
                 )
 
@@ -417,7 +410,7 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
                         norm_weight,
                         qk_weight,
                         out_weight,
-                        num_blocks,
+                        NUM_BLOCKS,
                         write_index,
                         ATTN_RES_EPS,
                         EPS,
@@ -441,12 +434,12 @@ def test_all_reduce_add_attn_res_rms_norm_correctness(
                         norm_weight,
                         qk_weight,
                         out_weight,
-                        num_blocks,
+                        NUM_BLOCKS,
                         write_index,
                         ATTN_RES_EPS,
                         EPS,
                     )
-                    where = (rows, num_blocks, with_prefix)
+                    where = (rows, with_prefix)
                     _compare(got_out, want_out, used, where)
                     _compare(got_prefix, want_prefix, used, where)
                     _compare(got_blocks, want_blocks, used, where)

@@ -27,9 +27,6 @@ namespace hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm;
-using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm_after_blocks;
-using primitives::add_attn_res_rms_norm::attn_res_blocks;
-using primitives::add_attn_res_rms_norm::carry_slot;
 namespace recv_copy = primitives::recv_copy;
 namespace recv_reduce_copy = primitives::recv_reduce_copy;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -405,29 +402,14 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
   const int range = kStep >= n ? kStep / n * n : kStep;
-  // A range of one whole row: the softmax over the earlier blocks runs after
-  // the send, while the peers' parts travel (attn_res_blocks), and the op
-  // after the receives does the rest.
-  const bool whole_row = !CHUNKED && range == n;
   // The block's last step: read by the first leaf, advanced by the recvs.
   uint32_t last_step = kStepNotRead;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
-    const auto blocks_while_waiting = [&]() {
-      if constexpr (!CHUNKED) {
-        if (whole_row)
-          attn_res_blocks<ATTN_RES_BLOCKS_PER_STEP, DTYPE, kOpTileN, kWaveSize,
-                          WORLD, kWaveSize, kPackBytes>(
-              carry_slot<DTYPE, kOpTileN, kWaveSize, WORLD, kPackBytes>(),
-              offset / n, blocks_ptr, blocks_stride_m, blocks_stride_r,
-              norm_weight_ptr, qk_weight_ptr, m, n, num_blocks, eps);
-      }
-    };
     if constexpr (ALGORITHM == Algorithm::one_shot) {
       send_all::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
           offset, count);
-      blocks_while_waiting();
       recv_reduce_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, output_ptr,
           output_stride_m, output_stride_n, m, n, buffers, last_step, offset,
@@ -436,7 +418,6 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
       send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
           offset, count);
-      blocks_while_waiting();
       recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, output_ptr,
           output_stride_m, output_stride_n, m, n, buffers, last_step, offset,
@@ -444,20 +425,6 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
       recv_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers,
           last_step, offset, count);
-    }
-    if constexpr (!CHUNKED) {
-      if (whole_row) {
-        add_attn_res_rms_norm_after_blocks<ATTN_RES_BLOCKS_PER_STEP, DTYPE,
-                                           kOpTileN, kWaveSize, WORLD,
-                                           kWaveSize, kPackBytes>(
-            carry_slot<DTYPE, kOpTileN, kWaveSize, WORLD, kPackBytes>(),
-            offset / n, prefix_ptr, prefix_stride_m, blocks_ptr,
-            blocks_stride_m, blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
-            output_norm_weight_ptr, prefix_output_ptr, prefix_output_stride_m,
-            output_ptr, output_stride_m, block_output_ptr,
-            block_output_stride_m, m, n, num_blocks, eps, output_eps);
-        continue;
-      }
     }
     // THE OP, on the rows whose last element this range held.
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kOpTileN,
