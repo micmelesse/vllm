@@ -509,7 +509,20 @@
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":65},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":70},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":75},
-   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":80}
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":16,"waves_per_eu":1,"blocks_per_grid":80},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":32},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":20},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":30},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":35},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":40},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":45},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":50},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":55},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":60},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":65},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":70},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":75},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":80}
   ],
   "picks": [
    {"input":0,"configs":[32,33]},
@@ -559,7 +572,7 @@
    {"input":44,"configs":[241,112,265]},
    {"input":45,"configs":[242,114,265]},
    {"input":46,"configs":[14,115,116,116,117,117,243,243,244,245,137,246,247,248,249,250,251,165,141,166,167,112,268,143,269,144,269,146,268,269,268,269,266,267,267,267,267]},
-   {"input":47,"configs":[242,252,253,303,253,254,296,254,325,255,255,300,256,315,307,257,310,312,320,259,331,260,260,260,261,348,262,262,363,263,156,169,170,171,157,114,269,159,268,160,269,162,269,269,270,269,267,267,267,267,267]}
+   {"input":47,"configs":[242,252,253,459,253,254,459,254,459,255,255,460,256,459,461,257,462,463,464,259,465,466,260,467,261,468,469,262,470,471,156,169,170,171,157,114,269,159,268,160,269,162,269,269,270,269,267,267,267,267,267]}
   ]
  }
 }
