@@ -185,9 +185,12 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   allocate(simple_push.counters_ptr_array, ptr_array_bytes, false);
   allocate(simple_pull.inbox_ptr_array, ptr_array_bytes, false);
   allocate(simple_pull.counters_ptr_array, ptr_array_bytes, false);
-  // Each protocol's steps (STEPS): a block's waves' slots, its blocks'.
+  // Each protocol's steps (STEPS): a block's waves' slots, its blocks',
+  // padded to whole 2 MiB pages so where they land is their own.
   const auto allocate_steps = [&](uint32_t*& steps, int64_t blocks) {
-    allocate(steps, blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
+    constexpr int64_t kPage = int64_t{2} << 20;
+    const int64_t bytes = blocks * kStepWaves * int64_t{sizeof(uint32_t)};
+    allocate(steps, (bytes + kPage - 1) / kPage * kPage, false);
   };
   allocate_steps(ll.steps, ll.blocks);
   allocate_steps(lamport.steps, lamport.blocks);
