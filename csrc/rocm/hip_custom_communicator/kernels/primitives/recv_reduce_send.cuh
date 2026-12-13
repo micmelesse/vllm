@@ -202,7 +202,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_push(int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers,
-                         const InputsBuffer& inputs_buffer, int offset,
+                         const ZeroCopyInputs& zero_copy_inputs, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -308,12 +308,13 @@ DINLINE void simple_push(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (inputs_buffer.ptr_array == nullptr ||
-         inputs_buffer.ptr_array_size != WORLD || inputs_buffer.stride_n != 1 ||
-         inputs_buffer.size_n % kPackElems != 0 ||
+        (zero_copy_inputs.ptr_array == nullptr ||
+         zero_copy_inputs.ptr_array_size != WORLD ||
+         zero_copy_inputs.stride_n != 1 ||
+         zero_copy_inputs.size_n % kPackElems != 0 ||
          (CONTIGUOUS &&
-          inputs_buffer.stride_m !=
-              int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
+          zero_copy_inputs.stride_m !=
+              int64_t{zero_copy_inputs.size_n} * zero_copy_inputs.stride_n)))
       common::report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -322,7 +323,7 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)inputs_buffer.ptr_array)[entry]);
+          ((ZeroCopyInputsTable)zero_copy_inputs.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -634,7 +635,8 @@ DINLINE void simple_push(int size_m, int size_n,
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
           const int64_t left =
-              int64_t{inputs_buffer.size_m} * inputs_buffer.size_n - place;
+              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
+              place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
                                kPackElems) -
@@ -650,10 +652,11 @@ DINLINE void simple_push(int size_m, int size_n,
               const int64_t row =
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(inputs_buffer.size_n)}
-                      : e / inputs_buffer.size_n;
-              at = source + row * inputs_buffer.stride_m +
-                   (e - row * inputs_buffer.size_n) * inputs_buffer.stride_n;
+                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
+                      : e / zero_copy_inputs.size_n;
+              at = source + row * zero_copy_inputs.stride_m +
+                   (e - row * zero_copy_inputs.size_n) *
+                       zero_copy_inputs.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));
@@ -744,7 +747,7 @@ DINLINE void simple_push(int size_m, int size_n,
 // phase's tiles of this rank's slice, every writer's part of it read from the
 // writer's own inbox at this rank's slot (a lane group a writer, w), in the
 // step's bank, or with ZERO_COPY from the writer's registered input
-// (ProtocolBuffers' inputs: its send wrote nothing) in the input's layout;
+// (the launch's ZeroCopyInputs: its send wrote nothing) in the input's layout;
 // summed across the lane groups (reduce), and the sum stored once, into this
 // rank's own inbox at its own slot (BROADCAST: every rank reads it there, from
 // the lanes whose w is this rank; the others' share is that store), in the
@@ -754,7 +757,7 @@ template <typename DTYPE, int WORLD, int TILE_N, int BLOCK_X, int BLOCK_Y,
           bool ZERO_COPY, bool QUANTIZE_INT4>
 DINLINE void simple_pull(int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers,
-                         const InputsBuffer& inputs_buffer, int offset,
+                         const ZeroCopyInputs& zero_copy_inputs, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
   // group), the last cut at the range's end. Part w is peer w's, `slice` long.
@@ -830,12 +833,13 @@ DINLINE void simple_pull(int size_m, int size_n,
   [[maybe_unused]] const DTYPE* source = nullptr;
   if constexpr (ZERO_COPY) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-        (inputs_buffer.ptr_array == nullptr ||
-         inputs_buffer.ptr_array_size != WORLD || inputs_buffer.stride_n != 1 ||
-         inputs_buffer.size_n % kPackElems != 0 ||
+        (zero_copy_inputs.ptr_array == nullptr ||
+         zero_copy_inputs.ptr_array_size != WORLD ||
+         zero_copy_inputs.stride_n != 1 ||
+         zero_copy_inputs.size_n % kPackElems != 0 ||
          (CONTIGUOUS &&
-          inputs_buffer.stride_m !=
-              int64_t{inputs_buffer.size_n} * inputs_buffer.stride_n)))
+          zero_copy_inputs.stride_m !=
+              int64_t{zero_copy_inputs.size_n} * zero_copy_inputs.stride_n)))
       common::report_error(__FILE__, __LINE__);
     // Writer w's input, a writer a lane group.
     // Rank w's entry of the table, each lane its own: every entry is read as
@@ -844,7 +848,7 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
     for (int entry = 0; entry < WORLD; ++entry) {
       const uint64_t address = reinterpret_cast<uint64_t>(
-          ((InputsTable)inputs_buffer.ptr_array)[entry]);
+          ((ZeroCopyInputsTable)zero_copy_inputs.ptr_array)[entry]);
       const uint64_t scalar =
           (static_cast<uint64_t>(
                static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(
@@ -1185,7 +1189,8 @@ DINLINE void simple_pull(int size_m, int size_n,
           // (the tile's packs are few), so a pack's clamp is one 32-bit min.
           const int64_t place = int64_t{offset} + int64_t{self} * slice + lo;
           const int64_t left =
-              int64_t{inputs_buffer.size_m} * inputs_buffer.size_n - place;
+              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
+              place;
           const int last =
               static_cast<int>((read_me < left ? int64_t{read_me} : left) /
                                kPackElems) -
@@ -1201,10 +1206,11 @@ DINLINE void simple_pull(int size_m, int size_n,
               const int64_t row =
                   e < (int64_t{1} << 31)
                       ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(inputs_buffer.size_n)}
-                      : e / inputs_buffer.size_n;
-              at = source + row * inputs_buffer.stride_m +
-                   (e - row * inputs_buffer.size_n) * inputs_buffer.stride_n;
+                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
+                      : e / zero_copy_inputs.size_n;
+              at = source + row * zero_copy_inputs.stride_m +
+                   (e - row * zero_copy_inputs.size_n) *
+                       zero_copy_inputs.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
             __builtin_memcpy(got[0][p], &raw, sizeof(V));

@@ -27,7 +27,6 @@ namespace hip_custom_communicator::kernels::all_reduce_add_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_rms_norm::add_rms_norm;
-namespace common = primitives::common;
 namespace recv_copy = primitives::recv_copy;
 namespace recv_reduce_copy = primitives::recv_reduce_copy;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -54,16 +53,14 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
-        int residual_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffer inputs_buffer, int chunk_size_m, float eps) {
+        int residual_output_size_n, SimplePushBuffers buffers,
+        ZeroCopyInputs zero_copy_inputs, float eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::simple_push)
-    common::report_error(__FILE__, __LINE__);
-  SimplePushBuffers& buffers = protocol_buffers.simple_push;
+  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
+  const int chunk_size_m = buffers.inbox.size_m;
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.
@@ -125,8 +122,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           count);
       recv_reduce_send::simple_push<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
                                     kPackBytes, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(m, n, buffers, inputs_buffer,
-                                                   offset, count);
+                                    QUANTIZE_INT4>(
+          m, n, buffers, zero_copy_inputs, offset, count);
       recv_copy::simple_push<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
                              kPackBytes, false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
@@ -157,16 +154,14 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
-        int residual_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffer inputs_buffer, int chunk_size_m, float eps) {
+        int residual_output_size_n, SimplePullBuffers buffers,
+        ZeroCopyInputs zero_copy_inputs, float eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::simple_pull)
-    common::report_error(__FILE__, __LINE__);
-  SimplePullBuffers& buffers = protocol_buffers.simple_pull;
+  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
+  const int chunk_size_m = buffers.inbox.size_m;
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.
@@ -229,8 +224,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           count);
       recv_reduce_send::simple_pull<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
                                     kPackBytes, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(m, n, buffers, inputs_buffer,
-                                                   offset, count);
+                                    QUANTIZE_INT4>(
+          m, n, buffers, zero_copy_inputs, offset, count);
       recv_copy::simple_pull<DTYPE, WORLD, kPartN, kBlockX, 1, kWaveSize,
                              kPackBytes, false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
@@ -264,8 +259,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
-        int residual_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffer inputs_buffer, int chunk_size_m, float eps) {
+        int residual_output_size_n, LlBuffers buffers, float eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
   constexpr int kBlockY = ROWS_PER_BLOCK;
   constexpr int kTileN =
@@ -275,10 +269,6 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       static_cast<int>(sizeof(DTYPE));
   constexpr int kRangeTileN =
       (kTileN + kPackElems - 1) / kPackElems * kPackElems;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::ll)
-    common::report_error(__FILE__, __LINE__);
-  LlBuffers& buffers = protocol_buffers.ll;
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.
@@ -290,8 +280,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   (void)weight_stride_n;
   (void)residual_output_stride_n;
   // A range is a whole row where the block's registers hold one (!CHUNKED),
-  // else chunk_size_m tiles.
-  const int range = CHUNKED ? chunk_size_m * kRangeTileN : n;
+  // else a tile: LL's inbox holds a row a block.
+  const int range = CHUNKED ? kRangeTileN : n;
   for (int offset = row0 * n; offset < row1 * n; offset += range) {
     const int count = min(range, row1 * n - offset);
     send_all::ll<false, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY, kWaveSize,
@@ -329,8 +319,7 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
         int64_t output_stride_n, int output_size_m, int output_size_n,
         DTYPE* residual_output_ptr, int64_t residual_output_stride_m,
         int64_t residual_output_stride_n, int residual_output_size_m,
-        int residual_output_size_n, ProtocolBuffers protocol_buffers,
-        InputsBuffer inputs_buffer, int chunk_size_m, float eps) {
+        int residual_output_size_n, LamportBuffers buffers, float eps) {
   static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
                 "a Lamport part is 64 threads of 16 or 32 bytes");
   constexpr int kPartN =
@@ -338,10 +327,6 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   constexpr int kStep =
       ALGORITHM == Algorithm::one_shot ? kPartN : WORLD * kPartN;
   constexpr int kOpTileN = WORLD * kPartN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::lamport)
-    common::report_error(__FILE__, __LINE__);
-  const LamportBuffers& buffers = protocol_buffers.lamport;
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.

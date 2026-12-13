@@ -112,9 +112,10 @@ def _int4_sum(xs, config):
 
 
 def _inspect(comm):
-    """This rank's Lamport inbox, the protocols' steps, simple_push's and
-    simple_pull's counters and the status record, as views. Module-level, so
-    ray ships the test's body without torch.ops."""
+    """This rank's Lamport inbox, each protocol's steps (LL's, Lamport's,
+    simple_push's, simple_pull's), simple_push's and simple_pull's counters and
+    the status record, as views. Module-level, so ray ships the test's body
+    without torch.ops."""
     return torch.ops._rocm_C.hip_custom_communicator_inspect(comm.state.handle)
 
 
@@ -129,10 +130,16 @@ def _check_state(comm, group, where):
     rank's next launch posts into what is read."""
     torch.accelerator.synchronize()
     dist.barrier(group=group.cpu_group)
-    inbox, steps, write_counters, read_counters, status = (
-        t.clone() for t in _inspect(comm)
-    )
-    counters = torch.stack([write_counters, read_counters])
+    (
+        inbox,
+        ll_steps,
+        lamport_steps,
+        simple_push_steps,
+        simple_pull_steps,
+        simple_push_counters,
+        simple_pull_counters,
+        status,
+    ) = (t.clone() for t in _inspect(comm))
     torch.accelerator.synchronize()
     dist.barrier(group=group.cpu_group)
     fields = ("abort", "state", "where", "rank", "block", "peer", "count", "want")
@@ -142,20 +149,36 @@ def _check_state(comm, group, where):
         dict(zip(fields, status.tolist())),
     )
     assert bool((inbox == 0xFF).all()), (where, "inbox armed")
-    assert torch.equal(steps, steps[:, :, :1].expand_as(steps)), (
-        where,
-        "a block's waves at different steps",
-    )
-    got = [torch.empty_like(steps) for _ in range(comm.arguments.world)]
-    dist.all_gather(got, steps.contiguous(), group=group.device_group)
-    for r, other in enumerate(got):
-        assert torch.equal(other, got[0]), (where, "steps differ on rank", r)
-    blocks = steps.shape[1]
-    for t, protocol in enumerate(("simple_push", "simple_pull")):
-        step = steps[2 + t][:, :1].expand(blocks, counters.shape[3])
+    every_steps = {
+        "ll": ll_steps,
+        "lamport": lamport_steps,
+        "simple_push": simple_push_steps,
+        "simple_pull": simple_pull_steps,
+    }
+    for protocol, steps in every_steps.items():
+        assert torch.equal(steps, steps[:, :1].expand_as(steps)), (
+            where,
+            protocol,
+            "a block's waves at different steps",
+        )
+        got = [torch.empty_like(steps) for _ in range(comm.arguments.world)]
+        dist.all_gather(got, steps.contiguous(), group=group.device_group)
+        for r, other in enumerate(got):
+            assert torch.equal(other, got[0]), (
+                where,
+                protocol,
+                "steps differ on rank",
+                r,
+            )
+    for protocol, steps, counters in (
+        ("simple_push", simple_push_steps, simple_push_counters),
+        ("simple_pull", simple_pull_steps, simple_pull_counters),
+    ):
+        blocks = steps.shape[0]
+        step = steps[:, :1].expand(blocks, counters.shape[2])
         # sync posts the step to tail; head is unused.
         for k, kind in enumerate(("tail",)):
-            assert torch.equal(counters[t][k][:blocks], step), (
+            assert torch.equal(counters[k][:blocks], step), (
                 where,
                 protocol,
                 kind,
@@ -644,7 +667,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
     """Many graphs captured on one communicator each replay to the eager call's
     answer, bit for bit, and to the sum. The all-reduce on its own: its captured
     launches can be zero-copy (a simple_pull exact two-shot reads its peers'
-    registered inputs, InputTables), its eager ones never. At each shape the
+    registered inputs, ZeroCopyInputTables), its eager ones never. At each shape the
     tuned pick and the simple_pull two-shot forced; shapes repeated, and every
     other graph freed with its inputs after its replays, so the caching
     allocator hands a later capture an earlier one's addresses while the kept
@@ -732,7 +755,7 @@ def test_all_reduce_capture(monkeypatch, tp_size, quantization):
 def test_hip_custom_communicator_boundedness(monkeypatch, tp_size):
     """What the communicator holds is bounded by the graphs that are live,
     however many it has captured. The resource: the input tables' slots
-    (InputTables), a slot a captured zero-copy launch, which the graph that
+    (ZeroCopyInputTables), a slot a captured zero-copy launch, which the graph that
     captured it owns until it is freed. Opened with 8 slots; a graph here takes
     3 (a simple_pull exact two-shot, three times).
 
@@ -965,7 +988,7 @@ def test_hip_custom_communicator_refusal(monkeypatch):
         # blocks cover 128 by HIDDEN, each taking 448 of its 1792 ranges.
         lamport = AllReduceLamportConfig("one_shot", "exact", 16, 1, 2048)
         wide = torch.ones(128, HIDDEN, dtype=torch.bfloat16, device=device)
-        with pytest.raises(RuntimeError, match="^unfenced_too_small:"):
+        with pytest.raises(RuntimeError, match="^inbox_too_small:"):
             comm.all_reduce(wide, config=lamport)
         want = wide.clone()
         dist.all_reduce(want, group=group.device_group)

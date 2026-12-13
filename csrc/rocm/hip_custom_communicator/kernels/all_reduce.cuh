@@ -22,7 +22,6 @@ namespace hip_custom_communicator::kernels::all_reduce {
 
 using namespace primitives::types;
 using namespace primitives::constants;
-namespace common = primitives::common;
 namespace recv_copy = primitives::recv_copy;
 namespace recv_reduce_copy = primitives::recv_reduce_copy;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -48,17 +47,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            DTYPE* __restrict__ output_ptr,
                            int64_t output_stride_m, int64_t output_stride_n,
                            int output_size_m, int output_size_n,
-                           ProtocolBuffers protocol_buffers,
-                           InputsBuffer inputs_buffer, int chunk_size_m) {
+                           SimplePushBuffers buffers,
+                           ZeroCopyInputs zero_copy_inputs) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::simple_push)
-    common::report_error(__FILE__, __LINE__);
-  SimplePushBuffers& buffers = protocol_buffers.simple_push;
+  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
+  const int chunk_size_m = buffers.inbox.size_m;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
@@ -106,7 +103,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       recv_reduce_send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
                                     kPackBytes, CONTIGUOUS, TAIL, false,
                                     QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, inputs_buffer, offset, count);
+          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
       recv_copy::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
                              kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
@@ -128,17 +125,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            DTYPE* __restrict__ output_ptr,
                            int64_t output_stride_m, int64_t output_stride_n,
                            int output_size_m, int output_size_n,
-                           ProtocolBuffers protocol_buffers,
-                           InputsBuffer inputs_buffer, int chunk_size_m) {
+                           SimplePullBuffers buffers,
+                           ZeroCopyInputs zero_copy_inputs) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::simple_pull)
-    common::report_error(__FILE__, __LINE__);
-  SimplePullBuffers& buffers = protocol_buffers.simple_pull;
+  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
+  const int chunk_size_m = buffers.inbox.size_m;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
@@ -179,7 +174,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       recv_reduce_send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
                                     kPackBytes, CONTIGUOUS, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, inputs_buffer, offset, count);
+          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
       recv_copy::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
                              kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
@@ -199,8 +194,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                   int64_t input_stride_n, int input_size_m, int input_size_n,
                   DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int output_size_m, int output_size_n,
-                  ProtocolBuffers protocol_buffers, InputsBuffer inputs_buffer,
-                  int chunk_size_m) {
+                  LlBuffers buffers) {
   constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
   constexpr int kBlockY = ROWS_PER_BLOCK;
   constexpr int kTileN =
@@ -212,15 +206,10 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                 static_cast<int>(sizeof(DTYPE));
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::ll)
-    common::report_error(__FILE__, __LINE__);
-  LlBuffers& buffers = protocol_buffers.ll;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // A range is up to chunk_size_m tiles, fewer so that every block has one.
-  const int spread = ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
-  const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
+  // A range is a tile: LL's inbox holds a row a block.
+  constexpr int range = kRangeUnit;
   for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
        offset += grid * range) {
     const int count = min(range, total - offset);
@@ -247,18 +236,13 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
                        int input_size_m, int input_size_n,
                        DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                        int64_t output_stride_n, int output_size_m,
-                       int output_size_n, ProtocolBuffers protocol_buffers,
-                       InputsBuffer inputs_buffer, int chunk_size_m) {
+                       int output_size_n, LamportBuffers buffers) {
   static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
                 "a Lamport part is 64 threads of 16 or 32 bytes");
   constexpr int kPartN =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kRange =
       ALGORITHM == Algorithm::one_shot ? kPartN : WORLD * kPartN;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      protocol_buffers.protocol != Protocol::lamport)
-    common::report_error(__FILE__, __LINE__);
-  const LamportBuffers& buffers = protocol_buffers.lamport;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   // The block's last step: read by the first leaf, advanced by the recvs.

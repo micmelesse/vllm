@@ -1,6 +1,7 @@
 #pragma once
 
-// Registers the inputs a CUDA graph captured with every peer (InputTables).
+// Registers the inputs a CUDA graph captured with every peer
+// (ZeroCopyInputTables).
 
 #include "../ops.h"
 #include "types.cuh"
@@ -16,7 +17,7 @@ using namespace types;
 inline ErrorCode register_pending(CommsState& s) {
   constexpr size_t kHandleBytes = sizeof(hipIpcMemHandle_t);
   constexpr size_t kEntryBytes = kHandleBytes + sizeof(int64_t);
-  const std::vector<const void*>& pending = s.input_tables.pending;
+  const std::vector<const void*>& pending = s.zero_copy_input_tables.pending;
   bool made = true;
   // Each input as its allocation's handle and its offset in it.
   std::string mine;
@@ -65,8 +66,8 @@ inline ErrorCode register_pending(CommsState& s) {
       const std::vector<char> key(entry, entry + kHandleBytes);
       int64_t offset = 0;
       std::memcpy(&offset, entry + kHandleBytes, sizeof(offset));
-      auto it = s.input_tables.opened.find(key);
-      if (it == s.input_tables.opened.end()) {
+      auto it = s.zero_copy_input_tables.opened.find(key);
+      if (it == s.zero_copy_input_tables.opened.end()) {
         hipIpcMemHandle_t h;
         std::memcpy(&h, key.data(), sizeof(h));
         void* base = nullptr;
@@ -75,17 +76,19 @@ inline ErrorCode register_pending(CommsState& s) {
           (void)hipGetLastError();
           return common::error_code(Error::hip_failed);
         }
-        it = s.input_tables.opened.emplace(key, static_cast<char*>(base)).first;
+        it = s.zero_copy_input_tables.opened
+                 .emplace(key, static_cast<char*>(base))
+                 .first;
       }
       tables[i * s.world + r] = it->second + offset;
     }
   // Each pending input's table into its own slot: a released slot taken
   // again sits anywhere, so the slots are not one run.
   for (int64_t i = 0; i < count; ++i)
-    if (hipMemcpy(
-            s.input_tables.device + s.input_tables.pending_slots[i] * s.world,
-            tables.data() + i * s.world, s.world * sizeof(void*),
-            hipMemcpyHostToDevice) != hipSuccess) {
+    if (hipMemcpy(s.zero_copy_input_tables.device +
+                      s.zero_copy_input_tables.pending_slots[i] * s.world,
+                  tables.data() + i * s.world, s.world * sizeof(void*),
+                  hipMemcpyHostToDevice) != hipSuccess) {
       (void)hipGetLastError();
       return common::error_code(Error::hip_failed);
     }
@@ -99,7 +102,7 @@ inline ErrorCode register_pending(CommsState& s) {
 ErrorCode register_graph(int64_t state, int64_t graph) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
-  InputTables& tables = s.input_tables;
+  ZeroCopyInputTables& tables = s.zero_copy_input_tables;
   const ErrorCode error = tables.graphs.count(graph)
                               ? common::error_code(Error::field_out_of_range)
                               : register_pending(s);

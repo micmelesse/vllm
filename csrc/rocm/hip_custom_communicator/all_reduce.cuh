@@ -22,7 +22,6 @@ ErrorCode all_reduce_simple_push(
     const std::string& algorithm_name, const std::string& quantization_name,
     int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
     int64_t waves_per_eu, int64_t blocks_per_grid) {
-  constexpr Protocol protocol = Protocol::simple_push;
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -132,11 +131,11 @@ ErrorCode all_reduce_simple_push(
     layout_row_elems = std::min(row_elems, slice);
   }
   // simple_push copies its input into the inbox, captured or not.
-  const InputsBuffer inputs_buffer = common::empty_inputs_buffer();
-  const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(s, protocol, grid_x, layout_row_elems, e,
-                                      pack_bytes, quantize_int4, chunk_size);
-  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+  const ZeroCopyInputs zero_copy_inputs = common::no_zero_copy_inputs();
+  const std::optional<SimplePushBuffers> buffers =
+      common::layout_simple_push_buffers(s, grid_x, layout_row_elems, e,
+                                         quantize_int4, chunk_size);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceSimplePushInstances)
@@ -171,16 +170,14 @@ ErrorCode all_reduce_simple_push(
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return common::error_code(Error::grid_not_resident);
 
-  // The kernel's last argument: the launch's rows a chunk.
-  const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceSimplePushKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
         static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
-        *protocol_buffers, inputs_buffer, static_cast<int>(chunk_or_range));
+        *buffers, zero_copy_inputs);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16>();
@@ -199,7 +196,6 @@ ErrorCode all_reduce_simple_pull(
     const std::string& algorithm_name, const std::string& quantization_name,
     int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
     int64_t waves_per_eu, int64_t blocks_per_grid) {
-  constexpr Protocol protocol = Protocol::simple_pull;
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -309,27 +305,27 @@ ErrorCode all_reduce_simple_pull(
     layout_row_elems = std::min(row_elems, slice);
   }
   // A captured exact two-shot is zero-copy, its build's ZERO_COPY
-  // twin: its input takes the next slot of the input tables (InputTables),
-  // which the launch reads and register_graph fills after the capture, and the
-  // peers read it there. An eager call has no registered input, so it copies
-  // it into the inbox.
+  // twin: its input takes the next slot of the input tables
+  // (ZeroCopyInputTables), which the launch reads and register_graph fills
+  // after the capture, and the peers read it there. An eager call has no
+  // registered input, so it copies it into the inbox.
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return common::error_code(Error::hip_failed);
   const bool zero_copy =
       capture == hipStreamCaptureStatusActive && two_shot && !quantize_int4;
-  InputTables& tables = s.input_tables;
+  ZeroCopyInputTables& tables = s.zero_copy_input_tables;
   const int64_t slot = zero_copy ? common::free_slot(tables) : -1;
   if (zero_copy && slot < 0) return common::error_code(Error::tables_full);
-  const InputsBuffer inputs_buffer =
-      zero_copy ? common::registered_inputs_buffer(
+  const ZeroCopyInputs zero_copy_inputs =
+      zero_copy ? common::layout_zero_copy_inputs(
                       s, tables.device + slot * s.world, input_stride_m,
                       input_stride_n, input_size_m, input_size_n)
-                : common::empty_inputs_buffer();
-  const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(s, protocol, grid_x, layout_row_elems, e,
-                                      pack_bytes, quantize_int4, chunk_size);
-  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+                : common::no_zero_copy_inputs();
+  const std::optional<SimplePullBuffers> buffers =
+      common::layout_simple_pull_buffers(s, grid_x, layout_row_elems, e,
+                                         quantize_int4, chunk_size);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceSimplePullInstances)
@@ -366,20 +362,18 @@ ErrorCode all_reduce_simple_pull(
     return common::error_code(Error::grid_not_resident);
 
   // The slot is the launch's from here: every rank records every zero-copy
-  // launch it captures, in order (InputTables).
+  // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
-  // The kernel's last argument: the launch's rows a chunk.
-  const int64_t chunk_or_range = common::chunk_size_m(*protocol_buffers);
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceSimplePullKernel<T>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
         static_cast<T*>(output_ptr), output_stride_m, output_stride_n,
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
-        *protocol_buffers, inputs_buffer, static_cast<int>(chunk_or_range));
+        *buffers, zero_copy_inputs);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16>();
@@ -448,15 +442,15 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
 
   // A thread moves whole packs; past an inbox row a part would not fit.
   if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
-      s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
+      s.device.wave_size * bytes_per_thread > s.symmetric.lamport.slot_bytes)
     return common::error_code(Error::not_built);
   // The grid, blocks_per_grid blocks: a block covers a range (a part a peer)
   // a step and takes ranges b, b + grid, ...; one with none idles. A block
   // holds an inbox row: no more blocks than rows.
   if (blocks_per_grid < 1) return common::error_code(Error::not_built);
   const int64_t grid_x = blocks_per_grid;
-  if (grid_x > s.symmetric.lamport_blocks)
-    return common::error_code(Error::unfenced_too_small);
+  if (grid_x > s.symmetric.lamport.blocks)
+    return common::error_code(Error::inbox_too_small);
   void* kernel = nullptr;
   for (const auto& i : kAllReduceLamportInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
@@ -488,40 +482,19 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   // banks, so a row keeps its place from launch to launch (the data is the
   // signal); each rank's inbox a slot a writer. A part fits a row and the
   // grid the rows (both checked above).
-  const SymmetricMemory& memory = s.symmetric;
-  const int64_t row = memory.unfenced_slot_bytes / e;
-  ProtocolBuffers protocol_buffers;
-  protocol_buffers.protocol = Protocol::lamport;
-  LamportBuffers& lamport = protocol_buffers.lamport;
-  lamport = LamportBuffers{};
-  lamport.rank = s.rank;
-  for (int r = 0; r < s.world; ++r)
-    lamport.inbox.ptrs[r] = memory.lamport_inboxes[r];
-  lamport.inbox.own = memory.lamport_inboxes[s.rank];
-  lamport.inbox.stride_slot = kLamportBanks * memory.lamport_blocks * row;
-  lamport.inbox.stride_m = row;
-  lamport.inbox.stride_n = 1;
-  lamport.inbox.size_slot = s.world;
-  lamport.inbox.size_m =
-      static_cast<int>(kLamportBanks * memory.lamport_blocks);
-  lamport.inbox.size_n = static_cast<int>(row);
-  lamport.steps = {s.steps + static_cast<int>(Protocol::lamport) *
-                                 s.step_blocks * kStepWaves,
-                   int64_t{kStepWaves}, int64_t{1},
-                   static_cast<int>(s.step_blocks), kStepWaves};
+  const LamportBuffers buffers = common::layout_lamport_buffers(s, e);
 
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(s.device.wave_size),
                    static_cast<unsigned>(s.world));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceLamportKernel<T>>(kernel);
     typed<<<grid, block, 0, stream>>>(
         static_cast<const T*>(input.data_ptr()), input.stride(0),
         input.stride(1), static_cast<int>(m), static_cast<int>(n),
         static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
-        static_cast<int>(m), static_cast<int>(n), protocol_buffers,
-        common::empty_inputs_buffer(), 0);
+        static_cast<int>(m), static_cast<int>(n), buffers);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16>();
@@ -630,24 +603,19 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
   // is in the data); none when a tile's lines pass a row or the grid the rows.
   const std::optional<LlBuffers> ll =
       common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, int4);
-  if (!ll) return common::error_code(Error::unfenced_too_small);
-  ProtocolBuffers protocol_buffers;
-  protocol_buffers.protocol = Protocol::ll;
-  protocol_buffers.ll = *ll;
+  if (!ll) return common::error_code(Error::inbox_too_small);
 
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(row_threads),
                    static_cast<unsigned>(rows_per_block));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
-  // The kernel's last argument: LL's rows a chunk, one.
   const auto launch = [&]<typename T>() {
-    const auto typed = reinterpret_cast<AllReduceKernel<T>>(kernel);
+    const auto typed = reinterpret_cast<AllReduceLlKernel<T>>(kernel);
     typed<<<grid, block, 0, stream>>>(
         static_cast<const T*>(input.data_ptr()), input.stride(0),
         input.stride(1), static_cast<int>(m), static_cast<int>(n),
         static_cast<T*>(output.data_ptr()), output.stride(0), output.stride(1),
-        static_cast<int>(m), static_cast<int>(n), protocol_buffers,
-        common::empty_inputs_buffer(), 1);
+        static_cast<int>(m), static_cast<int>(n), *ll);
   };
   if (dtype == at::ScalarType::BFloat16)
     launch.template operator()<c10::BFloat16>();

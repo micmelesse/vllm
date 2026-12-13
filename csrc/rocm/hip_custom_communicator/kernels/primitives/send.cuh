@@ -116,7 +116,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     common::report_error(__FILE__, __LINE__);
 
-  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // This wave's step (STEPS): the phase's (its buffers' step), read from
   // the wave's slot once a launch, then the waits'.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
@@ -427,7 +427,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
       common::report_error(__FILE__, __LINE__);
 
-    // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+    // This wave's step (STEPS): the phase's (its buffers' step), read from
     // the wave's slot once a launch, then the waits'.
     const int wave = __builtin_amdgcn_readfirstlane(
         static_cast<int>(threadIdx.y * BLOCK_X + threadIdx.x) / WAVE_SIZE);

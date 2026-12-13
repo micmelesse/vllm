@@ -78,26 +78,28 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   const int64_t counters_bytes =
       2 * max_blocks * world * int64_t{sizeof(uint32_t)};
 
-  const int64_t unfenced_blocks = 128, unfenced_slot_bytes = 2048;
-  const int64_t unfenced_bytes = 2 * unfenced_blocks * world *
-                                 unfenced_slot_bytes *
-                                 (kLineBytes / kLinePayloadBytes);
+  // LL's rows and Lamport's: 2048 bytes of data a row, a row a block in each
+  // bank, a slot a writer. An LL line is half data, so its buffer is twice
+  // its data.
+  const int64_t slot_bytes = 2048;
+  const int64_t ll_blocks = 128;
+  const int64_t ll_bytes = kLlBanks * ll_blocks * world * slot_bytes *
+                           (kLineBytes / kLinePayloadBytes);
   // Lamport's lines are all data, so its inbox affords more rows: a block row
   // each for a grid that covers 64 tokens of 7168 at a tile of 1024.
   const int64_t lamport_blocks = 1024;
   const int64_t lamport_bytes =
-      kLamportBanks * lamport_blocks * world * unfenced_slot_bytes;
-  // The Simple inboxes' regions (REGIONS): no more blocks than the steps and
-  // counters hold, and each region where an INT4 payload's scales align.
-  if (simple_blocks > std::min(max_blocks, lamport_blocks) ||
-      chunk_bytes % kInt4ScalesAlign != 0)
+      kLamportBanks * lamport_blocks * world * slot_bytes;
+  // The Simple inboxes' regions (REGIONS): no more blocks than the counters
+  // hold, and each region where an INT4 payload's scales align.
+  if (simple_blocks > max_blocks || chunk_bytes % kInt4ScalesAlign != 0)
     return {common::error_code(Error::field_out_of_range), 0, ""};
 
   const int64_t scratch_shares = 16;
 
-  // The input tables' slots (InputTables): input_table_slots, the caller's,
-  // the most zero-copy launches live graphs hold at once. world pointers a
-  // slot.
+  // The input tables' slots (ZeroCopyInputTables): input_table_slots, the
+  // caller's, the most zero-copy launches live graphs hold at once. world
+  // pointers a slot.
 
   auto* s = new CommsState();
   s->group = process_group;
@@ -124,19 +126,27 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
                              (int64_t{cus} * threads_a_cu) / scratch_shares;
   SymmetricMemory& symmetric = s->symmetric;
   symmetric.max_blocks = max_blocks;
-  symmetric.unfenced_blocks = unfenced_blocks;
-  symmetric.unfenced_slot_bytes = unfenced_slot_bytes;
-  symmetric.lamport_blocks = lamport_blocks;
-  symmetric.unfenced_bytes = unfenced_bytes;
-  symmetric.lamport_bytes = lamport_bytes;
+  LlMemory& ll = symmetric.ll;
+  ll.blocks = ll_blocks;
+  ll.slot_bytes = slot_bytes;
+  ll.bytes = ll_bytes;
+  LamportMemory& lamport = symmetric.lamport;
+  lamport.blocks = lamport_blocks;
+  lamport.slot_bytes = slot_bytes;
+  lamport.bytes = lamport_bytes;
   // A Simple inbox (REGIONS): a block's own region in each of its banks (a
-  // phase a bank, sync), a chunk a writer.
-  symmetric.simple_blocks = simple_blocks;
-  symmetric.chunk_bytes = chunk_bytes;
-  symmetric.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
-  symmetric.counters_bytes = counters_bytes;
-  s->step_blocks = lamport_blocks;
-  s->input_tables.slots = input_table_slots;
+  // phase a bank, sync), a chunk a writer; its counters after it.
+  SimplePushMemory& simple_push = symmetric.simple_push;
+  simple_push.blocks = simple_blocks;
+  simple_push.chunk_bytes = chunk_bytes;
+  simple_push.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
+  simple_push.counters_bytes = counters_bytes;
+  SimplePullMemory& simple_pull = symmetric.simple_pull;
+  simple_pull.blocks = simple_blocks;
+  simple_pull.chunk_bytes = chunk_bytes;
+  simple_pull.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
+  simple_pull.counters_bytes = counters_bytes;
+  s->zero_copy_input_tables.slots = input_table_slots;
 
   bool made = true;
   const auto allocate = [&](auto*& buffer, int64_t bytes, bool exchanged) {
@@ -150,15 +160,14 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
     buffer = static_cast<std::remove_reference_t<decltype(buffer)>>(p);
   };
   const int64_t ptr_array_bytes = world * int64_t{sizeof(char*)};
-  allocate(symmetric.unfenced, symmetric.unfenced_bytes, true);
-  allocate(symmetric.lamport, symmetric.lamport_bytes, true);
-  allocate(symmetric.simple_push,
-           symmetric.inbox_bytes + symmetric.counters_bytes, true);
-  allocate(symmetric.simple_pull,
-           symmetric.inbox_bytes + symmetric.counters_bytes, true);
-  made = made &&
-         hipMemset(symmetric.lamport, kLamportEmpty & 0xff,
-                   static_cast<size_t>(symmetric.lamport_bytes)) == hipSuccess;
+  allocate(ll.buffer, ll.bytes, true);
+  allocate(lamport.buffer, lamport.bytes, true);
+  allocate(simple_push.buffer,
+           simple_push.inbox_bytes + simple_push.counters_bytes, true);
+  allocate(simple_pull.buffer,
+           simple_pull.inbox_bytes + simple_pull.counters_bytes, true);
+  made = made && hipMemset(lamport.buffer, kLamportEmpty & 0xff,
+                           static_cast<size_t>(lamport.bytes)) == hipSuccess;
   // A checked build fills the Simple protocols' inboxes with 0xff, a NaN in
   // bf16 and fp16 and in an INT4 group's scale, where zeros would read as
   // finite data: a read of what no rank wrote fails a check or a test on its
@@ -167,30 +176,35 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG)
     made =
         made &&
-        hipMemset(symmetric.simple_push, 0xff,
-                  static_cast<size_t>(symmetric.inbox_bytes)) == hipSuccess &&
-        hipMemset(symmetric.simple_pull, 0xff,
-                  static_cast<size_t>(symmetric.inbox_bytes)) == hipSuccess;
-  allocate(symmetric.simple_push_counters_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_pull_counters_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.unfenced_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.lamport_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_push_inbox_ptr_array, ptr_array_bytes, false);
-  allocate(symmetric.simple_pull_inbox_ptr_array, ptr_array_bytes, false);
-  allocate(s->steps,
-           4 * lamport_blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
+        hipMemset(simple_push.buffer, 0xff,
+                  static_cast<size_t>(simple_push.inbox_bytes)) == hipSuccess &&
+        hipMemset(simple_pull.buffer, 0xff,
+                  static_cast<size_t>(simple_pull.inbox_bytes)) == hipSuccess;
+  allocate(ll.ptr_array, ptr_array_bytes, false);
+  allocate(simple_push.inbox_ptr_array, ptr_array_bytes, false);
+  allocate(simple_push.counters_ptr_array, ptr_array_bytes, false);
+  allocate(simple_pull.inbox_ptr_array, ptr_array_bytes, false);
+  allocate(simple_pull.counters_ptr_array, ptr_array_bytes, false);
+  // Each protocol's steps (STEPS): a block's waves' slots, its blocks'.
+  const auto allocate_steps = [&](uint32_t*& steps, int64_t blocks) {
+    allocate(steps, blocks * kStepWaves * int64_t{sizeof(uint32_t)}, false);
+  };
+  allocate_steps(ll.steps, ll.blocks);
+  allocate_steps(lamport.steps, lamport.blocks);
+  allocate_steps(simple_push.steps, simple_push.blocks);
+  allocate_steps(simple_pull.steps, simple_pull.blocks);
   allocate(s->status_device, kStatusFields * int64_t{sizeof(uint32_t)}, false);
-  allocate(s->input_tables.device,
+  allocate(s->zero_copy_input_tables.device,
            input_table_slots * world * int64_t{sizeof(void*)}, false);
 
-  constexpr int kRegions = 4;
+  // Every buffer's handle, in one message: this device's uuid, then LL's,
+  // Lamport's, simple_push's and simple_pull's handles, in that order.
   constexpr size_t kHandleBytes = sizeof(hipIpcMemHandle_t);
   std::string mine(reinterpret_cast<const char*>(&uuid), sizeof(uuid));
-  char* const own[kRegions] = {symmetric.unfenced, symmetric.lamport,
-                               symmetric.simple_push, symmetric.simple_pull};
-  for (char* region : own) {
+  for (char* buffer :
+       {ll.buffer, lamport.buffer, simple_push.buffer, simple_pull.buffer}) {
     hipIpcMemHandle_t h{};
-    made = made && hipIpcGetMemHandle(&h, region) == hipSuccess;
+    made = made && hipIpcGetMemHandle(&h, buffer) == hipSuccess;
     mine.append(reinterpret_cast<const char*>(&h), kHandleBytes);
   }
   if (!made || hipDeviceSynchronize() != hipSuccess) {
@@ -221,20 +235,18 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
           reachable == 0)
         failed = Error::peer_not_accessible;
     }
-  const void* const arrays[kRegions] = {symmetric.unfenced_ptr_array,
-                                        symmetric.lamport_ptr_array,
-                                        symmetric.simple_push_inbox_ptr_array,
-                                        symmetric.simple_pull_inbox_ptr_array};
-  for (int region = 0; region < kRegions && !failed; ++region) {
+  // Every rank's buffer: this rank's own, and each peer's opened from its
+  // handle, the `handle`th of its message.
+  const auto open_peers = [&](int handle, char* own) {
     std::vector<char*> addresses(world);
     for (int r = 0; r < world && !failed; ++r) {
       if (r == rank) {
-        addresses[r] = own[region];
+        addresses[r] = own;
         continue;
       }
       hipIpcMemHandle_t h;
       std::memcpy(&h,
-                  (*everyone)[r].data() + sizeof(uuid) + region * kHandleBytes,
+                  (*everyone)[r].data() + sizeof(uuid) + handle * kHandleBytes,
                   kHandleBytes);
       void* base = nullptr;
       if (hipIpcOpenMemHandle(&base, h, hipIpcMemLazyEnablePeerAccess) !=
@@ -245,27 +257,52 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
       addresses[r] = static_cast<char*>(base);
       symmetric.peers.push_back(addresses[r]);
     }
-    if (arrays[region] == symmetric.lamport_ptr_array)
-      for (int r = 0; r < world; ++r)
-        symmetric.lamport_inboxes[r] = addresses[r];
+    return addresses;
+  };
+  // A table of every rank's entry, copied to the device.
+  const auto to_device = [&](const void* table, const void* entries,
+                             size_t entry_bytes) {
     if (!failed &&
-        hipMemcpy(const_cast<void*>(arrays[region]), addresses.data(),
-                  world * sizeof(char*), hipMemcpyHostToDevice) != hipSuccess)
+        hipMemcpy(const_cast<void*>(table), entries, world * entry_bytes,
+                  hipMemcpyHostToDevice) != hipSuccess)
       failed = Error::hip_failed;
-    if (!failed && region >= 2) {
-      // A Simple protocol's counters, after its inbox in each rank's buffer.
-      uint32_t* const* const table =
-          region == 2 ? symmetric.simple_push_counters_ptr_array
-                      : symmetric.simple_pull_counters_ptr_array;
-      std::vector<uint32_t*> counters(world);
-      for (int r = 0; r < world; ++r)
-        counters[r] =
-            reinterpret_cast<uint32_t*>(addresses[r] + symmetric.inbox_bytes);
-      if (hipMemcpy(const_cast<uint32_t**>(table), counters.data(),
-                    world * sizeof(uint32_t*),
-                    hipMemcpyHostToDevice) != hipSuccess)
-        failed = Error::hip_failed;
-    }
+  };
+  // A Simple protocol's every rank's counters, after its inbox in each rank's
+  // buffer.
+  const auto counters_of = [&](const std::vector<char*>& addresses,
+                               int64_t inbox_bytes) {
+    std::vector<uint32_t*> counters(world);
+    for (int r = 0; r < world; ++r)
+      counters[r] = reinterpret_cast<uint32_t*>(addresses[r] + inbox_bytes);
+    return counters;
+  };
+  // LL's: a table on the device.
+  if (!failed) {
+    const std::vector<char*> peers = open_peers(0, ll.buffer);
+    to_device(ll.ptr_array, peers.data(), sizeof(char*));
+  }
+  // Lamport's: on the host, its buffers carry the addresses by value.
+  if (!failed) {
+    const std::vector<char*> peers = open_peers(1, lamport.buffer);
+    for (int r = 0; r < world && !failed; ++r) lamport.inboxes[r] = peers[r];
+  }
+  // simple_push's: its inboxes' table and its counters', on the device.
+  if (!failed) {
+    const std::vector<char*> peers = open_peers(2, simple_push.buffer);
+    to_device(simple_push.inbox_ptr_array, peers.data(), sizeof(char*));
+    if (!failed)
+      to_device(simple_push.counters_ptr_array,
+                counters_of(peers, simple_push.inbox_bytes).data(),
+                sizeof(uint32_t*));
+  }
+  // simple_pull's: simple_push's, its own.
+  if (!failed) {
+    const std::vector<char*> peers = open_peers(3, simple_pull.buffer);
+    to_device(simple_pull.inbox_ptr_array, peers.data(), sizeof(char*));
+    if (!failed)
+      to_device(simple_pull.counters_ptr_array,
+                counters_of(peers, simple_pull.inbox_bytes).data(),
+                sizeof(uint32_t*));
   }
   (void)hipGetLastError();
 

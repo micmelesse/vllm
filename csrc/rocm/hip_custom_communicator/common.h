@@ -60,15 +60,15 @@ inline std::optional<std::vector<std::string>> all_gathered(
 }
 
 // The slot of the input tables the next captured launch takes, or -1 when
-// every slot is live (InputTables).
-inline int64_t free_slot(const InputTables& tables) {
+// every slot is live (ZeroCopyInputTables).
+inline int64_t free_slot(const ZeroCopyInputTables& tables) {
   return !tables.released.empty()          ? tables.released.back()
          : tables.next_slot < tables.slots ? tables.next_slot
                                            : -1;
 }
 
 // A captured launch takes the free slot for its input.
-inline void take_slot(InputTables& tables, const void* input) {
+inline void take_slot(ZeroCopyInputTables& tables, const void* input) {
   tables.pending_slots.push_back(free_slot(tables));
   if (!tables.released.empty())
     tables.released.pop_back();
@@ -77,11 +77,11 @@ inline void take_slot(InputTables& tables, const void* input) {
   tables.pending.push_back(input);
 }
 
-// A LAUNCH'S PROTOCOL BUFFERS (ProtocolBuffers, kernels/primitives/types.cuh):
-// the launch's protocol's case, laid out for `blocks` blocks and rows of
-// `row_elems` elements of `elem_bytes` each; none when the protocol's inbox
-// cannot hold a row. A function a case, each with its own layout and its own
-// refusals; layout_protocol_buffers picks the case from the config's protocol.
+// A LAUNCH'S PROTOCOL BUFFERS (kernels/primitives/types.cuh), a function a
+// protocol, each laying its own buffers out of its own memory
+// (SymmetricMemory) for `blocks` blocks and rows of `row_elems` elements of
+// `elem_bytes` each, with its own refusals; none when its inbox cannot hold a
+// row.
 
 // LL's: fixed lines, a row a block in each of kLlBanks banks, so a row keeps
 // its place from launch to launch (the arrival signal is in the data). A line
@@ -89,24 +89,21 @@ inline void take_slot(InputTables& tables, const void* input) {
 inline std::optional<LlBuffers> layout_ll_buffers(
     const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
     int64_t pack_bytes, bool quantize_int4) {
-  const SymmetricMemory& m = s.symmetric;
+  const LlMemory& m = s.symmetric.ll;
   const int64_t e = elem_bytes;
   const int64_t line_pack = std::min<int64_t>(pack_bytes, kLinePayloadBytes);
   const int64_t row_lines =
       quantize_int4
           ? (row_elems + kInt4Group - 1) / kInt4Group * kInt4GroupPacks
           : (row_elems * e + line_pack - 1) / line_pack;
-  if (row_lines > m.unfenced_slot_bytes / kLinePayloadBytes ||
-      blocks > m.unfenced_blocks)
+  if (row_lines > m.slot_bytes / kLinePayloadBytes || blocks > m.blocks)
     return std::nullopt;
-  const int64_t row = m.unfenced_slot_bytes / e;
+  const int64_t row = m.slot_bytes / e;
   return LlBuffers{
       s.rank,
-      {m.unfenced_ptr_array, s.world, kLlBanks * m.unfenced_blocks * row, row,
-       int64_t{1}, s.world, static_cast<int>(kLlBanks * m.unfenced_blocks),
-       static_cast<int>(row)},
-      {s.steps + static_cast<int>(Protocol::ll) * s.step_blocks * kStepWaves,
-       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+      {m.ptr_array, s.world, kLlBanks * m.blocks * row, row, int64_t{1},
+       s.world, static_cast<int>(kLlBanks * m.blocks), static_cast<int>(row)},
+      {m.steps, int64_t{kStepWaves}, int64_t{1}, static_cast<int>(m.blocks),
        kStepWaves},
       {s.status_device, int64_t{1}, kStatusFields},
       s.timeout_ticks};
@@ -121,25 +118,24 @@ inline std::optional<LlBuffers> layout_ll_buffers(
 inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
     const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
     bool quantize_int4, int64_t chunk_bytes) {
-  const SymmetricMemory& m = s.symmetric;
+  const SimplePushMemory& m = s.symmetric.simple_push;
   if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
   const int64_t rows_a_chunk = chunk_bytes / (row_elems * elem_bytes);
-  if (rows_a_chunk < 1 || blocks > m.simple_blocks || blocks > s.step_blocks ||
-      blocks > m.max_blocks ||
+  if (rows_a_chunk < 1 || blocks > m.blocks ||
+      blocks > s.symmetric.max_blocks ||
       (quantize_int4 && int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
                             s.world * chunk_bytes))
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePushBuffers{
       s.rank,
-      {m.simple_push_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
-       row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
+      {m.inbox_ptr_array, s.world, rows_a_chunk * row_elems, row_elems,
+       int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
        static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
-      {m.simple_push_counters_ptr_array, s.world, m.max_blocks * s.world,
-       int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world},
-      {s.steps +
-           static_cast<int>(Protocol::simple_push) * s.step_blocks * kStepWaves,
-       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+      {m.counters_ptr_array, s.world, s.symmetric.max_blocks * s.world,
+       int64_t{s.world}, int64_t{1}, static_cast<int>(s.symmetric.max_blocks),
+       s.world},
+      {m.steps, int64_t{kStepWaves}, int64_t{1}, static_cast<int>(m.blocks),
        kStepWaves},
       {s.status_device, int64_t{1}, kStatusFields},
       s.timeout_ticks,
@@ -151,25 +147,24 @@ inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
 inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
     const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
     bool quantize_int4, int64_t chunk_bytes) {
-  const SymmetricMemory& m = s.symmetric;
+  const SimplePullMemory& m = s.symmetric.simple_pull;
   if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
   const int64_t rows_a_chunk = chunk_bytes / (row_elems * elem_bytes);
-  if (rows_a_chunk < 1 || blocks > m.simple_blocks || blocks > s.step_blocks ||
-      blocks > m.max_blocks ||
+  if (rows_a_chunk < 1 || blocks > m.blocks ||
+      blocks > s.symmetric.max_blocks ||
       (quantize_int4 && int4_payload_bytes(s.world * rows_a_chunk, row_elems) >
                             s.world * chunk_bytes))
     return std::nullopt;
   const int64_t stride_bank = s.world * m.chunk_bytes;
   return SimplePullBuffers{
       s.rank,
-      {m.simple_pull_inbox_ptr_array, s.world, rows_a_chunk * row_elems,
-       row_elems, int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
+      {m.inbox_ptr_array, s.world, rows_a_chunk * row_elems, row_elems,
+       int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
        static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
-      {m.simple_pull_counters_ptr_array, s.world, m.max_blocks * s.world,
-       int64_t{s.world}, int64_t{1}, static_cast<int>(m.max_blocks), s.world},
-      {s.steps +
-           static_cast<int>(Protocol::simple_pull) * s.step_blocks * kStepWaves,
-       int64_t{kStepWaves}, int64_t{1}, static_cast<int>(s.step_blocks),
+      {m.counters_ptr_array, s.world, s.symmetric.max_blocks * s.world,
+       int64_t{s.world}, int64_t{1}, static_cast<int>(s.symmetric.max_blocks),
+       s.world},
+      {m.steps, int64_t{kStepWaves}, int64_t{1}, static_cast<int>(m.blocks),
        kStepWaves},
       {s.status_device, int64_t{1}, kStatusFields},
       s.timeout_ticks,
@@ -177,78 +172,45 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
       0u};
 }
 
-// The launch's case, by its config's protocol. LL takes no chunk (`chunk_bytes`
-// 0): a config that gives it one is refused.
-inline std::optional<ProtocolBuffers> layout_protocol_buffers(
-    const CommsState& s, Protocol protocol, int64_t blocks, int64_t row_elems,
-    int64_t elem_bytes, int64_t pack_bytes, bool quantize_int4,
-    int64_t chunk_bytes) {
-  ProtocolBuffers protocol_buffers;
-  protocol_buffers.protocol = protocol;
-  switch (protocol) {
-    case Protocol::ll: {
-      if (chunk_bytes != 0) return std::nullopt;
-      const std::optional<LlBuffers> ll = layout_ll_buffers(
-          s, blocks, row_elems, elem_bytes, pack_bytes, quantize_int4);
-      if (!ll) return std::nullopt;
-      protocol_buffers.ll = *ll;
-      return protocol_buffers;
-    }
-    // Lamport's is laid out by its own launch (all_reduce_lamport).
-    case Protocol::lamport:
-      return std::nullopt;
-    case Protocol::simple_push: {
-      const std::optional<SimplePushBuffers> simple_push =
-          layout_simple_push_buffers(s, blocks, row_elems, elem_bytes,
-                                     quantize_int4, chunk_bytes);
-      if (!simple_push) return std::nullopt;
-      protocol_buffers.simple_push = *simple_push;
-      return protocol_buffers;
-    }
-    case Protocol::simple_pull: {
-      const std::optional<SimplePullBuffers> simple_pull =
-          layout_simple_pull_buffers(s, blocks, row_elems, elem_bytes,
-                                     quantize_int4, chunk_bytes);
-      if (!simple_pull) return std::nullopt;
-      protocol_buffers.simple_pull = *simple_pull;
-      return protocol_buffers;
-    }
-  }
-  return std::nullopt;
+// Lamport's: fixed rows, a row a block in each of kLamportBanks banks, so a
+// row keeps its place from launch to launch (the data is the signal); each
+// rank's inbox a slot a writer, every rank's address carried by value. The
+// launch checks that a part fits a row and the grid the rows.
+inline LamportBuffers layout_lamport_buffers(const CommsState& s,
+                                             int64_t elem_bytes) {
+  const LamportMemory& m = s.symmetric.lamport;
+  const int64_t row = m.slot_bytes / elem_bytes;
+  LamportBuffers lamport{};
+  lamport.rank = s.rank;
+  for (int r = 0; r < s.world; ++r) lamport.inbox.ptrs[r] = m.inboxes[r];
+  lamport.inbox.own = m.inboxes[s.rank];
+  lamport.inbox.stride_slot = kLamportBanks * m.blocks * row;
+  lamport.inbox.stride_m = row;
+  lamport.inbox.stride_n = 1;
+  lamport.inbox.size_slot = s.world;
+  lamport.inbox.size_m = static_cast<int>(kLamportBanks * m.blocks);
+  lamport.inbox.size_n = static_cast<int>(row);
+  lamport.steps = {m.steps, int64_t{kStepWaves}, int64_t{1},
+                   static_cast<int>(m.blocks), kStepWaves};
+  return lamport;
 }
 
-// The rows a step of the launch's op carries (its chunk's rows), a kernel
-// argument: a Simple protocol's chunk's rows; LL's and Lamport's one row.
-inline int chunk_size_m(const ProtocolBuffers& protocol_buffers) {
-  switch (protocol_buffers.protocol) {
-    case Protocol::ll:
-      return 1;
-    case Protocol::lamport:
-      return 1;
-    case Protocol::simple_push:
-      return protocol_buffers.simple_push.inbox.size_m;
-    case Protocol::simple_pull:
-      return protocol_buffers.simple_pull.inbox.size_m;
-  }
-  return 0;
-}
-
-// A zero-copy launch's registered input (InputsBuffer): its slot of the input
+// A zero-copy launch's registered input (ZeroCopyInputs): its slot of the input
 // tables and the input's layout.
-inline InputsBuffer registered_inputs_buffer(
+inline ZeroCopyInputs layout_zero_copy_inputs(
     const CommsState& s, const void* const* inputs_ptr_array, int64_t stride_m,
     int64_t stride_n, int64_t size_m, int64_t size_n) {
-  return InputsBuffer{inputs_ptr_array,
-                      s.world,
-                      stride_m,
-                      stride_n,
-                      static_cast<int>(size_m),
-                      static_cast<int>(size_n)};
+  return ZeroCopyInputs{inputs_ptr_array,
+                        s.world,
+                        stride_m,
+                        stride_n,
+                        static_cast<int>(size_m),
+                        static_cast<int>(size_n)};
 }
 
 // A launch that copies its parts registers no input: the empty buffer.
-inline InputsBuffer empty_inputs_buffer() {
-  return InputsBuffer{nullptr, 0, 0, 0, 0, 0};
+inline ZeroCopyInputs no_zero_copy_inputs() {
+  return ZeroCopyInputs{nullptr, 0, 0, 0, 0, 0};
 }
 
 }  // namespace hip_custom_communicator::common

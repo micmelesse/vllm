@@ -188,23 +188,23 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
 
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables
-  // (InputTables), which the launch reads and register_graph fills after the
-  // capture, and the peers read it there. An eager call has no registered
-  // input, so it copies it into the inbox.
+  // (ZeroCopyInputTables), which the launch reads and register_graph fills
+  // after the capture, and the peers read it there. An eager call has no
+  // registered input, so it copies it into the inbox.
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return common::error_code(Error::hip_failed);
   const bool zero_copy =
       capture == hipStreamCaptureStatusActive && !quantize_int4 &&
       algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot;
-  InputTables& tables = s.input_tables;
+  ZeroCopyInputTables& tables = s.zero_copy_input_tables;
   const int64_t slot = zero_copy ? common::free_slot(tables) : -1;
   if (zero_copy && slot < 0) return common::error_code(Error::tables_full);
-  const InputsBuffer inputs_buffer =
-      zero_copy ? common::registered_inputs_buffer(
+  const ZeroCopyInputs zero_copy_inputs =
+      zero_copy ? common::layout_zero_copy_inputs(
                       s, tables.device + slot * s.world, input_stride_m,
                       input_stride_n, input_size_m, input_size_n)
-                : common::empty_inputs_buffer();
+                : common::no_zero_copy_inputs();
 
   for (const auto& i : kAllReduceAddRmsNormSimplePushInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
@@ -250,19 +250,18 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
       : quantize_int4 ? block_x / s.world * kInt4Group
                       : (share_n + elems - 1) / elems * elems;
-  const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(s, Protocol::simple_push, grid_x,
-                                      row_elems, e, pack_bytes, quantize_int4,
-                                      chunk_size);
-  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+  const std::optional<SimplePushBuffers> buffers =
+      common::layout_simple_push_buffers(s, grid_x, row_elems, e, quantize_int4,
+                                         chunk_size);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
-  // launch it captures, in order (InputTables).
+  // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddRmsNormSimplePushKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -274,8 +273,8 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
         static_cast<T*>(residual_output_ptr), residual_output_stride_m,
         residual_output_stride_n, static_cast<int>(residual_output_size_m),
-        static_cast<int>(residual_output_size_n), *protocol_buffers,
-        inputs_buffer, common::chunk_size_m(*protocol_buffers), eps);
+        static_cast<int>(residual_output_size_n), *buffers, zero_copy_inputs,
+        eps);
   };
   if (dtype == at::ScalarType::BFloat16 &&
       weight_dtype == at::ScalarType::Float)
@@ -461,23 +460,23 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
 
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables
-  // (InputTables), which the launch reads and register_graph fills after the
-  // capture, and the peers read it there. An eager call has no registered
-  // input, so it copies it into the inbox.
+  // (ZeroCopyInputTables), which the launch reads and register_graph fills
+  // after the capture, and the peers read it there. An eager call has no
+  // registered input, so it copies it into the inbox.
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
     return common::error_code(Error::hip_failed);
   const bool zero_copy =
       capture == hipStreamCaptureStatusActive && !quantize_int4 &&
       algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot;
-  InputTables& tables = s.input_tables;
+  ZeroCopyInputTables& tables = s.zero_copy_input_tables;
   const int64_t slot = zero_copy ? common::free_slot(tables) : -1;
   if (zero_copy && slot < 0) return common::error_code(Error::tables_full);
-  const InputsBuffer inputs_buffer =
-      zero_copy ? common::registered_inputs_buffer(
+  const ZeroCopyInputs zero_copy_inputs =
+      zero_copy ? common::layout_zero_copy_inputs(
                       s, tables.device + slot * s.world, input_stride_m,
                       input_stride_n, input_size_m, input_size_n)
-                : common::empty_inputs_buffer();
+                : common::no_zero_copy_inputs();
 
   for (const auto& i : kAllReduceAddRmsNormSimplePullInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
@@ -523,19 +522,18 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
       : quantize_int4 ? block_x / s.world * kInt4Group
                       : (share_n + elems - 1) / elems * elems;
-  const std::optional<ProtocolBuffers> protocol_buffers =
-      common::layout_protocol_buffers(s, Protocol::simple_pull, grid_x,
-                                      row_elems, e, pack_bytes, quantize_int4,
-                                      chunk_size);
-  if (!protocol_buffers) return common::error_code(Error::unfenced_too_small);
+  const std::optional<SimplePullBuffers> buffers =
+      common::layout_simple_pull_buffers(s, grid_x, row_elems, e, quantize_int4,
+                                         chunk_size);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
-  // launch it captures, in order (InputTables).
+  // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
     common::take_slot(tables, input_ptr);
   }
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddRmsNormSimplePullKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -547,8 +545,8 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
         static_cast<T*>(residual_output_ptr), residual_output_stride_m,
         residual_output_stride_n, static_cast<int>(residual_output_size_m),
-        static_cast<int>(residual_output_size_n), *protocol_buffers,
-        inputs_buffer, common::chunk_size_m(*protocol_buffers), eps);
+        static_cast<int>(residual_output_size_n), *buffers, zero_copy_inputs,
+        eps);
   };
   if (dtype == at::ScalarType::BFloat16 &&
       weight_dtype == at::ScalarType::Float)
@@ -651,7 +649,7 @@ ErrorCode all_reduce_add_rms_norm_lamport(
 
   // A thread moves whole packs; past an inbox row a part would not fit.
   if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
-      s.device.wave_size * bytes_per_thread > s.symmetric.unfenced_slot_bytes)
+      s.device.wave_size * bytes_per_thread > s.symmetric.lamport.slot_bytes)
     return common::error_code(Error::not_built);
   // The block, a wave a peer (wave_size by world threads); the op's span, the
   // block's threads by bytes_per_thread (tile_n elements); the grid,
@@ -659,8 +657,8 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   // row.
   if (blocks_per_grid < 1) return common::error_code(Error::not_built);
   const int64_t grid_x = blocks_per_grid;
-  if (grid_x > s.symmetric.lamport_blocks)
-    return common::error_code(Error::unfenced_too_small);
+  if (grid_x > s.symmetric.lamport.blocks)
+    return common::error_code(Error::inbox_too_small);
   const int64_t threads = s.device.wave_size * s.world;
   const int64_t tile_n = threads * bytes_per_thread / e;
   const dim3 grid(static_cast<unsigned>(grid_x));
@@ -760,31 +758,10 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   // of kLamportBanks banks, so a row keeps its place from launch to launch
   // (the data is the signal); each rank's inbox a slot a writer. A part fits
   // a row and the grid the rows (both checked above).
-  const SymmetricMemory& memory = s.symmetric;
-  const int64_t lamport_row = memory.unfenced_slot_bytes / e;
-  ProtocolBuffers protocol_buffers;
-  protocol_buffers.protocol = Protocol::lamport;
-  LamportBuffers& lamport = protocol_buffers.lamport;
-  lamport = LamportBuffers{};
-  lamport.rank = s.rank;
-  for (int r = 0; r < s.world; ++r)
-    lamport.inbox.ptrs[r] = memory.lamport_inboxes[r];
-  lamport.inbox.own = memory.lamport_inboxes[s.rank];
-  lamport.inbox.stride_slot =
-      kLamportBanks * memory.lamport_blocks * lamport_row;
-  lamport.inbox.stride_m = lamport_row;
-  lamport.inbox.stride_n = 1;
-  lamport.inbox.size_slot = s.world;
-  lamport.inbox.size_m =
-      static_cast<int>(kLamportBanks * memory.lamport_blocks);
-  lamport.inbox.size_n = static_cast<int>(lamport_row);
-  lamport.steps = {s.steps + static_cast<int>(Protocol::lamport) *
-                                 s.step_blocks * kStepWaves,
-                   int64_t{kStepWaves}, int64_t{1},
-                   static_cast<int>(s.step_blocks), kStepWaves};
+  const LamportBuffers buffers = common::layout_lamport_buffers(s, e);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddRmsNormLamportKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -796,8 +773,7 @@ ErrorCode all_reduce_add_rms_norm_lamport(
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
         static_cast<T*>(residual_output_ptr), residual_output_stride_m,
         residual_output_stride_n, static_cast<int>(residual_output_size_m),
-        static_cast<int>(residual_output_size_n), protocol_buffers,
-        common::empty_inputs_buffer(), 0, eps);
+        static_cast<int>(residual_output_size_n), buffers, eps);
   };
   if (dtype == at::ScalarType::BFloat16 &&
       weight_dtype == at::ScalarType::Float)
@@ -1011,13 +987,10 @@ ErrorCode all_reduce_add_rms_norm_ll(
   // row or the grid the rows.
   const std::optional<LlBuffers> ll =
       common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, false);
-  if (!ll) return common::error_code(Error::unfenced_too_small);
-  ProtocolBuffers protocol_buffers;
-  protocol_buffers.protocol = Protocol::ll;
-  protocol_buffers.ll = *ll;
+  if (!ll) return common::error_code(Error::inbox_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
-        reinterpret_cast<AllReduceAddRmsNormKernel<T, W>>(kernel);
+        reinterpret_cast<AllReduceAddRmsNormLlKernel<T, W>>(kernel);
     typed<<<grid, block, shared_memory_bytes, stream>>>(
         static_cast<const T*>(input_ptr), input_stride_m, input_stride_n,
         static_cast<int>(input_size_m), static_cast<int>(input_size_n),
@@ -1029,8 +1002,7 @@ ErrorCode all_reduce_add_rms_norm_ll(
         static_cast<int>(output_size_m), static_cast<int>(output_size_n),
         static_cast<T*>(residual_output_ptr), residual_output_stride_m,
         residual_output_stride_n, static_cast<int>(residual_output_size_m),
-        static_cast<int>(residual_output_size_n), protocol_buffers,
-        common::empty_inputs_buffer(), 1, eps);
+        static_cast<int>(residual_output_size_n), *ll, eps);
   };
   if (dtype == at::ScalarType::BFloat16 &&
       weight_dtype == at::ScalarType::Float)

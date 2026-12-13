@@ -131,7 +131,7 @@ class Error(IntEnum):
     block_too_large = 21
     lds_too_large = 22
     scratch_too_large = 23
-    unfenced_too_small = 24
+    inbox_too_small = 24
     pack_out_of_range = 25
     hip_failed = 26
     not_on_device = 27

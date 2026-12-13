@@ -90,8 +90,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kRows = 1;
   constexpr int kThreadsM = 1;
   constexpr int kThreadsN = BLOCK_X;
-  constexpr int kPackElems =
-      kTilePackElems<Protocol::ll, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
@@ -379,8 +378,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kThreadsN = BLOCK_X;
-  constexpr int kPackElems =
-      kTilePackElems<Protocol::simple_push, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
@@ -397,7 +395,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     common::report_error(__FILE__, __LINE__);
 
-  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // This wave's step (STEPS): the phase's (its buffers' step), read from
   // the wave's slot once a launch, then the waits'.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
@@ -504,8 +502,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kThreadsN = BLOCK_X;
-  constexpr int kPackElems =
-      kTilePackElems<Protocol::simple_pull, QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
   constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
@@ -522,7 +519,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
     common::report_error(__FILE__, __LINE__);
 
-  // This wave's step (STEPS): the phase's (ProtocolBuffers' step), read from
+  // This wave's step (STEPS): the phase's (its buffers' step), read from
   // the wave's slot once a launch, then the waits'.
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,

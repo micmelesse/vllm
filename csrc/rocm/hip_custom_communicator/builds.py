@@ -129,7 +129,7 @@ class AllReduceSimplePushInstance:
         return f"kernels::all_reduce::all_reduce_simple_push<{', '.join(args)}>"
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceSimplePushKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -224,7 +224,7 @@ class AllReduceSimplePullInstance:
         return f"kernels::all_reduce::all_reduce_simple_pull<{', '.join(args)}>"
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceSimplePullKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -310,7 +310,7 @@ class AllReduceLlInstance:
         return f"kernels::all_reduce::all_reduce_ll<{', '.join(args)}>"
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceLlKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -387,7 +387,7 @@ class AllReduceLamportInstance:
         return f"kernels::all_reduce::all_reduce_lamport<{', '.join(args)}>"
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceLamportKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -514,7 +514,7 @@ class AllReduceAddRmsNormSimplePushInstance:
 
     def format_pointer_type(self) -> str:
         return (
-            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"AllReduceAddRmsNormSimplePushKernel<{format_cpp_type(self.dtype)}, "
             f"{format_cpp_type(self.weight_dtype)}>"
         )
 
@@ -628,7 +628,7 @@ class AllReduceAddRmsNormSimplePullInstance:
 
     def format_pointer_type(self) -> str:
         return (
-            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"AllReduceAddRmsNormSimplePullKernel<{format_cpp_type(self.dtype)}, "
             f"{format_cpp_type(self.weight_dtype)}>"
         )
 
@@ -735,7 +735,7 @@ class AllReduceAddRmsNormLamportInstance:
 
     def format_pointer_type(self) -> str:
         return (
-            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"AllReduceAddRmsNormLamportKernel<{format_cpp_type(self.dtype)}, "
             f"{format_cpp_type(self.weight_dtype)}>"
         )
 
@@ -843,7 +843,7 @@ class AllReduceAddRmsNormLlInstance:
 
     def format_pointer_type(self) -> str:
         return (
-            f"AllReduceAddRmsNormKernel<{format_cpp_type(self.dtype)}, "
+            f"AllReduceAddRmsNormLlKernel<{format_cpp_type(self.dtype)}, "
             f"{format_cpp_type(self.weight_dtype)}>"
         )
 
@@ -975,7 +975,9 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
         )
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
+        return (
+            f"AllReduceAddAttnResRmsNormSimplePushKernel<{format_cpp_type(self.dtype)}>"
+        )
 
     def format_row(self) -> str:
         b = self.build
@@ -1082,7 +1084,9 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
         )
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
+        return (
+            f"AllReduceAddAttnResRmsNormSimplePullKernel<{format_cpp_type(self.dtype)}>"
+        )
 
     def format_row(self) -> str:
         b = self.build
@@ -1180,7 +1184,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
         )
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceAddAttnResRmsNormLamportKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
@@ -1277,7 +1281,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
         )
 
     def format_pointer_type(self) -> str:
-        return f"AllReduceAddAttnResRmsNormKernel<{format_cpp_type(self.dtype)}>"
+        return f"AllReduceAddAttnResRmsNormLlKernel<{format_cpp_type(self.dtype)}>"
 
     def format_row(self) -> str:
         b = self.build
