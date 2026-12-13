@@ -23,7 +23,7 @@
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":2,"hidden":7168,"tokens":[1,16,256],"dtype":"bf16","eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":4,"hidden":3584,"tokens":[1,32,512],"dtype":"bf16","eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":4,"hidden":7168,"tokens":[1,16,256],"dtype":"bf16","eps":1e-05},
-   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":8,"hidden":3584,"tokens":[1,2,4,5,6,8,10,12,15,16,18,20,24,25,30,32,35,40,45,48,50,55,56,60,64,65,70,72,75,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,8192],"dtype":"bf16","eps":1e-05},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":8,"hidden":3584,"tokens":[1,2,4,5,6,8,10,12,15,16,18,20,24,25,30,32,35,40,45,48,50,55,56,60,64,65,70,72,75,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,7680,7700,7705,7710,7720,7725,7730,7735,8192],"dtype":"bf16","eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":false,"mode":"quantized","world":8,"hidden":7168,"tokens":[1,2,4,6,8,12,16,18,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,8192],"dtype":"bf16","eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":true,"mode":"exact","world":2,"hidden":3584,"tokens":[1,32,8192],"dtype":"bf16","eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_rms_norm","residual":true,"mode":"exact","world":2,"hidden":7168,"tokens":[1,16,4096],"dtype":"bf16","eps":1e-05},
@@ -48,7 +48,7 @@
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","mode":"quantized","world":4,"hidden":3584,"tokens":[1,128,512],"dtype":"bf16","total_blocks":10,"num_blocks":4,"write_index":-1,"eps":1e-05,"output_eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","mode":"quantized","world":4,"hidden":7168,"tokens":[1,128,256],"dtype":"bf16","total_blocks":10,"num_blocks":4,"write_index":-1,"eps":1e-05,"output_eps":1e-05},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","mode":"quantized","world":8,"hidden":3584,"tokens":[1,2,4,6,8,12,16,18,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,8192],"dtype":"bf16","total_blocks":10,"num_blocks":4,"write_index":-1,"eps":1e-05,"output_eps":1e-05},
-   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","mode":"quantized","world":8,"hidden":7168,"tokens":[1,2,4,5,6,8,10,12,15,16,18,20,24,25,30,32,35,40,45,48,50,55,56,60,64,65,70,72,75,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,8192],"dtype":"bf16","total_blocks":10,"num_blocks":4,"write_index":-1,"eps":1e-05,"output_eps":1e-05}
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","mode":"quantized","world":8,"hidden":7168,"tokens":[1,2,4,5,6,8,10,12,15,16,18,20,24,25,30,32,35,40,45,48,50,55,56,60,64,65,70,72,75,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,256,512,1024,2048,4096,7680,7725,8192],"dtype":"bf16","total_blocks":10,"num_blocks":4,"write_index":-1,"eps":1e-05,"output_eps":1e-05}
   ],
   "configs": [
    {"op":"hip_custom_communicator.all_reduce","kernel":"all_reduce","protocol":"simple_push","algorithm":"one_shot","quantization":"exact","bytes_per_thread":8,"threads_per_block":128,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":16},
@@ -522,7 +522,11 @@
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":65},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":70},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":75},
-   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":80}
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"lamport","algorithm":"two_shot","quantization":"exact","bytes_per_thread":32,"attn_res_blocks_per_step":4,"waves_per_eu":1,"blocks_per_grid":80},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"simple_push","algorithm":"two_shot","quantization":"int4","bytes_per_thread":2,"threads_per_block":512,"attn_res_blocks_per_step":4,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":256},
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"simple_push","algorithm":"two_shot","quantization":"int4","bytes_per_thread":4,"threads_per_block":512,"attn_res_blocks_per_step":4,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":256},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"simple_push","algorithm":"two_shot","quantization":"int4","bytes_per_thread":32,"threads_per_block":256,"chunk_size":262144,"waves_per_eu":1,"blocks_per_grid":1024},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"simple_push","algorithm":"two_shot","quantization":"int4","bytes_per_thread":32,"threads_per_block":256,"chunk_size":262144,"waves_per_eu":2,"blocks_per_grid":1024}
   ],
   "picks": [
    {"input":0,"configs":[32,33]},
@@ -547,7 +551,7 @@
    {"input":19,"configs":[11,195,234]},
    {"input":20,"configs":[10,194,235]},
    {"input":21,"configs":[11,195,235]},
-   {"input":22,"configs":[10,62,63,451,63,64,445,64,445,196,196,446,197,447,445,194,448,449,450,199,452,453,17,454,200,455,456,201,457,458,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,68,236,237,237,237,237]},
+   {"input":22,"configs":[10,62,63,451,63,64,445,64,445,196,196,446,197,447,445,194,448,449,450,199,452,453,17,454,200,455,456,201,457,458,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,68,236,237,237,237,474,474,475,474,475,475,474,475,237]},
    {"input":23,"configs":[218,219,220,220,221,221,195,195,222,223,224,225,226,227,228,229,230,231,205,232,207,233,271,210,272,212,273,274,274,238,273,273,237,237,237,237,237]},
    {"input":24,"configs":[10,194,59]},
    {"input":25,"configs":[11,195,61]},
@@ -572,7 +576,7 @@
    {"input":44,"configs":[241,112,265]},
    {"input":45,"configs":[242,114,265]},
    {"input":46,"configs":[14,115,116,116,117,117,243,243,244,245,137,246,247,248,249,250,251,165,141,166,167,112,268,143,269,144,269,146,268,269,268,269,266,267,267,267,267]},
-   {"input":47,"configs":[242,252,253,459,253,254,459,254,459,255,255,460,256,459,461,257,462,463,464,259,465,466,260,467,261,468,469,262,470,471,156,169,170,171,157,114,269,159,268,160,269,162,269,269,270,269,267,267,267,267,267]}
+   {"input":47,"configs":[242,252,253,459,253,254,459,254,459,255,255,460,256,459,461,257,462,463,464,259,465,466,260,467,261,468,469,262,470,471,156,169,170,171,157,114,269,159,268,160,269,162,269,269,270,269,267,267,267,267,472,473,267]}
   ]
  }
 }
