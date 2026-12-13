@@ -52,7 +52,6 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
   constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
   // A step's rows: as many as a chunk of the inbox holds (REGIONS).
   const int chunk_size_m = buffers.inbox.size_m;
@@ -129,7 +128,6 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
   constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
   // A step's rows: as many as a chunk of the inbox holds (REGIONS).
   const int chunk_size_m = buffers.inbox.size_m;
@@ -202,7 +200,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           ? traits<DTYPE, kPackBytes>::N
           : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
                 static_cast<int>(sizeof(DTYPE));
-  constexpr int kUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
   constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
