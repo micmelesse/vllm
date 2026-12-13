@@ -62,20 +62,27 @@ DINLINE float wave_sum(float value) {
 // more spans than one, so the second pass reads each span again; else what the
 // first pass read is still held.
 template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
-          int TILE_N, int BLOCK_X, int WAVE_SIZE, int PACK_BYTES>
+          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
                           int64_t output_stride_m, int size_n,
                           const DTYPE* residual_ptr, int64_t residual_stride_m,
                           const WEIGHT_DTYPE* weight_ptr,
                           DTYPE* residual_output_ptr,
                           int64_t residual_output_stride_m, float eps) {
+  // The block's threads counted flat, row after row of threads: a Simple
+  // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
+  // rows_per_block rows.
+  constexpr int kThreads = BLOCK_X * BLOCK_Y;
+  const int thread =
+      static_cast<int>(threadIdx.x) +
+      (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int K = (TILE_N + P * BLOCK_X - 1) / (P * BLOCK_X);
-  constexpr int kSpan = K * P * BLOCK_X;
-  constexpr int kSumWaves = (BLOCK_X + WAVE_SIZE - 1) / WAVE_SIZE;
+  constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
+  constexpr int kSpan = K * P * kThreads;
+  constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
   __shared__ float partial[kSumWaves];
-  const int lane = static_cast<int>(threadIdx.x) % BLOCK_X;
+  const int lane = thread;
   const int spans_end = CHUNKED ? size_n : 1;
   // The rows' sums were stored by the block's threads: the stores have
   // landed, and every thread sees them.
@@ -94,7 +101,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
         const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * BLOCK_X;
+          const int n = c / P + lane + k * kThreads;
           const int pack = n < size_n / P ? n : size_n / P - 1;
           int64_t at = int64_t{row} * (output_stride_m / P) + pack;
           asm volatile("" : "+v"(at));
@@ -117,7 +124,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
           const Pack* const from = reinterpret_cast<const Pack*>(residual_ptr);
 #pragma unroll
           for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * BLOCK_X;
+            const int n = c / P + lane + k * kThreads;
             const int pack = n < size_n / P ? n : size_n / P - 1;
             int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
             asm volatile("" : "+v"(at));
@@ -144,7 +151,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
           squares = fmaf(v, v, squares);
         }
         // A pack past the row is selected out of the sum.
-        const int pack = c / P + lane + k * BLOCK_X;
+        const int pack = c / P + lane + k * kThreads;
         total += pack < size_n / P ? squares : 0.0f;
       }
     }
@@ -153,7 +160,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // lane holds it), then across the waves through the block's shared
     // memory.
     total = wave_sum(total);
-    if (threadIdx.x % WAVE_SIZE == 0) partial[threadIdx.x / WAVE_SIZE] = total;
+    if (thread % WAVE_SIZE == 0) partial[thread / WAVE_SIZE] = total;
     __syncthreads();
     total = partial[0];
 #pragma unroll
@@ -173,7 +180,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
           const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
 #pragma unroll
           for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * BLOCK_X;
+            const int n = c / P + lane + k * kThreads;
             const int pack = n < size_n / P ? n : size_n / P - 1;
             int64_t at = int64_t{row} * (output_stride_m / P) + pack;
             asm volatile("" : "+v"(at));
@@ -197,7 +204,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
                 reinterpret_cast<const Pack*>(residual_ptr);
 #pragma unroll
             for (int k = 0; k < K; ++k) {
-              const int n = c / P + lane + k * BLOCK_X;
+              const int n = c / P + lane + k * kThreads;
               const int pack = n < size_n / P ? n : size_n / P - 1;
               int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
               asm volatile("" : "+v"(at));
@@ -222,7 +229,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
         const Pack* const from = reinterpret_cast<const Pack*>(weight_ptr);
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * BLOCK_X;
+          const int n = c / P + lane + k * kThreads;
           const int pack = n < size_n / P ? n : size_n / P - 1;
           int64_t at = pack;
           asm volatile("" : "+v"(at));
@@ -261,7 +268,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
                                int64_t{row} * (residual_output_stride_m / P);
 #pragma unroll
           for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * BLOCK_X;
+            const int n = c / P + lane + k * kThreads;
             if (n >= size_n / P) continue;
             uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
             asm volatile("" : "+v"(byte));
@@ -286,7 +293,7 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
                              int64_t{row} * (output_stride_m / P);
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * BLOCK_X;
+          const int n = c / P + lane + k * kThreads;
           if (n >= size_n / P) continue;
           uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
           asm volatile("" : "+v"(byte));

@@ -68,11 +68,11 @@ typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
 typedef __attribute__((address_space(1))) uint32_t global_u32;
 typedef __attribute__((address_space(1))) __fp16 global_f16;
 
-// How a receiver knows a peer's data has arrived. ll: a flag in every line,
-// half the line payload. lamport: the data, its sentinel gone. simple_push:
-// the data in the receiver's inbox, then a counter (COUNTERS). simple_pull:
-// the data in the sender's own inbox, then a counter; the receiver loads it.
-enum class Protocol { ll, lamport, simple_push, simple_pull };
+// THE PROTOCOLS, how a receiver knows a peer's data has arrived, each its own
+// buffers, leaves and kernels. ll: a flag in every line, half the line
+// payload. lamport: the data, its sentinel gone. simple_push: the data in the
+// receiver's inbox, then a counter (COUNTERS). simple_pull: the data in the
+// sender's own inbox, then a counter; the receiver loads it.
 
 // COUNTERS: a Simple protocol's head and tail, a pair a block and peer, in
 // each rank's buffer of that protocol after its inbox, polled where they live.
@@ -83,13 +83,14 @@ enum class Protocol { ll, lamport, simple_push, simple_pull };
 enum class Counter : int { tail, head };
 
 // A POINTER TABLE READ ON THE DEVICE: a rank's pointer an entry, in constant
-// memory (address space 4). A launch's tables are ProtocolBuffers' *_ptr_array;
+// memory (address space 4). A launch's tables are its buffers' *_ptr_array;
 // a leaf reads an entry as ((InboxTable)inbox_ptr_array)[rank].
 typedef char* InboxPtr;
-typedef const void* InputsPtr;
+typedef const void* ZeroCopyInputPtr;
 typedef uint32_t* CountersPtr;
 typedef const __attribute__((address_space(4))) InboxPtr* InboxTable;
-typedef const __attribute__((address_space(4))) InputsPtr* InputsTable;
+typedef const __attribute__((address_space(4)))
+ZeroCopyInputPtr* ZeroCopyInputsTable;
 typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
 
 // REGIONS, a Simple inbox's layout, fixed at open: [block][bank][slot][chunk],
@@ -100,12 +101,15 @@ typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
 // only its rows out within a region (a chunk a slot, rows of row_elems; an INT4
 // payload's values for every slot, then their scales).
 
-// A LAUNCH'S PROTOCOL BUFFERS: the memory its protocol works in. A sum
-// (ProtocolBuffers): a case a protocol, each its own struct holding every
-// buffer its leaves read and no other; no case knows another. A buffer is its
-// address with its own strides and sizes (every rank's: ptr_array). The host
-// lays the launch's case out and passes the sum as one kernel argument; an op
-// hands it to the primitives, whose dispatch gives each leaf its own case.
+// A LAUNCH'S PROTOCOL BUFFERS: the memory its protocol works in, a struct a
+// protocol, each holding every buffer its leaves read and no other; no
+// protocol's knows another's. A buffer is its address with its own strides and
+// sizes (every rank's: ptr_array). The host lays the launch's out and passes it
+// as one argument to its protocol's kernel, which hands it to its leaves.
+
+// The most ranks a launch has: what a buffer that holds a value a rank is
+// sized for.
+inline constexpr int kMaxWorld = 8;
 
 // LL's: this rank (its slot in every inbox), every rank's inbox and its lines'
 // layout (fixed: a row a block, a bank a step), the block's steps (STEPS), and
@@ -132,13 +136,18 @@ struct LlBuffers {
 };
 
 // Lamport's: this rank, every rank's inbox and its rows' layout (fixed: a row
-// a block, a bank a step, armed with the sentinel), the block's steps (STEPS),
-// and the status record and wait limit a recv polls by.
+// a block, a bank a step, armed with the sentinel) and the block's steps
+// (STEPS). The leaves only read it: the step a launch's leaves hand each
+// other is the op's. A recv's poll has no limit, so there is no status
+// record and no wait limit here.
 struct LamportBuffers {
   int rank;
   struct {
-    char* const* ptr_array;
-    int ptr_array_size;
+    // Every rank's inbox, by value: a leaf that read an address from the
+    // table in memory waited 770 to 1,530 cycles for it before its first
+    // store. `own` is this rank's.
+    char* ptrs[kMaxWorld];
+    char* own;
     int64_t stride_slot, stride_m, stride_n;
     int size_slot, size_m, size_n;
   } inbox;
@@ -147,12 +156,6 @@ struct LamportBuffers {
     int64_t stride_block, stride_wave;
     int size_block, size_wave;
   } steps;
-  struct {
-    uint32_t* ptr;
-    int64_t stride_field;
-    int size_field;
-  } status;
-  uint64_t timeout_ticks;
 };
 
 // simple_push's: this rank, every rank's inbox with its regions (REGIONS:
@@ -222,23 +225,13 @@ struct SimplePullBuffers {
   uint32_t step;
 };
 
-struct ProtocolBuffers {
-  Protocol protocol;
-  union {
-    LlBuffers ll;
-    LamportBuffers lamport;
-    SimplePushBuffers simple_push;
-    SimplePullBuffers simple_pull;
-  };
-};
-
-// A ZERO_COPY LAUNCH'S REGISTERED INPUT, a choice of the launch and not of
-// its protocol: every rank's address of the launch's input (its slot of the
-// input tables, filled after the capture, before any replay) and the input's
-// layout, in elements, every rank's the same; a recv reads a peer's tile
-// there. A launch that copies its parts has none: the buffer is empty (size 0)
-// and no kernel of it reads it.
-struct InputsBuffer {
+// A ZERO_COPY LAUNCH'S INPUTS, a choice of the launch and not of its
+// protocol: not this rank's input tensor but every rank's address of its input
+// (the launch's slot of the zero-copy input tables, filled after the capture,
+// before any replay) and the input's layout, in elements, every rank's the
+// same; a recv reads a peer's tile there, not from an inbox. A launch that
+// copies its parts has none (size 0), and no kernel of it reads it.
+struct ZeroCopyInputs {
   const void* const* ptr_array;
   int ptr_array_size;
   int64_t stride_m, stride_n;

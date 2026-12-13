@@ -1,7 +1,7 @@
 #pragma once
 
 // Gives back the input table slots of a captured graph that is gone
-// (InputTables).
+// (ZeroCopyInputTables).
 
 #include "../ops.h"
 #include "types.cuh"
@@ -17,7 +17,7 @@ using namespace types;
 ErrorCode release_graph(int64_t state, int64_t graph) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
-  InputTables& tables = s.input_tables;
+  ZeroCopyInputTables& tables = s.zero_copy_input_tables;
   const auto it = tables.graphs.find(graph);
   if (it == tables.graphs.end())
     return common::error_code(Error::graph_unknown);

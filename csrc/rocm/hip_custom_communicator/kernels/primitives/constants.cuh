@@ -10,6 +10,11 @@
 
 namespace hip_custom_communicator::kernels::primitives::constants {
 
+// A wave's threads (gfx9: every kernel is built for 64-lane waves), and the
+// widest access a thread makes, a pack's bytes.
+constexpr int kWaveSize = 64;
+constexpr int kPackBytes = 16;
+
 // Lamport's sentinel: an inbox position holds it until its data arrives. It is
 // a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so
 // data never carries it.
@@ -25,7 +30,7 @@ constexpr uint16_t kLamportEmpty = 0xffff;
 // and writes it back, and wave 0 writes the same step to the slots of the
 // waves the launch's block does not have, so every slot of a block holds the
 // block's step when a launch ends, whatever the next launch's block size. The
-// Simple protocols' step is a phase's, held in a register (ProtocolBuffers'
+// Simple protocols' step is a phase's, held in a register (its buffers'
 // step): each wave reads its slot at the launch's first primitive,
 // and each wait advances the register and has wave 0 write the block's step
 // to all of the block's slots, a lane a slot (one writer, so no older step
@@ -43,6 +48,8 @@ constexpr int kLlBanks = 2;
 constexpr int kLamportBanks = 3;
 constexpr int kSimpleBanks = 2;
 constexpr uint32_t kLastStep = 0xfffffffeu;
+// No step: a launch's Lamport leaves have not read the block's yet.
+constexpr uint32_t kStepNotRead = 0xffffffffu;
 
 #ifndef HIP_CUSTOM_COMMUNICATOR_DEBUG
   #define HIP_CUSTOM_COMMUNICATOR_DEBUG 0
@@ -77,13 +84,12 @@ constexpr int kStatusFields =
 template <typename U>
 constexpr bool kBf16 = sizeof(U) == 2 && std::numeric_limits<U>::digits == 8;
 
-// The elements a thread packs per access in the one-shot's tile. An LL line is
-// half data, so exact LL packs no wider than a line's payload; Lamport's is all
-// data.
-template <types::Protocol PROTOCOL, bool QUANTIZE_INT4, typename DTYPE,
-          int PACK_BYTES>
-constexpr int kTilePackElems =
-    QUANTIZE_INT4 || PROTOCOL != types::Protocol::ll
+// The elements an LL thread packs per access in the one-shot's tile. An LL
+// line is half data, so exact LL packs no wider than a line's payload; an INT4
+// payload packs whole packs.
+template <bool QUANTIZE_INT4, typename DTYPE, int PACK_BYTES>
+constexpr int kLlPackElems =
+    QUANTIZE_INT4
         ? types::traits<DTYPE, PACK_BYTES>::N
         : (PACK_BYTES < kLinePayloadBytes ? PACK_BYTES : kLinePayloadBytes) /
               static_cast<int>(sizeof(DTYPE));

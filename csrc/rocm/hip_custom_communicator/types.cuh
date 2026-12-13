@@ -55,7 +55,7 @@ enum class Error : int {
   block_too_large = 21,
   lds_too_large = 22,
   scratch_too_large = 23,
-  unfenced_too_small = 24,
+  inbox_too_small = 24,
   pack_out_of_range = 25,
   hip_failed = 26,
   not_on_device = 27,
@@ -78,40 +78,222 @@ enum class Error : int {
   block_rows_do_not_divide_world = 44,
 };
 
-template <typename ALGORITHM>
-struct Instance {
-  ALGORITHM algorithm;
-  Protocol protocol;
-  int block_x, block_y, block_z, waves_per_eu, tile_m, tile_n, tile_k;
+// The all-reduce with AttnRes and RMSNorm's instances, a struct a protocol:
+// its knobs, and what its host picks an instance by (builds.py writes a table
+// of each).
+
+// The all-reduce with AttnRes and RMSNorm on simple_push. Its weights are the
+// input's dtype. An exact two-shot has a zero-copy twin (ZERO_COPY), picked
+// for a captured launch.
+struct AllReduceAddAttnResRmsNormSimplePushInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int pack_bytes;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
+      waves_per_eu;
   int world, wave_size;
-  at::ScalarType dtype, weight_dtype;
-  bool contiguous, chunked, tail, quantize_int4, residual;
-  // Reads its peers' registered inputs where they are (ZERO_COPY): a twin of
-  // an exact two-shot (the plain one's simple_pull, a fused one's first
-  // shot), picked for a captured launch, not tuned.
-  bool zero_copy;
+  at::ScalarType dtype;
+  bool chunked, tail, zero_copy;
   void* kernel;
 };
 
+// The all-reduce with AttnRes and RMSNorm on simple_pull. Its weights are the
+// input's dtype. An exact two-shot has a zero-copy twin (ZERO_COPY), picked
+// for a captured launch.
+struct AllReduceAddAttnResRmsNormSimplePullInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
+      waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked, tail, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with AttnRes and RMSNorm on Lamport: a wave a peer, exact.
+struct AllReduceAddAttnResRmsNormLamportInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked;
+  void* kernel;
+};
+
+// The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
+struct AllReduceAddAttnResRmsNormLlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block,
+      attn_res_blocks_per_step, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool chunked;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm's instances, a struct a protocol: its knobs,
+// and what its host picks an instance by (builds.py writes a table of each).
+
+// The all-reduce with RMSNorm on simple_push. An exact two-shot has a
+// zero-copy twin (ZERO_COPY), picked for a captured launch.
+struct AllReduceAddRmsNormSimplePushInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, tail, residual, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on simple_pull. An exact two-shot has a
+// zero-copy twin (ZERO_COPY), picked for a captured launch.
+struct AllReduceAddRmsNormSimplePullInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, tail, residual, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on Lamport: a wave a peer, exact.
+struct AllReduceAddRmsNormLamportInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, residual;
+  void* kernel;
+};
+
+// The all-reduce with RMSNorm on LL: its one-shot, exact.
+struct AllReduceAddRmsNormLlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype, weight_dtype;
+  bool chunked, residual;
+  void* kernel;
+};
+
+// The all-reduce's instances, a struct a protocol: its knobs, and what its
+// host picks an instance by (builds.py writes a table of each).
+
+// The all-reduce on simple_push.
+struct AllReduceSimplePushInstance {
+  kernels::all_reduce::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool contiguous, tail;
+  void* kernel;
+};
+
+// The all-reduce on simple_pull: simple_push's, and an exact two-shot's
+// ZERO_COPY twin, picked for a captured launch, not tuned.
+struct AllReduceSimplePullInstance {
+  kernels::all_reduce::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  bool contiguous, tail, zero_copy;
+  void* kernel;
+};
+
+// The all-reduce on LL: the one-shot.
+struct AllReduceLlInstance {
+  Quantization quantization;
+  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  void* kernel;
+};
+
+// The all-reduce on Lamport.
+struct AllReduceLamportInstance {
+  kernels::all_reduce::Algorithm algorithm;
+  Quantization quantization;
+  int bytes_per_thread, waves_per_eu;
+  int world, wave_size;
+  at::ScalarType dtype;
+  void* kernel;
+};
+
+// The kernels' types, a type an (op, protocol): a kernel takes its tensors,
+// its protocol's buffers and what else its protocol reads. An instance's row
+// (builds.py) is cast to its kernel's type, so a kernel whose arguments differ
+// from it does not compile.
+template <typename T>
+using AllReduceSimplePushKernel = void (*)(const T*, int64_t, int64_t, int, int,
+                                           T*, int64_t, int64_t, int, int,
+                                           SimplePushBuffers, ZeroCopyInputs);
+template <typename T>
+using AllReduceSimplePullKernel = void (*)(const T*, int64_t, int64_t, int, int,
+                                           T*, int64_t, int64_t, int, int,
+                                           SimplePullBuffers, ZeroCopyInputs);
+template <typename T>
+using AllReduceLlKernel = void (*)(const T*, int64_t, int64_t, int, int, T*,
+                                   int64_t, int64_t, int, int, LlBuffers);
+template <typename T>
+using AllReduceLamportKernel = void (*)(const T*, int64_t, int64_t, int, int,
+                                        T*, int64_t, int64_t, int, int,
+                                        LamportBuffers);
 template <typename T, typename W>
-using AllReduceKernel =
-    decltype(&kernels::all_reduce::all_reduce<
-             kernels::all_reduce::Algorithm{}, Protocol{}, false, T, 2, 1, 1,
-             64, 1, 64, 16, 1, false, false, false>);
+using AllReduceAddRmsNormSimplePushKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const W*, int64_t, int, T*, int64_t, int64_t, int, int, T*, int64_t,
+    int64_t, int, int, SimplePushBuffers, ZeroCopyInputs, float);
 template <typename T, typename W>
-using AllReduceAddRmsNormKernel =
-    decltype(&kernels::all_reduce_add_rms_norm::all_reduce_add_rms_norm<
-             kernels::all_reduce_add_rms_norm::Algorithm{}, Protocol{}, false,
-             false, T, W, 2, 1, 1, 64, 1, 64, 16, 1, false, false, false>);
+using AllReduceAddRmsNormSimplePullKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const W*, int64_t, int, T*, int64_t, int64_t, int, int, T*, int64_t,
+    int64_t, int, int, SimplePullBuffers, ZeroCopyInputs, float);
 template <typename T, typename W>
-using AllReduceAddAttnResRmsNormKernel =
-    decltype(&kernels::all_reduce_add_attn_res_rms_norm::
-                 all_reduce_add_attn_res_rms_norm<
-                     kernels::all_reduce_add_attn_res_rms_norm::Algorithm{},
-                     Protocol{}, false, T, 2, 1, 1, 1, 64, 1, 64, 16, 1, false,
-                     false, false>);
+using AllReduceAddRmsNormLlKernel = void (*)(const T*, int64_t, int64_t, int,
+                                             int, const T*, int64_t, int64_t,
+                                             int, int, const W*, int64_t, int,
+                                             T*, int64_t, int64_t, int, int, T*,
+                                             int64_t, int64_t, int, int,
+                                             LlBuffers, float);
+template <typename T, typename W>
+using AllReduceAddRmsNormLamportKernel =
+    void (*)(const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t,
+             int, int, const W*, int64_t, int, T*, int64_t, int64_t, int, int,
+             T*, int64_t, int64_t, int, int, LamportBuffers, float);
+template <typename T>
+using AllReduceAddAttnResRmsNormSimplePushKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const T*, int64_t, int64_t, int64_t, int, int, int, const T*, int64_t, int,
+    const T*, int64_t, int, const T*, int64_t, int, T*, int64_t, int64_t, int,
+    int, T*, int64_t, int64_t, int, int, T*, int64_t, int64_t, int, int,
+    SimplePushBuffers, ZeroCopyInputs, int, float, float);
+template <typename T>
+using AllReduceAddAttnResRmsNormSimplePullKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const T*, int64_t, int64_t, int64_t, int, int, int, const T*, int64_t, int,
+    const T*, int64_t, int, const T*, int64_t, int, T*, int64_t, int64_t, int,
+    int, T*, int64_t, int64_t, int, int, T*, int64_t, int64_t, int, int,
+    SimplePullBuffers, ZeroCopyInputs, int, float, float);
+template <typename T>
+using AllReduceAddAttnResRmsNormLlKernel =
+    void (*)(const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t,
+             int, int, const T*, int64_t, int64_t, int64_t, int, int, int,
+             const T*, int64_t, int, const T*, int64_t, int, const T*, int64_t,
+             int, T*, int64_t, int64_t, int, int, T*, int64_t, int64_t, int,
+             int, T*, int64_t, int64_t, int, int, LlBuffers, int, float, float);
+template <typename T>
+using AllReduceAddAttnResRmsNormLamportKernel = void (*)(
+    const T*, int64_t, int64_t, int, int, const T*, int64_t, int64_t, int, int,
+    const T*, int64_t, int64_t, int64_t, int, int, int, const T*, int64_t, int,
+    const T*, int64_t, int, const T*, int64_t, int, T*, int64_t, int64_t, int,
+    int, T*, int64_t, int64_t, int, int, T*, int64_t, int64_t, int, int,
+    LamportBuffers, int, float, float);
 
 // The captured inputs' tables (register_graph): a slot a captured zero-copy
 // launch, every rank's address of that launch's input, which the kernel reads
@@ -119,7 +301,7 @@ using AllReduceAddAttnResRmsNormKernel =
 // rank when it is captured, its peers' only after the capture ends: one
 // exchange of every pending input's IPC handle and offset then fills the
 // slots, before any replay.
-struct InputTables {
+struct ZeroCopyInputTables {
   // `slots` slots of world pointers, fixed at open (its input_table_slots): a
   // slot's address is baked into the graph that captured it, and torch captures
   // in global mode, where nothing may be allocated, so the slab cannot grow
@@ -150,37 +332,65 @@ struct InputTables {
   std::map<std::vector<char>, char*> opened;
 };
 
+// THE SYMMETRIC MEMORY, a struct a protocol: every protocol's buffer is
+// opened at once, each rank's exchanged with every other's, and a protocol
+// touches no other protocol's buffer or steps, so any order of calls across
+// protocols is safe. Each holds its sizes, its buffer, its peers' addresses
+// as its kernels read them, and its own steps (STEPS,
+// kernels/primitives/types.cuh: [block][wave], `blocks` blocks of kStepWaves
+// waves).
+
+// LL's: fixed lines, a row a block in each of kLlBanks banks, slot_bytes of
+// data a row (a line is half data, so the buffer is twice that).
+struct LlMemory {
+  int64_t blocks = 0, slot_bytes = 0, bytes = 0;
+  char* buffer = nullptr;
+  // Every rank's buffer, on the device.
+  char* const* ptr_array = nullptr;
+  uint32_t* steps = nullptr;
+};
+
+// Lamport's: LL's rows but all data, kLamportBanks banks of `blocks` rows;
+// its every position is the sentinel until its data arrives.
+struct LamportMemory {
+  int64_t blocks = 0, slot_bytes = 0, bytes = 0;
+  char* buffer = nullptr;
+  // Every rank's buffer, on the host: a launch's buffers carry the addresses
+  // by value (LamportBuffers).
+  char* inboxes[kernels::primitives::types::kMaxWorld] = {};
+  uint32_t* steps = nullptr;
+};
+
+// simple_push's: its inbox (REGIONS, kernels/primitives/types.cuh: a block's
+// own region for `blocks` blocks, chunk_bytes a writer in each bank;
+// inbox_bytes) then its counters (COUNTERS: [tail, head][block][peer];
+// counters_bytes), in one buffer.
+struct SimplePushMemory {
+  int64_t blocks = 0, chunk_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
+  char* buffer = nullptr;
+  // Every rank's inbox and every rank's counters, on the device.
+  char* const* inbox_ptr_array = nullptr;
+  uint32_t* const* counters_ptr_array = nullptr;
+  uint32_t* steps = nullptr;
+};
+
+// simple_pull's: simple_push's layout, its own buffer.
+struct SimplePullMemory {
+  int64_t blocks = 0, chunk_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
+  char* buffer = nullptr;
+  char* const* inbox_ptr_array = nullptr;
+  uint32_t* const* counters_ptr_array = nullptr;
+  uint32_t* steps = nullptr;
+};
+
 struct SymmetricMemory {
-  int64_t max_blocks = 0, unfenced_blocks = 0, unfenced_slot_bytes = 0,
-          lamport_blocks = 0;
-  // A Simple inbox's regions (REGIONS, kernels/primitives/types.cuh): a block's
-  // own for simple_blocks blocks, chunk_bytes a writer in each bank.
-  int64_t simple_blocks = 0, chunk_bytes = 0;
-
-  int64_t unfenced_bytes = 0, lamport_bytes = 0, inbox_bytes = 0,
-          counters_bytes = 0;
-
-  char* unfenced = nullptr;
-  // Lamport's inbox, LL's rows but lamport_blocks of them a bank, all data;
-  // its every position is the sentinel until its data arrives.
-  char* lamport = nullptr;
-  // simple_push's buffer and simple_pull's, one each: its inbox (REGIONS,
-  // inbox_bytes) then its counters (COUNTERS,
-  // kernels/primitives/types.cuh; [tail, head][block][peer], counters_bytes).
-  // A protocol owns its buffer and its steps and touches no other
-  // protocol's, so any order of calls across protocols is safe.
-  char* simple_push = nullptr;
-  char* simple_pull = nullptr;
-
-  // Each rank's simple_push counters and its simple_pull counters, in its
-  // buffer of that protocol.
-  uint32_t* const* simple_push_counters_ptr_array = nullptr;
-  uint32_t* const* simple_pull_counters_ptr_array = nullptr;
-  char* const* unfenced_ptr_array = nullptr;
-  char* const* lamport_ptr_array = nullptr;
-  char* const* simple_push_inbox_ptr_array = nullptr;
-  char* const* simple_pull_inbox_ptr_array = nullptr;
-
+  // The most blocks a launch has: the device's resident waves.
+  int64_t max_blocks = 0;
+  LlMemory ll;
+  LamportMemory lamport;
+  SimplePushMemory simple_push;
+  SimplePullMemory simple_pull;
+  // The peers' buffers this rank opened, closed by close.
   std::vector<char*> peers;
 };
 
@@ -203,13 +413,8 @@ struct CommsState {
   DeviceProperties device;
   SymmetricMemory symmetric;
 
-  // The protocols' steps (STEPS, kernels/primitives/types.cuh): a region a
-  // protocol, at its Protocol value (LL, Lamport, simple_push, simple_pull),
-  // step_blocks blocks of kStepWaves waves each.
-  uint32_t* steps = nullptr;
-  int64_t step_blocks = 0;
   uint32_t* status_device = nullptr;
-  InputTables input_tables;
+  ZeroCopyInputTables zero_copy_input_tables;
 };
 
 using OpenWire = std::tuple<std::optional<int64_t>, int64_t, std::string>;
