@@ -113,6 +113,8 @@ _INT4_SCALE_BYTES = 2
 # lines of kLinePayloadBytes; an INT4 group takes kInt4GroupPacks lines
 # (kernels/primitives/constants.cuh).
 _LL_ROW_BYTES = 2048
+# A wave: the gfx9 wave the builds compile for (builds.py's WAVE_SIZE).
+_WAVE_SIZE = 64
 _LINE_PAYLOAD_BYTES = 8
 _INT4_GROUP_LINES = 4
 
@@ -125,15 +127,18 @@ def _ll_groups_fit(
     int4: bool,
 ) -> bool:
     """LL's groups at `world`: peers_per_group divides the world, its
-    world / peers_per_group groups divide the block's threads, and a group's
-    pass fits an LL row (the host's layout_ll_buffers, common.h; 2-byte
-    elements)."""
+    world / peers_per_group groups divide the block's threads into whole
+    waves, and a group's pass fits an LL row (the host's layout_ll_buffers,
+    common.h; 2-byte elements)."""
     if world % peers_per_group:
         return False
     groups_per_block = world // peers_per_group
     if threads_per_block % groups_per_block:
         return False
-    elems_per_group = threads_per_block // groups_per_block * bytes_per_thread // 2
+    threads_per_group = threads_per_block // groups_per_block
+    if threads_per_group % _WAVE_SIZE:
+        return False
+    elems_per_group = threads_per_group * bytes_per_thread // 2
     lines = (
         -(-elems_per_group // _INT4_GROUP) * _INT4_GROUP_LINES
         if int4
