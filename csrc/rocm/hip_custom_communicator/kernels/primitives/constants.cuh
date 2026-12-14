@@ -14,6 +14,8 @@ namespace hip_custom_communicator::kernels::primitives::constants {
 // widest access a thread makes, a pack's bytes.
 constexpr int kWaveSize = 64;
 constexpr int kPackBytes = 16;
+// A CU's SIMDs: a block of more waves than these shares a SIMD's registers.
+constexpr int kSimdsPerCu = 4;
 
 // Lamport's sentinel: an inbox position holds it until its data arrives. It is
 // a NaN in bf16 and fp16, and a sent 0xffff becomes 0x7fff, also a NaN, so

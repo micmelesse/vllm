@@ -400,7 +400,7 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 // rank's slot, in the next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          bool QUANTIZE_INT4>
+          bool QUANTIZE_INT4, bool PIPELINE = true>
 DINLINE void simple_push(int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers,
                          const ZeroCopyInputs& zero_copy_inputs,
@@ -563,17 +563,15 @@ DINLINE void simple_push(int size_m, int size_n,
     // no shared memory is needed and a sum is quantized once.
     const int q = tid / kLanes;
     const int in_phase = passes_per_part;
-    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
-      const int k = k0 + q, pass = k;
-      if (k >= in_phase) continue;
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh), a lane group's passes: load_pass issues
+    // pass k's loads; got holds the pass's units, next_got the next pass's.
+    using Units = uint32_t[kGroups][WORLD][kUnitWords<QUANTIZE_INT4>];
+    const auto load_pass = [&](int k, Units& got) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       const int read_me = max(end_me - lo, kInt4Group);
-      uint32_t got[kGroups][WORLD][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
 #pragma unroll
@@ -605,6 +603,20 @@ DINLINE void simple_push(int size_m, int size_n,
               last_word + 1);
         }
       }
+    };
+    Units got;
+    if (PIPELINE && in_phase > 0) load_pass(min(q, in_phase - 1), got);
+    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
+      const int k = k0 + q, pass = k;
+      if (k >= in_phase) continue;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_me = min(share_me, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, got);
+      Units next_got;
+      if constexpr (PIPELINE)
+        load_pass(k + WORLD < in_phase ? k + WORLD : k, next_got);
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -647,18 +659,19 @@ DINLINE void simple_push(int size_m, int size_n,
           }
         }
       }
+      if constexpr (PIPELINE) __builtin_memcpy(got, next_got, sizeof(got));
     }
   } else {
-    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh): load_pass issues pass k's loads; got holds
+    // the pass's units, next_got the next pass's.
+    constexpr int kUnits = QUANTIZE_INT4 ? kGroups : kPacks;
+    using Units = uint32_t[kUnits][kUnitWords<QUANTIZE_INT4>];
+    const auto load_pass = [&](int k, Units& got) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {
-        // Writer w's part, every lane group's summed (reduce), quantized again.
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
-        uint32_t got[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           {
@@ -689,6 +702,77 @@ DINLINE void simple_push(int size_m, int size_n,
                 last_word + 1);
           }
         }
+      } else {
+        // A recv reads at least a pack, past the end when the share is empty
+        // here: those values go nowhere.
+        const int read_me = max(end_me - lo, kPackElems);
+        if constexpr (ZERO_COPY) {
+          // A pack past the tile or the input reads the last pack of both,
+          // which is the input's: those values go nowhere. Counted from `place`
+          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
+          const int64_t place =
+              int64_t{offset} + int64_t{self} * elems_per_part + lo;
+          const int64_t left =
+              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
+              place;
+          const int last =
+              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
+                               kPackElems) -
+              1;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = source + e;
+            } else {
+              const int64_t row =
+                  e < (int64_t{1} << 31)
+                      ? int64_t{static_cast<uint32_t>(e) /
+                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
+                      : e / zero_copy_inputs.size_n;
+              at = source + row * zero_copy_inputs.stride_m +
+                   (e - row * zero_copy_inputs.size_n) *
+                       zero_copy_inputs.stride_n;
+            }
+            load(got[p], at);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        } else {
+          // A pack past the pass reads the pass's last: it goes nowhere.
+          const DTYPE* const from =
+              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int col =
+                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
+            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(offset));
+            load(got[p],
+                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                     offset);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    };
+    Units got;
+    if (PIPELINE && passes_per_part > 0) load_pass(0, got);
+    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_me = min(share_me, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, got);
+      Units next_got;
+      if constexpr (PIPELINE)
+        load_pass(min(k + 1, passes_per_part - 1), next_got);
+      if constexpr (QUANTIZE_INT4) {
+        // Writer w's part, every lane group's summed (reduce), quantized again.
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           DTYPE parts[1][kInt4GroupPacks][kPackElems];
@@ -749,62 +833,6 @@ DINLINE void simple_push(int size_m, int size_n,
           }
         }
       } else {
-        // A recv reads at least a pack, past the end when the share is empty
-        // here: those values go nowhere.
-        const int read_me = max(end_me - lo, kPackElems);
-        uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
-        if constexpr (ZERO_COPY) {
-          // A pack past the tile or the input reads the last pack of both,
-          // which is the input's: those values go nowhere. Counted from `place`
-          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
-          const int64_t place =
-              int64_t{offset} + int64_t{self} * elems_per_part + lo;
-          const int64_t left =
-              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
-              place;
-          const int last =
-              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
-                               kPackElems) -
-              1;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = tid % kLanes + p * kLanes;
-            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
-            const DTYPE* at;
-            if constexpr (CONTIGUOUS) {
-              at = source + e;
-            } else {
-              const int64_t row =
-                  e < (int64_t{1} << 31)
-                      ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
-                      : e / zero_copy_inputs.size_n;
-              at = source + row * zero_copy_inputs.stride_m +
-                   (e - row * zero_copy_inputs.size_n) *
-                       zero_copy_inputs.stride_n;
-            }
-            load(got[p], at);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        } else {
-          // A pack past the pass reads the pass's last: it goes nowhere.
-          const DTYPE* const from =
-              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = tid % kLanes + p * kLanes;
-            const int col =
-                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
-            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-            asm volatile("" : "+v"(offset));
-            load(got[p],
-                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                     offset);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
         DTYPE parts[kPacks][1][kPackElems];
 #pragma unroll
         for (int p = 0; p < kPacks; ++p)
@@ -850,6 +878,7 @@ DINLINE void simple_push(int size_m, int size_n,
                 reinterpret_cast<char*>(to + to_slot * stride_n) + offset);
         }
       }
+      if constexpr (PIPELINE) __builtin_memcpy(got, next_got, sizeof(got));
     }
   }
 
@@ -873,7 +902,7 @@ DINLINE void simple_push(int size_m, int size_n,
 // next step's bank; then the phase posted, once.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          bool QUANTIZE_INT4>
+          bool QUANTIZE_INT4, bool PIPELINE = true>
 DINLINE void simple_pull(int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers,
                          const ZeroCopyInputs& zero_copy_inputs,
@@ -1034,17 +1063,15 @@ DINLINE void simple_pull(int size_m, int size_n,
     // no shared memory is needed and a sum is quantized once.
     const int q = tid / kLanes;
     const int in_phase = passes_per_part;
-    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
-      const int k = k0 + q, pass = k;
-      if (k >= in_phase) continue;
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh), a lane group's passes: load_pass issues
+    // pass k's loads; got holds the pass's units, next_got the next pass's.
+    using Units = uint32_t[kGroups][WORLD][kUnitWords<QUANTIZE_INT4>];
+    const auto load_pass = [&](int k, Units& got) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       const int read_me = max(end_me - lo, kInt4Group);
-      uint32_t got[kGroups][WORLD][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
 #pragma unroll
@@ -1079,6 +1106,20 @@ DINLINE void simple_pull(int size_m, int size_n,
               last_word + 1);
         }
       }
+    };
+    Units got;
+    if (PIPELINE && in_phase > 0) load_pass(min(q, in_phase - 1), got);
+    for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
+      const int k = k0 + q, pass = k;
+      if (k >= in_phase) continue;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_me = min(share_me, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, got);
+      Units next_got;
+      if constexpr (PIPELINE)
+        load_pass(k + WORLD < in_phase ? k + WORLD : k, next_got);
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -1118,18 +1159,19 @@ DINLINE void simple_pull(int size_m, int size_n,
           }
         }
       }
+      if constexpr (PIPELINE) __builtin_memcpy(got, next_got, sizeof(got));
     }
   } else {
-    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh): load_pass issues pass k's loads; got holds
+    // the pass's units, next_got the next pass's.
+    constexpr int kUnits = QUANTIZE_INT4 ? kGroups : kPacks;
+    using Units = uint32_t[kUnits][kUnitWords<QUANTIZE_INT4>];
+    const auto load_pass = [&](int k, Units& got) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {
-        // Writer w's part, every lane group's summed (reduce), quantized again.
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
-        uint32_t got[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           {
@@ -1160,6 +1202,77 @@ DINLINE void simple_pull(int size_m, int size_n,
                 last_word + 1);
           }
         }
+      } else {
+        // A recv reads at least a pack, past the end when the share is empty
+        // here: those values go nowhere.
+        const int read_me = max(end_me - lo, kPackElems);
+        if constexpr (ZERO_COPY) {
+          // A pack past the tile or the input reads the last pack of both,
+          // which is the input's: those values go nowhere. Counted from `place`
+          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
+          const int64_t place =
+              int64_t{offset} + int64_t{self} * elems_per_part + lo;
+          const int64_t left =
+              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
+              place;
+          const int last =
+              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
+                               kPackElems) -
+              1;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              at = source + e;
+            } else {
+              const int64_t row =
+                  e < (int64_t{1} << 31)
+                      ? int64_t{static_cast<uint32_t>(e) /
+                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
+                      : e / zero_copy_inputs.size_n;
+              at = source + row * zero_copy_inputs.stride_m +
+                   (e - row * zero_copy_inputs.size_n) *
+                       zero_copy_inputs.stride_n;
+            }
+            load(got[p], at);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        } else {
+          // A pack past the pass reads the pass's last: it goes nowhere.
+          const DTYPE* const from =
+              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = tid % kLanes + p * kLanes;
+            const int col =
+                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
+            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+            asm volatile("" : "+v"(offset));
+            load(got[p],
+                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                     offset);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    };
+    Units got;
+    if (PIPELINE && passes_per_part > 0) load_pass(0, got);
+    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_me = min(share_me, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, got);
+      Units next_got;
+      if constexpr (PIPELINE)
+        load_pass(min(k + 1, passes_per_part - 1), next_got);
+      if constexpr (QUANTIZE_INT4) {
+        // Writer w's part, every lane group's summed (reduce), quantized again.
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           DTYPE parts[1][kInt4GroupPacks][kPackElems];
@@ -1221,62 +1334,6 @@ DINLINE void simple_pull(int size_m, int size_n,
           }
         }
       } else {
-        // A recv reads at least a pack, past the end when the share is empty
-        // here: those values go nowhere.
-        const int read_me = max(end_me - lo, kPackElems);
-        uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
-        if constexpr (ZERO_COPY) {
-          // A pack past the tile or the input reads the last pack of both,
-          // which is the input's: those values go nowhere. Counted from `place`
-          // (the tile's packs are few), so a pack's clamp is one 32-bit min.
-          const int64_t place =
-              int64_t{offset} + int64_t{self} * elems_per_part + lo;
-          const int64_t left =
-              int64_t{zero_copy_inputs.size_m} * zero_copy_inputs.size_n -
-              place;
-          const int last =
-              static_cast<int>((read_me < left ? int64_t{read_me} : left) /
-                               kPackElems) -
-              1;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = tid % kLanes + p * kLanes;
-            const int64_t e = place + int64_t{n < last ? n : last} * kPackElems;
-            const DTYPE* at;
-            if constexpr (CONTIGUOUS) {
-              at = source + e;
-            } else {
-              const int64_t row =
-                  e < (int64_t{1} << 31)
-                      ? int64_t{static_cast<uint32_t>(e) /
-                                static_cast<uint32_t>(zero_copy_inputs.size_n)}
-                      : e / zero_copy_inputs.size_n;
-              at = source + row * zero_copy_inputs.stride_m +
-                   (e - row * zero_copy_inputs.size_n) *
-                       zero_copy_inputs.stride_n;
-            }
-            load(got[p], at);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        } else {
-          // A pack past the pass reads the pass's last: it goes nowhere.
-          const DTYPE* const from =
-              reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = tid % kLanes + p * kLanes;
-            const int col =
-                n < read_me / kPackElems ? n : read_me / kPackElems - 1;
-            uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-            asm volatile("" : "+v"(offset));
-            load(got[p],
-                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                     offset);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
         DTYPE parts[kPacks][1][kPackElems];
 #pragma unroll
         for (int p = 0; p < kPacks; ++p)
@@ -1322,6 +1379,7 @@ DINLINE void simple_pull(int size_m, int size_n,
                 reinterpret_cast<char*>(to + to_slot * stride_n) + offset);
         }
       }
+      if constexpr (PIPELINE) __builtin_memcpy(got, next_got, sizeof(got));
     }
   }
 

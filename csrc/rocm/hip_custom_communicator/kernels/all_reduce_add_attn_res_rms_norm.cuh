@@ -129,6 +129,11 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     constexpr int kElemsPerLaneGroup =
         static_cast<int>(primitives::common::elems_per_pass(
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
+    // INT4 with more waves than a CU's SIMDs: the op fills a thread's share
+    // of the registers (compiled, the pipeline's next pass spills), so
+    // recv_reduce_send's passes run in series (common.cuh, THE PIPELINE).
+    constexpr bool kPipeline =
+        !QUANTIZE_INT4 || THREADS_PER_BLOCK / kWaveSize <= kSimdsPerCu;
     // A step: the step's rows in WORLD parts, every rank its part (send),
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums into the stage (recv), one sync round;
@@ -143,8 +148,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(m, n, buffers,
-                                                   zero_copy_inputs, part);
+                                    QUANTIZE_INT4, kPipeline>(
+          m, n, buffers, zero_copy_inputs, part);
       recv::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
                         QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
                                        part);
@@ -252,6 +257,11 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     constexpr int kElemsPerLaneGroup =
         static_cast<int>(primitives::common::elems_per_pass(
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
+    // INT4 with more waves than a CU's SIMDs: the op fills a thread's share
+    // of the registers (compiled, the pipeline's next pass spills), so
+    // recv_reduce_send's passes run in series (common.cuh, THE PIPELINE).
+    constexpr bool kPipeline =
+        !QUANTIZE_INT4 || THREADS_PER_BLOCK / kWaveSize <= kSimdsPerCu;
     // A step: the step's rows in WORLD parts, every rank its part (send),
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums into the stage (recv), one sync round;
@@ -266,8 +276,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(m, n, buffers,
-                                                   zero_copy_inputs, part);
+                                    QUANTIZE_INT4, kPipeline>(
+          m, n, buffers, zero_copy_inputs, part);
       recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
                         QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
                                        part);
