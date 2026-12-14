@@ -125,6 +125,10 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // A step: the step's rows in WORLD parts, every rank its part (send),
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums into the stage (recv), one sync round;
@@ -132,17 +136,18 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
       const int r1 = min(row1, r0 + rows_per_step);
       const int offset = r0 * n, count = (r1 - r0) * n;
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count);
+          input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count);
+                                    QUANTIZE_INT4>(m, n, buffers,
+                                                   zero_copy_inputs, part);
       recv::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
                         QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
-                                       offset, count);
+                                       part);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
                             kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
@@ -243,6 +248,10 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // A step: the step's rows in WORLD parts, every rank its part (send),
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums into the stage (recv), one sync round;
@@ -250,17 +259,18 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
       const int r1 = min(row1, r0 + rows_per_step);
       const int offset = r0 * n, count = (r1 - r0) * n;
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count);
+          input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count);
+                                    QUANTIZE_INT4>(m, n, buffers,
+                                                   zero_copy_inputs, part);
       recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
                         QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
-                                       offset, count);
+                                       part);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
                             kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
@@ -394,9 +404,9 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
         float eps, float output_eps) {
   static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
                 "a Lamport part is 64 threads of 16 or 32 bytes");
-  constexpr int kPartN =
+  constexpr int kElemsPerPart =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  constexpr int kOpTileN = WORLD * kPartN;
+  constexpr int kElemsPerBlock = WORLD * kElemsPerPart;
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
@@ -444,21 +454,24 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
             input_ptr, input_stride_m, input_stride_n, shared_stage,
             int64_t{r0} * n, m, n, buffers, last_step, offset, count);
       } else {
-        send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-            input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-            offset, count);
+        const primitives::common::Part part = primitives::common::part(
+            offset, count, kPackBytes / static_cast<int>(sizeof(DTYPE)), WORLD,
+            kElemsPerPart);
+        send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(input_ptr, input_stride_m,
+                                                      input_stride_n, m, n,
+                                                      buffers, last_step, part);
         u32x4 own[BYTES_PER_THREAD / 16];
         recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
             input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-            offset, count, own);
+            part, own);
         recv::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-            shared_stage, int64_t{r0} * n, buffers, last_step, offset, count,
-            own);
+            shared_stage, int64_t{r0} * n, buffers, last_step, part, own);
       }
     }
     // THE OP, on the step's rows, their sums in the stage.
-    add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kOpTileN,
-                          kWaveSize, WORLD, kWaveSize, kPackBytes>(
+    add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                          kElemsPerBlock, kWaveSize, WORLD, kWaveSize,
+                          kPackBytes>(
         r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,

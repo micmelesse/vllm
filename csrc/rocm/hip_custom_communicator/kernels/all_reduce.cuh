@@ -82,23 +82,29 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_size_n, buffers, offset, count);
     }
   } else {
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // Each step: every rank its part (send), the parts that came summed and
     // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
     for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
          offset < elems_per_call; offset += grid * elems_per_step) {
       const int count = min(elems_per_step, elems_per_call - offset);
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, false, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
+          buffers, part);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, CONTIGUOUS, TAIL, false,
                                     QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
+          input_size_m, input_size_n, buffers, zero_copy_inputs, part);
       recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, part);
     }
   }
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
@@ -163,23 +169,29 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     }
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // Each step: every rank its part (send), the parts that came summed and
     // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
     for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
          offset < elems_per_call; offset += grid * elems_per_step) {
       const int count = min(elems_per_step, elems_per_call - offset);
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
+          buffers, part);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, CONTIGUOUS, TAIL,
                                     ZERO_COPY, QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
+          input_size_m, input_size_n, buffers, zero_copy_inputs, part);
       recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, part);
     }
   }
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
@@ -280,19 +292,22 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
           output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
           last_step, offset, count);
     } else {
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kPackBytes / static_cast<int>(sizeof(DTYPE)), WORLD,
+          kElemsPerPart);
       send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, last_step, offset, count);
+          buffers, last_step, part);
       // This rank's own part is read from the input and its sum kept in
       // registers, then stored with the peers': a rank's own part crosses no
       // inbox.
       u32x4 own[BYTES_PER_THREAD / 16];
       recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, last_step, offset, count, own);
+          buffers, last_step, part, own);
       recv_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, last_step, offset, count, own);
+          input_size_n, buffers, last_step, part, own);
     }
   }
 }
