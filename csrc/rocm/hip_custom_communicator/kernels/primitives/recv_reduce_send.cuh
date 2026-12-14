@@ -404,15 +404,16 @@ template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
 DINLINE void simple_push(int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers,
                          const ZeroCopyInputs& zero_copy_inputs, int offset,
-                         int count) {
-  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
-  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
-  constexpr int kRangeUnit =
-      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, kPackBytes>::N;
-  const int range_units =
-      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
-  [[maybe_unused]] const int slice =
-      (range_units + WORLD - 1) / WORLD * kRangeUnit;
+                         int count, int unit) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (`unit` elements: a
+  // pack or an INT4 group, kSimpleUnitN, or a row, a fused two-shot's), the
+  // last cut at the range's end. Part w is peer w's, `slice` long.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (unit % traits<DTYPE, kPackBytes>::N != 0 ||
+       (QUANTIZE_INT4 && !TAIL && unit % kInt4Group != 0)))
+    common::report_error(__FILE__, __LINE__);
+  const int range_units = TAIL ? (count + unit - 1) / unit : count / unit;
+  [[maybe_unused]] const int slice = (range_units + WORLD - 1) / WORLD * unit;
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize,
                 "the compiler's wave is not the one handed");
@@ -879,15 +880,16 @@ template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
 DINLINE void simple_pull(int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers,
                          const ZeroCopyInputs& zero_copy_inputs, int offset,
-                         int count) {
-  // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
-  // group), the last cut at the range's end. Part w is peer w's, `slice` long.
-  constexpr int kRangeUnit =
-      QUANTIZE_INT4 ? kInt4Group : traits<DTYPE, kPackBytes>::N;
-  const int range_units =
-      TAIL ? (count + kRangeUnit - 1) / kRangeUnit : count / kRangeUnit;
-  [[maybe_unused]] const int slice =
-      (range_units + WORLD - 1) / WORLD * kRangeUnit;
+                         int count, int unit) {
+  // THE RANGE'S PARTS: WORLD equal parts of whole units (`unit` elements: a
+  // pack or an INT4 group, kSimpleUnitN, or a row, a fused two-shot's), the
+  // last cut at the range's end. Part w is peer w's, `slice` long.
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (unit % traits<DTYPE, kPackBytes>::N != 0 ||
+       (QUANTIZE_INT4 && !TAIL && unit % kInt4Group != 0)))
+    common::report_error(__FILE__, __LINE__);
+  const int range_units = TAIL ? (count + unit - 1) / unit : count / unit;
+  [[maybe_unused]] const int slice = (range_units + WORLD - 1) / WORLD * unit;
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize,
                 "the compiler's wave is not the one handed");

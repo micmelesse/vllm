@@ -100,15 +100,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, false, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
+          buffers, offset, count, kUnit);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, CONTIGUOUS, TAIL, false,
-                                    QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
+                                    QUANTIZE_INT4>(input_size_m, input_size_n,
+                                                   buffers, zero_copy_inputs,
+                                                   offset, count, kUnit);
       recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, offset, count, kUnit);
     }
   }
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
@@ -183,15 +184,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
+          buffers, offset, count, kUnit);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, CONTIGUOUS, TAIL,
                                     ZERO_COPY, QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
+          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count,
+          kUnit);
       recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, offset, count, kUnit);
     }
   }
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER

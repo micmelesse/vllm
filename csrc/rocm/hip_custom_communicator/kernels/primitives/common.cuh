@@ -1,8 +1,9 @@
 #pragma once
 
 // THE FUNCTIONS THE PRIMITIVES SHARE, and the only ones: a checked build's
-// failed check reported, and the INT4 encode and decode. Everything else a
-// primitive needs is in its own file.
+// failed check reported, the INT4 encode and decode, and the row sources an op
+// reads its rows' sums from. Everything else a primitive needs is in its own
+// file.
 
 #include "constants.cuh"
 #include "types.cuh"
@@ -158,5 +159,99 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
     __builtin_memcpy(output, &packed, sizeof(packed));
   }
 }
+
+// THE ROW SOURCES: where the sums of an op's rows lie, and how a thread's packs
+// of one are loaded. An op takes a source and calls source.load(row, packs,
+// values): the row's packs `packs` (indices of packs of kPackBytes of DTYPE,
+// each one the row has), into values, every load issued before any is used.
+// The op knows rows and packs only, the source the layout. A row is the
+// tensor's row index, whichever the source.
+
+// A row source in a tensor: row r's pack c at ptr + r * stride_m + c * P
+// elements. The output, where a recv_copy or recv_reduce_copy stored the sums;
+// also the residual, and the weight (stride_m 0: every row the same).
+template <typename T>
+struct TensorRows {
+  const T* ptr;
+  int64_t stride_m;
+
+  template <int K, int P>
+  DINLINE void load(int row, const int (&packs)[K], T (&values)[K][P]) const {
+    using Pack = vec<T, P>;
+    const Pack* const from = reinterpret_cast<const Pack*>(ptr);
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      int64_t at = int64_t{row} * (stride_m / P) + packs[k];
+      asm volatile("" : "+v"(at));
+      Pack v;
+      if constexpr (sizeof(Pack) == 16) {
+        const u32x4 raw = *(const global_u32x4*)(from + at);
+        __builtin_memcpy(&v, &raw, 16);
+      } else {
+        v = from[at];
+      }
+      __builtin_memcpy(values[k], &v, sizeof(v));
+    }
+  }
+};
+
+// A row source in the Simple inboxes, where a recv (recv.cuh) leaves a fused
+// two-shot's sums, a part a range of whole rows (the leaf's `unit` a row): the
+// range's rows from `first`, `rows_a_part` of them a part (the last parts
+// short or empty). Part w is its owner's sum, in the block's region of the
+// step's bank, at slot w: of rank w's inbox (IN_OWNERS: simple_pull, where the
+// owner stored it once) or of this rank's (simple_push, where the owner sent
+// it), its rows size_n elements apart, row-major, as recv_reduce_send stored
+// the part's flat elements (REGIONS: a slot's rows are contiguous). A pack of
+// row r is element e of the region: exact, its 16 bytes there; INT4 (AN INT4
+// PAYLOAD IN AN INBOX REGION, recv_copy.cuh), its word, the pack's 8 values,
+// at byte e / 2 and its group's scale at scales_offset + e / kInt4Group
+// scales, decoded once every word and scale is loaded. A part's groups start
+// at its slot's start, so a group is never two parts'; TAIL (a row ends in a
+// partial group) it may be two rows' of one part, quantized together.
+template <typename DTYPE, bool QUANTIZE_INT4, bool IN_OWNERS>
+struct InboxRows {
+  char* const* inbox_ptr_array;
+  int self;
+  int64_t region, stride_slot, scales_offset;
+  int first, rows_a_part, size_n;
+
+  template <int K, int P>
+  DINLINE void load(int row, const int (&packs)[K],
+                    DTYPE (&values)[K][P]) const {
+    static_assert(P * static_cast<int>(sizeof(DTYPE)) == kPackBytes,
+                  "a pack is kPackBytes");
+    // The row's part and its place in the part: the same for every lane.
+    const int w = __builtin_amdgcn_readfirstlane((row - first) / rows_a_part);
+    const int in_part = row - first - w * rows_a_part;
+    const char* const region_ptr =
+        ((InboxTable)inbox_ptr_array)
+            [IN_OWNERS ? w : __builtin_amdgcn_readfirstlane(self)] +
+        region;
+    const uint32_t row_at = static_cast<uint32_t>(int64_t{w} * stride_slot +
+                                                  int64_t{in_part} * size_n);
+    [[maybe_unused]] uint32_t words[K], scales[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      uint32_t e = row_at + static_cast<uint32_t>(packs[k]) * P;
+      asm volatile("" : "+v"(e));
+      if constexpr (QUANTIZE_INT4) {
+        static_assert(P * 4 == 32, "a pack is one word of 8 values");
+        words[k] = *(const global_u32*)(region_ptr + e / 2);
+        scales[k] = __builtin_bit_cast(
+            uint16_t, *(const global_f16*)(region_ptr + scales_offset +
+                                           e / kInt4Group * kInt4ScaleBytes));
+      } else {
+        const u32x4 raw =
+            *(const global_u32x4*)(region_ptr + e * uint32_t{sizeof(DTYPE)});
+        __builtin_memcpy(values[k], &raw, kPackBytes);
+      }
+    }
+    if constexpr (QUANTIZE_INT4) {
+#pragma unroll
+      for (int k = 0; k < K; ++k) dequantize(words[k], scales[k], values[k]);
+    }
+  }
+};
 
 }  // namespace hip_custom_communicator::kernels::primitives::common

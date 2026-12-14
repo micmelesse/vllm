@@ -132,15 +132,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count);
+          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count);
+          m, n, buffers, zero_copy_inputs, offset, count,
+          kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
-          count);
+          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       // THE OP, on the rows whose last element this range held.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(
@@ -249,15 +250,16 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count);
+          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count);
+          m, n, buffers, zero_copy_inputs, offset, count,
+          kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                              false, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
-          count);
+          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
       // THE OP, on the rows whose last element this range held.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(

@@ -1,11 +1,14 @@
 #pragma once
 
-// ADD_RMS_NORM ON ROWS WHOSE SUMS ARE IN THE OUTPUT: the op of
+// ADD_RMS_NORM ON ROWS WHOSE SUMS A ROW SOURCE HOLDS: the op of
 // all_reduce_add_rms_norm after its all-reduce, on rows [row0, row1) of this
 // block's. The op kernel calls it once a chunk, after the chunk's
-// communication (send, recv_reduce_send, recv_copy) has put the rows' sums in
-// the output. Nothing here knows a protocol or an inbox.
+// communication has put the rows' sums where its source loads them: the
+// output (a recv_copy or recv_reduce_copy stored them) or the inboxes (a recv
+// left them there). Nothing here knows a protocol or an inbox: the source
+// does (common.cuh, THE ROW SOURCES).
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -59,13 +62,17 @@ DINLINE float wave_sum(float value) {
 // The norm needs the whole row's sum of squares before any element is scaled,
 // so a row is two passes, a span a trip (a span: as many packs as the block's
 // registers hold), with the block's sum between them. CHUNKED: the row is
-// more spans than one, so the second pass reads each span again; else what the
-// first pass read is still held.
+// more spans than one, so the second pass loads each span again; else what the
+// first pass loaded is still held. The rows' sums come from `sums`, a row
+// source (common.cuh, THE ROW SOURCES: the output, or the inboxes a recv left
+// them in); the residual and the weight are tensors.
 template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
-          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
-                          int64_t output_stride_m, int size_n,
-                          const DTYPE* residual_ptr, int64_t residual_stride_m,
+          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
+          typename SUMS>
+DINLINE void add_rms_norm(int row0, int row1, const SUMS& sums,
+                          DTYPE* output_ptr, int64_t output_stride_m,
+                          int size_n, const DTYPE* residual_ptr,
+                          int64_t residual_stride_m,
                           const WEIGHT_DTYPE* weight_ptr,
                           DTYPE* residual_output_ptr,
                           int64_t residual_output_stride_m, float eps) {
@@ -84,70 +91,70 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
   __shared__ float partial[kSumWaves];
   const int lane = thread;
   const int spans_end = CHUNKED ? size_n : 1;
-  // The rows' sums were stored by the block's threads: the stores have
-  // landed, and every thread sees them.
+  const common::TensorRows<DTYPE> residual{residual_ptr, residual_stride_m};
+  const common::TensorRows<WEIGHT_DTYPE> weights{weight_ptr, 0};
+  // This thread's packs of a span of a row, from a source; a pack past the
+  // row loads the row's last.
+  const auto load = [&](const auto& source, int row, int c,
+                        auto(&values)[K][P]) {
+    int packs[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const int n = c / P + lane + k * kThreads;
+      packs[k] = n < size_n / P ? n : size_n / P - 1;
+    }
+    source.load(row, packs, values);
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+  };
+  // This thread's packs of a span of a row, stored; a pack past the row is
+  // not.
+  const auto store = [&](DTYPE* to_ptr, int64_t to_stride_m, int row, int c,
+                         const DTYPE(&values)[K][P]) {
+    using Pack = vec<DTYPE, P>;
+    Pack* const to_row =
+        reinterpret_cast<Pack*>(to_ptr) + int64_t{row} * (to_stride_m / P);
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const int n = c / P + lane + k * kThreads;
+      if (n >= size_n / P) continue;
+      uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
+      asm volatile("" : "+v"(byte));
+      Pack* const to =
+          reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
+      Pack v;
+      __builtin_memcpy(&v, values[k], sizeof(v));
+      if constexpr (sizeof(Pack) == 16) {
+        u32x4 raw;
+        __builtin_memcpy(&raw, &v, 16);
+        *(global_u32x4*)(to) = raw;
+      } else {
+        *to = v;
+      }
+    }
+  };
+  // The rows' sums are where the source says: stored by the block's threads
+  // (the output: the stores have landed, and every thread sees them) or by
+  // the peers before the posts a recv waited for.
   asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   __syncthreads();
   for (int row = row0; row < row1; ++row) {
-    DTYPE x[1][K][P];
-    [[maybe_unused]] DTYPE res[1][K][P];
+    DTYPE x[K][P];
+    [[maybe_unused]] DTYPE res[K][P];
 
     // PASS 1: the row's sum of squares, this thread's part of it.
     float total = 0.0f;
     for (int c = 0; c < spans_end; c += kSpan) {
-      // This thread's packs of the span, from the output...
-      {
-        using Pack = vec<DTYPE, P>;
-        const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
-#pragma unroll
-        for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * kThreads;
-          const int pack = n < size_n / P ? n : size_n / P - 1;
-          int64_t at = int64_t{row} * (output_stride_m / P) + pack;
-          asm volatile("" : "+v"(at));
-          Pack v;
-          if constexpr (sizeof(Pack) == 16) {
-            const u32x4 raw = *(const global_u32x4*)(from + at);
-            __builtin_memcpy(&v, &raw, 16);
-          } else {
-            v = from[at];
-          }
-          __builtin_memcpy(x[0][k], &v, sizeof(v));
-        }
-        asm volatile("" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
-      }
-      if constexpr (RESIDUAL) {
-        // ...and of the residual.
-        {
-          using Pack = vec<DTYPE, P>;
-          const Pack* const from = reinterpret_cast<const Pack*>(residual_ptr);
-#pragma unroll
-          for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * kThreads;
-            const int pack = n < size_n / P ? n : size_n / P - 1;
-            int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
-            asm volatile("" : "+v"(at));
-            Pack v;
-            if constexpr (sizeof(Pack) == 16) {
-              const u32x4 raw = *(const global_u32x4*)(from + at);
-              __builtin_memcpy(&v, &raw, 16);
-            } else {
-              v = from[at];
-            }
-            __builtin_memcpy(res[0][k], &v, sizeof(v));
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
-      }
+      // This thread's packs of the span, of the sums and of the residual.
+      load(sums, row, c, x);
+      if constexpr (RESIDUAL) load(residual, row, c, res);
 #pragma unroll
       for (int k = 0; k < K; ++k) {
         float squares = 0.0f;
 #pragma unroll
         for (int j = 0; j < P; ++j) {
-          float v = static_cast<float>(x[0][k][j]);
-          if constexpr (RESIDUAL) v += static_cast<float>(res[0][k][j]);
+          float v = static_cast<float>(x[k][j]);
+          if constexpr (RESIDUAL) v += static_cast<float>(res[k][j]);
           squares = fmaf(v, v, squares);
         }
         // A pack past the row is selected out of the sum.
@@ -174,142 +181,31 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
         rsqrtf(total * (1.0f / static_cast<float>(size_n)) + eps);
     for (int c = 0; c < spans_end; c += kSpan) {
       if constexpr (CHUNKED) {
-        // This thread's packs of the span again, from the output...
-        {
-          using Pack = vec<DTYPE, P>;
-          const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
-#pragma unroll
-          for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * kThreads;
-            const int pack = n < size_n / P ? n : size_n / P - 1;
-            int64_t at = int64_t{row} * (output_stride_m / P) + pack;
-            asm volatile("" : "+v"(at));
-            Pack v;
-            if constexpr (sizeof(Pack) == 16) {
-              const u32x4 raw = *(const global_u32x4*)(from + at);
-              __builtin_memcpy(&v, &raw, 16);
-            } else {
-              v = from[at];
-            }
-            __builtin_memcpy(x[0][k], &v, sizeof(v));
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
-        if constexpr (RESIDUAL) {
-          // ...and of the residual.
-          {
-            using Pack = vec<DTYPE, P>;
-            const Pack* const from =
-                reinterpret_cast<const Pack*>(residual_ptr);
-#pragma unroll
-            for (int k = 0; k < K; ++k) {
-              const int n = c / P + lane + k * kThreads;
-              const int pack = n < size_n / P ? n : size_n / P - 1;
-              int64_t at = int64_t{row} * (residual_stride_m / P) + pack;
-              asm volatile("" : "+v"(at));
-              Pack v;
-              if constexpr (sizeof(Pack) == 16) {
-                const u32x4 raw = *(const global_u32x4*)(from + at);
-                __builtin_memcpy(&v, &raw, 16);
-              } else {
-                v = from[at];
-              }
-              __builtin_memcpy(res[0][k], &v, sizeof(v));
-            }
-            asm volatile("" ::: "memory");
-            __builtin_amdgcn_sched_barrier(0);
-          }
-        }
+        // This thread's packs of the span again.
+        load(sums, row, c, x);
+        if constexpr (RESIDUAL) load(residual, row, c, res);
       }
       // The weight's packs of the span.
-      WEIGHT_DTYPE weight[1][K][P];
-      {
-        using Pack = vec<WEIGHT_DTYPE, P>;
-        const Pack* const from = reinterpret_cast<const Pack*>(weight_ptr);
-#pragma unroll
-        for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * kThreads;
-          const int pack = n < size_n / P ? n : size_n / P - 1;
-          int64_t at = pack;
-          asm volatile("" : "+v"(at));
-          Pack v;
-          if constexpr (sizeof(Pack) == 16) {
-            const u32x4 raw = *(const global_u32x4*)(from + at);
-            __builtin_memcpy(&v, &raw, 16);
-          } else {
-            v = from[at];
-          }
-          __builtin_memcpy(weight[0][k], &v, sizeof(v));
-        }
-        asm volatile("" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
-      }
-      [[maybe_unused]] DTYPE added[1][K][P];
-      DTYPE normed[1][K][P];
+      WEIGHT_DTYPE weight[K][P];
+      load(weights, 0, c, weight);
+      [[maybe_unused]] DTYPE added[K][P];
+      DTYPE normed[K][P];
 #pragma unroll
       for (int k = 0; k < K; ++k)
 #pragma unroll
         for (int j = 0; j < P; ++j) {
-          float v = static_cast<float>(x[0][k][j]);
+          float v = static_cast<float>(x[k][j]);
           if constexpr (RESIDUAL) {
-            v += static_cast<float>(res[0][k][j]);
-            added[0][k][j] = static_cast<DTYPE>(v);
+            v += static_cast<float>(res[k][j]);
+            added[k][j] = static_cast<DTYPE>(v);
           }
           float y = static_cast<float>(static_cast<WEIGHT_DTYPE>(v * scale));
-          y *= static_cast<float>(weight[0][k][j]);
-          normed[0][k][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+          y *= static_cast<float>(weight[k][j]);
+          normed[k][j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
         }
-      if constexpr (RESIDUAL) {
-        // The residual sum written; a pack past the row is not.
-        {
-          using Pack = vec<DTYPE, P>;
-          Pack* const to_row = reinterpret_cast<Pack*>(residual_output_ptr) +
-                               int64_t{row} * (residual_output_stride_m / P);
-#pragma unroll
-          for (int k = 0; k < K; ++k) {
-            const int n = c / P + lane + k * kThreads;
-            if (n >= size_n / P) continue;
-            uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
-            asm volatile("" : "+v"(byte));
-            Pack* const to =
-                reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
-            Pack v;
-            __builtin_memcpy(&v, added[0][k], sizeof(v));
-            if constexpr (sizeof(Pack) == 16) {
-              u32x4 raw;
-              __builtin_memcpy(&raw, &v, 16);
-              *(global_u32x4*)(to) = raw;
-            } else {
-              *to = v;
-            }
-          }
-        }
-      }
-      // The output written; a pack past the row is not.
-      {
-        using Pack = vec<DTYPE, P>;
-        Pack* const to_row = reinterpret_cast<Pack*>(output_ptr) +
-                             int64_t{row} * (output_stride_m / P);
-#pragma unroll
-        for (int k = 0; k < K; ++k) {
-          const int n = c / P + lane + k * kThreads;
-          if (n >= size_n / P) continue;
-          uint32_t byte = static_cast<uint32_t>(n) * uint32_t{sizeof(Pack)};
-          asm volatile("" : "+v"(byte));
-          Pack* const to =
-              reinterpret_cast<Pack*>(reinterpret_cast<char*>(to_row) + byte);
-          Pack v;
-          __builtin_memcpy(&v, normed[0][k], sizeof(v));
-          if constexpr (sizeof(Pack) == 16) {
-            u32x4 raw;
-            __builtin_memcpy(&raw, &v, 16);
-            *(global_u32x4*)(to) = raw;
-          } else {
-            *to = v;
-          }
-        }
-      }
+      if constexpr (RESIDUAL)
+        store(residual_output_ptr, residual_output_stride_m, row, c, added);
+      store(output_ptr, output_stride_m, row, c, normed);
     }
   }
 }
