@@ -1,7 +1,7 @@
 #pragma once
 
 // A two-shot's last step for a fused op: the peers' sums of the block's chunk
-// in, written to the block's STAGE in shared memory (stage.cuh), not to the
+// in, written to the block's STAGE in shared memory (common.cuh), not to the
 // output: the op
 // reads its rows there, so the sums make no trip through memory. recv_copy's
 // twin (its waits, loads and decodes) with its store on chip. One function a
@@ -9,7 +9,6 @@
 
 #include "common.cuh"
 #include "constants.cuh"
-#include "stage.cuh"
 #include "types.cuh"
 
 #ifndef DINLINE
@@ -20,7 +19,7 @@ namespace hip_custom_communicator::kernels::primitives::recv {
 
 using namespace types;
 using namespace constants;
-using stage::stage_store;
+using common::stage_store;
 
 // THE INBOX'S UNIT, the format the primitives move, held as 32-bit words: an
 // INT4 group (kInt4GroupPacks words of a pack's values, 4 bits each, then the

@@ -1,14 +1,13 @@
 #pragma once
 
 // A one-shot's last step for a fused op: every peer's copy of the block's
-// chunk in, summed, written to the block's STAGE in shared memory (stage.cuh),
+// chunk in, summed, written to the block's STAGE in shared memory (common.cuh),
 // not to the output: the op reads its rows there. recv_reduce_copy's twin
 // (its waits, loads, decodes and reduce) with its store on chip. One function
 // a protocol, each all of its protocol.
 
 #include "common.cuh"
 #include "constants.cuh"
-#include "stage.cuh"
 #include "types.cuh"
 
 #ifndef DINLINE
@@ -19,7 +18,7 @@ namespace hip_custom_communicator::kernels::primitives::recv_reduce {
 
 using namespace types;
 using namespace constants;
-using stage::stage_store;
+using common::stage_store;
 
 // THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
 // values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4

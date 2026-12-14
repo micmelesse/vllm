@@ -296,7 +296,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     return common::error_code(Error::scratch_too_large);
 
   // THE STAGE'S ROOM: a fused leaf's stage holds its range, as many whole
-  // rows as a step (stage.cuh), so a step is no more than the shared memory
+  // rows as a step (common.cuh), so a step is no more than the shared memory
   // a block has at the grid's residency (the CU's, shared by the grid's
   // blocks a CU, less the kernel's own) holds: chunk_size is capped to it.
   const int64_t grid_blocks_a_cu =
@@ -326,20 +326,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
                                          chunk_bytes);
   if (!buffers) return common::error_code(Error::inbox_too_small);
 
-  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // THE STAGE (common.cuh): a range of whole rows, the leaf's, in the
   // launch's dynamic shared memory.
-  const int stage_step = kernels::primitives::stage::simple_step(
+  const int stage_step = kernels::primitives::common::simple_step(
       algorithm ==
           kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
       chunked, static_cast<int>(s.world), static_cast<int>(threads_per_block),
       static_cast<int>(bytes_per_thread), static_cast<int>(e),
       buffers->inbox.size_m, static_cast<int>(n));
-  const int stage_rows = kernels::primitives::stage::stage_rows(
+  const int stage_rows = kernels::primitives::common::stage_rows(
       stage_step, static_cast<int>(n),
       static_cast<int>((input_size_m + grid_x - 1) / grid_x));
   const int shared_memory_bytes =
-      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
-                                              static_cast<int>(e)) +
+      kernels::primitives::common::stage_bytes(stage_rows, static_cast<int>(n),
+                                               static_cast<int>(e)) +
       logits_bytes;
 
   if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
@@ -674,7 +674,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     return common::error_code(Error::scratch_too_large);
 
   // THE STAGE'S ROOM: a fused leaf's stage holds its range, as many whole
-  // rows as a step (stage.cuh), so a step is no more than the shared memory
+  // rows as a step (common.cuh), so a step is no more than the shared memory
   // a block has at the grid's residency (the CU's, shared by the grid's
   // blocks a CU, less the kernel's own) holds: chunk_size is capped to it.
   const int64_t grid_blocks_a_cu =
@@ -704,20 +704,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
                                          chunk_bytes);
   if (!buffers) return common::error_code(Error::inbox_too_small);
 
-  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // THE STAGE (common.cuh): a range of whole rows, the leaf's, in the
   // launch's dynamic shared memory.
-  const int stage_step = kernels::primitives::stage::simple_step(
+  const int stage_step = kernels::primitives::common::simple_step(
       algorithm ==
           kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
       chunked, static_cast<int>(s.world), static_cast<int>(threads_per_block),
       static_cast<int>(bytes_per_thread), static_cast<int>(e),
       buffers->inbox.size_m, static_cast<int>(n));
-  const int stage_rows = kernels::primitives::stage::stage_rows(
+  const int stage_rows = kernels::primitives::common::stage_rows(
       stage_step, static_cast<int>(n),
       static_cast<int>((input_size_m + grid_x - 1) / grid_x));
   const int shared_memory_bytes =
-      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
-                                              static_cast<int>(e)) +
+      kernels::primitives::common::stage_bytes(stage_rows, static_cast<int>(n),
+                                               static_cast<int>(e)) +
       logits_bytes;
 
   if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
@@ -1011,19 +1011,19 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // THE STAGE (common.cuh): a range of whole rows, the leaf's, in the
   // launch's dynamic shared memory.
-  const int stage_step = kernels::primitives::stage::lamport_step(
+  const int stage_step = kernels::primitives::common::lamport_step(
       algorithm ==
           kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
       static_cast<int>(s.world), static_cast<int>(bytes_per_thread),
       static_cast<int>(e));
-  const int stage_rows = kernels::primitives::stage::stage_rows(
+  const int stage_rows = kernels::primitives::common::stage_rows(
       stage_step, static_cast<int>(n),
       static_cast<int>((input_size_m + grid_x - 1) / grid_x));
   const int shared_memory_bytes =
-      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
-                                              static_cast<int>(e)) +
+      kernels::primitives::common::stage_bytes(stage_rows, static_cast<int>(n),
+                                               static_cast<int>(e)) +
       logits_bytes;
 
   hipFuncAttributes attributes;
@@ -1321,18 +1321,18 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // THE STAGE (common.cuh): a range of whole rows, the leaf's, in the
   // launch's dynamic shared memory.
-  const int stage_step = kernels::primitives::stage::ll_step(
+  const int stage_step = kernels::primitives::common::ll_step(
       chunked, static_cast<int>(row_threads),
       static_cast<int>(bytes_per_thread), static_cast<int>(e),
       static_cast<int>(n));
-  const int stage_rows = kernels::primitives::stage::stage_rows(
+  const int stage_rows = kernels::primitives::common::stage_rows(
       stage_step, static_cast<int>(n),
       static_cast<int>((input_size_m + grid_x - 1) / grid_x));
   const int shared_memory_bytes =
-      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
-                                              static_cast<int>(e)) +
+      kernels::primitives::common::stage_bytes(stage_rows, static_cast<int>(n),
+                                               static_cast<int>(e)) +
       logits_bytes;
 
   hipFuncAttributes attributes;
