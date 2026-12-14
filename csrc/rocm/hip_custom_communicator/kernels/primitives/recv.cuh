@@ -122,8 +122,10 @@ DINLINE void rearm(WORDS* from, bool polls, int packs, int lane) {
 // without this block's post), so either is here.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
 DINLINE void wait(BUFFERS& protocol_buffers) {
-  const int self = protocol_buffers.rank;
-  const int tid = static_cast<int>(threadIdx.x);
+  int self = protocol_buffers.rank;
+  int tid = static_cast<int>(threadIdx.x);
+  asm volatile("" : "+s"(self));
+  asm volatile("" : "+v"(tid));
   constexpr int kWaves = BLOCK_X * BLOCK_Y / WAVE_SIZE;
   static_assert(kWaves >= 1 && kWaves <= kStepWaves,
                 "a block's waves have their steps");
@@ -290,11 +292,13 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first,
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
-  const int self = protocol_buffers.rank;
+  int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
-  const int tid = static_cast<int>(threadIdx.x);
+  int tid = static_cast<int>(threadIdx.x);
+  asm volatile("" : "+s"(self));
+  asm volatile("" : "+v"(tid));
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
   const int64_t total = count;
@@ -487,11 +491,13 @@ DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first,
       (kTileN + kPackElems * kLanes - 1) / (kPackElems * kLanes);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
-  const int self = protocol_buffers.rank;
+  int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
-  const int tid = static_cast<int>(threadIdx.x);
+  int tid = static_cast<int>(threadIdx.x);
+  asm volatile("" : "+s"(self));
+  asm volatile("" : "+v"(tid));
   const int w = (self + tid / kLanes) % WORLD;
   // A rank's share of the slices is slice long, the last one cut at the end.
   const int64_t total = count;

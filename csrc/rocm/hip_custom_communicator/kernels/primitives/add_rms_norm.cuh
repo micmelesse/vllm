@@ -75,9 +75,9 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
   // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
   // rows_per_block rows.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
-  const int thread =
-      static_cast<int>(threadIdx.x) +
-      (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
+  int thread = static_cast<int>(threadIdx.x) +
+               (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
+  asm volatile("" : "+v"(thread));
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
