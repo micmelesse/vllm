@@ -13,7 +13,7 @@
 // wait's spin timed (wall clock ticks, 100 MHz) into the launch's buffers, and
 // the kernel prints a few blocks' totals at its end.
 #ifndef HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
-  #define HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER 0
+  #define HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER 1
 #endif
 
 namespace hip_custom_communicator::kernels::primitives::types {
