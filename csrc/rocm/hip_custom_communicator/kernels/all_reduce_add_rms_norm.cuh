@@ -12,6 +12,7 @@
 #include "primitives/common.cuh"
 #include "primitives/constants.cuh"
 #include "primitives/types.cuh"
+#include "primitives/recv.cuh"
 #include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
@@ -27,6 +28,8 @@ namespace hip_custom_communicator::kernels::all_reduce_add_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_rms_norm::add_rms_norm;
+using primitives::add_rms_norm::add_rms_norm_held;
+namespace recv = primitives::recv;
 namespace recv_copy = primitives::recv_copy;
 namespace recv_reduce_copy = primitives::recv_reduce_copy;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -211,27 +214,78 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     constexpr int kPartN =
         kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
     const int step = WORLD * chunk_size_m * kPartN;
-    const int range = step >= n ? step / n * n : step;
-    for (int offset = row0 * n; offset < row1 * n; offset += range) {
-      const int count = min(range, row1 * n - offset);
-      send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                        false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count);
-      recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
-                                    THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                             false, TAIL, QUANTIZE_INT4>(
-          output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
-          count);
-      // THE OP, on the rows whose last element this range held.
-      add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
-                   kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
-          residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
-          residual_output_stride_m, eps);
+    // HELD (a row fits a tile, !CHUNKED, and is whole units, !TAIL): the
+    // sums stay in the threads' registers (recv, not recv_copy) and the op
+    // writes the output once, so they make no trip through memory. A step is
+    // as many whole rows as the hold takes: a thread holds kHoldWords
+    // registers, a tile's units as they came (with RESIDUAL, the residual's
+    // packs too); 20 is four INT4 tiles at 64 bytes a thread, the 8 rows of
+    // 3,584 a block of 1,024 takes at 7,680 tokens. A row is at most a tile
+    // and a step at least one, so a step holds a row. A row's sum of squares
+    // is a float of shared memory, one a thread. Chosen at compile time: both
+    // recvs in one loop cost the kernel registers.
+    if constexpr (!CHUNKED && !TAIL) {
+      using H = recv::Held<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                           QUANTIZE_INT4>;
+      constexpr int kHoldWords = 20;
+      constexpr int kTileWords =
+          H::kUnits * H::kWords +
+          (RESIDUAL ? BYTES_PER_THREAD / static_cast<int>(sizeof(uint32_t))
+                    : 0);
+      constexpr int kHoldTiles =
+          kHoldWords / kTileWords > 0 ? kHoldWords / kTileWords : 1;
+      constexpr int kHoldRows = THREADS_PER_BLOCK;
+      constexpr int kHoldN = kHoldTiles * kTileN;
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+          (n > kTileN || n % (H::kGroupPacks * H::kPackElems) != 0))
+        primitives::common::report_error(__FILE__, __LINE__);
+      const int range = min(min(step, kHoldN) / n, kHoldRows) * n;
+      for (int offset = row0 * n; offset < row1 * n; offset += range) {
+        const int count = min(range, row1 * n - offset);
+        send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                          false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+            input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
+            count);
+        recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                      THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
+                                      QUANTIZE_INT4>(
+            m, n, buffers, zero_copy_inputs, offset, count);
+        uint32_t held[kHoldTiles][H::kUnits][H::kWords];
+        int base, end;
+        recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                          TAIL, QUANTIZE_INT4, kHoldTiles>(buffers, count, held,
+                                                           base, end);
+        add_rms_norm_held<RESIDUAL, DTYPE, WEIGHT_DTYPE, kHoldTiles, H::kUnits,
+                          H::kWords, H::kGroupPacks, H::kPackElems,
+                          H::kTileStride, H::kGroupStride, kHoldRows, kBlockX,
+                          kWaveSize>(
+            held, H::pack, base, end, offset, count, output_ptr,
+            output_stride_m, n, residual_ptr, residual_stride_m, weight_ptr,
+            residual_output_ptr, residual_output_stride_m, eps);
+      }
+    } else {
+      const int range = step >= n ? step / n * n : step;
+      for (int offset = row0 * n; offset < row1 * n; offset += range) {
+        const int count = min(range, row1 * n - offset);
+        send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                          false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+            input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
+            count);
+        recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                      THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
+                                      QUANTIZE_INT4>(
+            m, n, buffers, zero_copy_inputs, offset, count);
+        recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                               THREADS_PER_BLOCK, false, TAIL, QUANTIZE_INT4>(
+            output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
+            count);
+        // THE OP, on the rows whose last element this range held.
+        add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
+                     kWaveSize, kPackBytes>(
+            offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+            residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+            residual_output_stride_m, eps);
+      }
     }
   }
 }

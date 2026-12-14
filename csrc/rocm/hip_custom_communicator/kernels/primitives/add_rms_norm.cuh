@@ -314,4 +314,185 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
   }
 }
 
+// THE OP ON HELD SUMS: add_rms_norm of the range's rows (whole rows, at most
+// HOLD_ROWS) where the sums are in the threads' registers (a recv's held, not
+// the output): held[t][u] is a thread's tile t, unit u, as WORDS words, and
+// decode(held[t][u], p, values) its pack p, which is element base + t *
+// TILE_STRIDE + u * UNIT_STRIDE + p * P of the range, a sum where it ends at or
+// before `end`. Each pass decodes again: the words are what stays held. A unit
+// (UNIT_PACKS packs) lies in one row: the row is a whole number of units. Each
+// row's sum of squares is the block's through shared memory, a wave's lanes of
+// a row summed first; then each held pack is scaled and written, once. The
+// output is not read.
+template <bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE, int HOLD_TILES,
+          int UNITS, int WORDS, int UNIT_PACKS, int P, int TILE_STRIDE,
+          int UNIT_STRIDE, int HOLD_ROWS, int THREADS, int WAVE_SIZE,
+          typename DECODE>
+DINLINE void add_rms_norm_held(
+    uint32_t (&held)[HOLD_TILES][UNITS][WORDS], const DECODE& decode, int base,
+    int end, int offset, int count, DTYPE* output_ptr, int64_t output_stride_m,
+    int size_n, const DTYPE* residual_ptr, int64_t residual_stride_m,
+    const WEIGHT_DTYPE* weight_ptr, DTYPE* residual_output_ptr,
+    int64_t residual_output_stride_m, float eps) {
+  static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
+  static_assert(THREADS % WAVE_SIZE == 0, "a block is whole waves");
+  using Pack = vec<DTYPE, P>;
+  __shared__ float row_squares[HOLD_ROWS];
+  // What follows from the thread is computed here, not hoisted out of the
+  // caller's loop into the steps before (as recv's).
+  int thread = static_cast<int>(threadIdx.x);
+  asm volatile("" : "+v"(thread));
+  const int lane = thread % WAVE_SIZE;
+  const int first_row = offset / size_n;
+  const int rows = count / size_n;
+  // A unit's row (of the range's) and its first column; whether pack p of it
+  // is a sum.
+  auto place = [&](int t, int u, int& row, int& col) {
+    const int rel = base + t * TILE_STRIDE + u * UNIT_STRIDE;
+    const uint32_t e = static_cast<uint32_t>(offset + rel);
+    const int r = static_cast<int>(e / static_cast<uint32_t>(size_n));
+    col = static_cast<int>(e) - r * size_n;
+    row = r - first_row;
+    return rel;
+  };
+  auto load_pack = [](const DTYPE* at, DTYPE(&to)[P]) {
+    Pack v;
+    if constexpr (sizeof(Pack) == 16) {
+      const u32x4 raw = *(const global_u32x4*)(at);
+      __builtin_memcpy(&v, &raw, 16);
+    } else {
+      v = *reinterpret_cast<const Pack*>(at);
+    }
+    __builtin_memcpy(to, &v, sizeof(v));
+  };
+  auto store_pack = [](DTYPE* at, const DTYPE(&from)[P]) {
+    if constexpr (sizeof(Pack) == 16) {
+      u32x4 raw;
+      __builtin_memcpy(&raw, from, 16);
+      *(global_u32x4*)(at) = raw;
+    } else {
+      Pack v;
+      __builtin_memcpy(&v, from, sizeof(v));
+      *reinterpret_cast<Pack*>(at) = v;
+    }
+  };
+
+  // The rows' sums of squares zeroed, after the last range's reads of them.
+  __syncthreads();
+  for (int r = thread; r < rows; r += THREADS) row_squares[r] = 0.0f;
+  __syncthreads();
+
+  // PASS 1: each held unit's squares, a wave's lanes of a row summed, the
+  // first of them adding the sum to its row's.
+  constexpr int kResWords = P * static_cast<int>(sizeof(DTYPE)) / 4;
+  [[maybe_unused]] uint32_t res[RESIDUAL ? HOLD_TILES : 1][UNITS][UNIT_PACKS]
+                               [kResWords];
+#pragma unroll
+  for (int t = 0; t < HOLD_TILES; ++t)
+#pragma unroll
+    for (int u = 0; u < UNITS; ++u) {
+      int row, col;
+      const int rel = place(t, u, row, col);
+      float squares = 0.0f;
+#pragma unroll
+      for (int p = 0; p < UNIT_PACKS; ++p) {
+        const bool valid = rel + (p + 1) * P <= end;
+        DTYPE x[P];
+        decode(held[t][u], p, x);
+        [[maybe_unused]] DTYPE r_values[P];
+        if constexpr (RESIDUAL) {
+          if (valid)
+            load_pack(residual_ptr +
+                          int64_t{first_row + row} * residual_stride_m + col +
+                          p * P,
+                      r_values);
+          __builtin_memcpy(res[t][u][p], r_values, sizeof(r_values));
+        }
+        float pack_squares = 0.0f;
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+          float v = static_cast<float>(x[j]);
+          if constexpr (RESIDUAL) v += static_cast<float>(r_values[j]);
+          pack_squares = fmaf(v, v, pack_squares);
+        }
+        squares += valid ? pack_squares : 0.0f;
+      }
+      bool pending = rel + P <= end;
+      for (uint64_t left = __builtin_amdgcn_ballot_w64(pending); left != 0;
+           left = __builtin_amdgcn_ballot_w64(pending)) {
+        const int leader = __builtin_ctzll(left);
+        const int pick = __builtin_amdgcn_readlane(row, leader);
+        const bool mine = pending && row == pick;
+        const float sum = wave_sum(mine ? squares : 0.0f);
+        if (lane == leader) atomicAdd(&row_squares[pick], sum);
+        pending = pending && !mine;
+      }
+    }
+  __syncthreads();
+  // The held words are opaque here, so pass 2 decodes them again instead of
+  // keeping pass 1's values (a register a value) across the wait.
+#pragma unroll
+  for (int t = 0; t < HOLD_TILES; ++t)
+#pragma unroll
+    for (int u = 0; u < UNITS; ++u)
+#pragma unroll
+      for (int w = 0; w < WORDS; ++w) asm volatile("" : "+v"(held[t][u][w]));
+
+  // PASS 2: each held pack scaled by its row's inverse RMS, rounded to the
+  // weight's type as the model's own norm rounds it, times the weight; the
+  // residual sum and the output written.
+  const float inv_n = 1.0f / static_cast<float>(size_n);
+#pragma unroll
+  for (int t = 0; t < HOLD_TILES; ++t)
+#pragma unroll
+    for (int u = 0; u < UNITS; ++u) {
+      int row, col;
+      const int rel = place(t, u, row, col);
+      if (rel + P > end) continue;
+      const float scale = rsqrtf(row_squares[row] * inv_n + eps);
+      DTYPE* const out_row =
+          output_ptr + int64_t{first_row + row} * output_stride_m;
+      [[maybe_unused]] DTYPE* const res_row =
+          residual_output_ptr +
+          int64_t{first_row + row} * residual_output_stride_m;
+#pragma unroll
+      for (int p = 0; p < UNIT_PACKS; ++p) {
+        if (rel + (p + 1) * P > end) continue;
+        const int c = col + p * P;
+        WEIGHT_DTYPE weight[P];
+        {
+          using WPack = vec<WEIGHT_DTYPE, P>;
+          WPack v;
+          if constexpr (sizeof(WPack) == 16) {
+            const u32x4 raw = *(const global_u32x4*)(weight_ptr + c);
+            __builtin_memcpy(&v, &raw, 16);
+          } else {
+            v = *reinterpret_cast<const WPack*>(weight_ptr + c);
+          }
+          __builtin_memcpy(weight, &v, sizeof(v));
+        }
+        DTYPE x[P];
+        decode(held[t][u], p, x);
+        [[maybe_unused]] DTYPE r_values[P];
+        if constexpr (RESIDUAL)
+          __builtin_memcpy(r_values, res[t][u][p], sizeof(r_values));
+        [[maybe_unused]] DTYPE added[P];
+        DTYPE normed[P];
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+          float v = static_cast<float>(x[j]);
+          if constexpr (RESIDUAL) {
+            v += static_cast<float>(r_values[j]);
+            added[j] = static_cast<DTYPE>(v);
+          }
+          float y = static_cast<float>(static_cast<WEIGHT_DTYPE>(v * scale));
+          y *= static_cast<float>(weight[j]);
+          normed[j] = static_cast<DTYPE>(static_cast<WEIGHT_DTYPE>(y));
+        }
+        if constexpr (RESIDUAL) store_pack(res_row + c, added);
+        store_pack(out_row + c, normed);
+      }
+    }
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::add_rms_norm
