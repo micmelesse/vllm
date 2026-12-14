@@ -127,11 +127,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.
-      add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
-                   kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
-          residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
-          residual_output_stride_m, eps);
+      if constexpr (false)
+        add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
+                     kWaveSize, kPackBytes>(
+            offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+            residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+            residual_output_stride_m, eps);
     }
   }
 }
@@ -227,11 +228,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.
-      add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
-                   kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
-          residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
-          residual_output_stride_m, eps);
+      if constexpr (false)
+        add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kTileN, kBlockX, 1,
+                     kWaveSize, kPackBytes>(
+            offset / n, (offset + count) / n, output_ptr, output_stride_m, n,
+            residual_ptr, residual_stride_m, weight_ptr, residual_output_ptr,
+            residual_output_stride_m, eps);
     }
   }
 }
