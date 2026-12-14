@@ -60,7 +60,7 @@ DINLINE void reduce(const DTYPE (&values)[WORLD][UNITS][PACKS][ELEMS],
         sum[u][p][j] = static_cast<T>(acc);
       }
 }
-}
+
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the

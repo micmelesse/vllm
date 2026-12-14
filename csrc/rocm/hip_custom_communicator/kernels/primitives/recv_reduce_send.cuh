@@ -1474,10 +1474,10 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       __builtin_memcpy(unit, &copies[w][p], sizeof(unit));
       decode<DTYPE, false>(unit, values[w][0]);
     }
-    DTYPE sum[1][1][kPackElems];
-    reduce<DTYPE, WORLD>(values, sum);
+    DTYPE summed[1][1][kPackElems];
+    reduce<DTYPE, WORLD>(values, summed);
     uint32_t unit[kUnitWords<false>];
-    encode<DTYPE, false>(sum[0], unit);
+    encode<DTYPE, false>(summed[0], unit);
     Words total;
     __builtin_memcpy(&total, unit, sizeof(total));
     // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both NaN.
