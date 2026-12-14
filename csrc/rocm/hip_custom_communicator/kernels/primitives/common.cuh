@@ -182,24 +182,95 @@ __host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
   return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
 }
 
-// A SIMPLE CHUNK ROW, in elements: what a block sends a peer a row of its
-// chunk. The one-shot's tile (rounded to whole packs a thread); the
-// two-shot's part, a rank's share of the tile.
-__host__ __device__ constexpr int64_t simple_row_elems(bool two_shot,
-                                                       int64_t world,
-                                                       int64_t threads,
-                                                       int64_t bytes_per_thread,
-                                                       int64_t elem_bytes) {
-  const int64_t pack = kPackBytes / elem_bytes;
-  const int64_t tile = threads * bytes_per_thread / elem_bytes;
-  return two_shot
-             ? threads / world * bytes_per_thread / elem_bytes
-             : (tile + pack * threads - 1) / (pack * threads) * pack * threads;
+// THE SPLIT, the chain from thread to call (hip_custom_communicator.py,
+// the configs), a level a knob, the host and the kernels by these functions
+// alone. Bytes are input bytes at every level, INT4 included:
+//   bytes_per_block = bytes_per_thread x threads_per_block   one pass
+//   passes_per_step = bytes_per_step / bytes_per_block       plain Simple:
+//   whole bytes_per_round = bytes_per_step x blocks_per_grid       a step each
+//   block two-shot: bytes_per_part = bytes_per_step / world        a rank's
+//   part
+//             bytes_per_lane_group = bytes_per_block / world a pass of a part
+//   fused:    rows_per_step = floor(bytes_per_step / bytes_per_row)
+//             rows_per_band = ceil(rows_per_call / blocks_per_grid)
+// A step: one round of the protocol over a piece of the block's data
+// (Simple: one sync round). Block b takes steps b, b + grid, ... (plain) or
+// its band's rows a step at a time (fused).
+__host__ __device__ constexpr int64_t bytes_per_block(
+    int64_t threads_per_block, int64_t bytes_per_thread) {
+  return threads_per_block * bytes_per_thread;
+}
+__host__ __device__ constexpr int64_t bytes_per_lane_group(
+    int64_t world, int64_t threads_per_block, int64_t bytes_per_thread) {
+  return bytes_per_block(threads_per_block, bytes_per_thread) / world;
+}
+
+// A PASS, in elements: what a part moves a trip, an inbox row. The
+// two-shot's: a lane group's (bytes_per_lane_group); the one-shot's: the
+// block's (bytes_per_block).
+__host__ __device__ constexpr int64_t elems_per_pass(bool two_shot,
+                                                     int64_t world,
+                                                     int64_t threads_per_block,
+                                                     int64_t bytes_per_thread,
+                                                     int64_t elem_bytes) {
+  return (two_shot
+              ? bytes_per_lane_group(world, threads_per_block, bytes_per_thread)
+              : bytes_per_block(threads_per_block, bytes_per_thread)) /
+         elem_bytes;
+}
+
+// PART: a step's `count` elements from `offset`, cut in `parts` equal parts
+// of whole units (a pack; an INT4 group), the last cut at the step's end:
+// rank w's part is elems_per_part long from offset + w * elems_per_part,
+// passes_per_part passes of elems_per_pass. The two-shot's parts are the
+// world; the one-shot's one (a rank sends every peer the whole step). The
+// kernel computes it once a step and hands it to the primitives; the host
+// sizes the inbox by a whole step's.
+struct Part {
+  int offset, count, elems_per_part, passes_per_part;
+};
+__host__ __device__ constexpr Part part(int offset, int count,
+                                        int elems_per_unit, int parts,
+                                        int elems_per_pass) {
+  const int elems_per_part =
+      ((count + elems_per_unit - 1) / elems_per_unit + parts - 1) / parts *
+      elems_per_unit;
+  return Part{offset, count, elems_per_part,
+              (elems_per_part + elems_per_pass - 1) / elems_per_pass};
+}
+
+// THE INBOX: what a peer of a Simple step takes a bank, its part's passes
+// (passes_per_part rows of elems_per_row), counted at what crosses: exact,
+// its elements; INT4, its payload (values and scales, every writer's slot
+// together, as the inbox lays them out). The host lays the inbox out by it;
+// Python's simple_regions sizes the regions by it.
+__host__ __device__ constexpr int64_t inbox_bytes_per_peer(
+    int64_t world, int64_t passes_per_part, int64_t elems_per_row,
+    int64_t elem_bytes, bool quantize_int4) {
+  if (!quantize_int4) return passes_per_part * elems_per_row * elem_bytes;
+  const int64_t bytes =
+      passes_per_part *
+      (elems_per_row / 2 + int4_groups(elems_per_row) * kInt4ScaleBytes);
+  const int64_t payload =
+      (int4_payload_bytes(world * passes_per_part, elems_per_row) + world - 1) /
+      world;
+  return bytes > payload ? bytes : payload;
+}
+
+// THE OP'S SPAN, in elements: what a fused op's block holds in registers a
+// trip, whole packs a thread (as many as the block's pass needs), the
+// block's threads. A row longer than a span is CHUNKED: the op takes it a
+// span a trip.
+__host__ __device__ constexpr int elems_per_span(int elems_per_block,
+                                                 int threads_per_block,
+                                                 int elems_per_pack) {
+  return (elems_per_block + elems_per_pack * threads_per_block - 1) /
+         (elems_per_pack * threads_per_block) * elems_per_pack *
+         threads_per_block;
 }
 
 // A Simple chunk's rows: as many as chunk_bytes holds, a row counted at what
-// crosses: exact, its elements; INT4, its payload (values and scales, every
-// writer's slot together, as the inbox lays them out).
+// crosses (inbox_bytes).
 __host__ __device__ constexpr int64_t simple_rows_a_chunk(int64_t world,
                                                           int64_t row_elems,
                                                           int64_t elem_bytes,
@@ -214,39 +285,17 @@ __host__ __device__ constexpr int64_t simple_rows_a_chunk(int64_t world,
   return rows;
 }
 
-// The fewest bytes a peer of a Simple chunk of `rows` rows takes
-// (simple_rows_a_chunk's inverse): what the host lays the inbox out by.
-__host__ __device__ constexpr int64_t simple_chunk_bytes(int64_t world,
-                                                         int64_t rows,
-                                                         int64_t row_elems,
-                                                         int64_t elem_bytes,
-                                                         bool quantize_int4) {
-  if (!quantize_int4) return rows * row_elems * elem_bytes;
-  const int64_t bytes =
-      rows * (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
-  const int64_t payload =
-      (int4_payload_bytes(world * rows, row_elems) + world - 1) / world;
-  return bytes > payload ? bytes : payload;
-}
-
 // THE STAGE: a fused op's sums on chip, one chunk. A fused leaf's last step
 // (recv, the two-shot's; recv_reduce, the one-shot's) stores a range's sums
 // into the block's stage, and the op reads its rows there. A chunk is
 // chunk_size bytes of sums (a template argument of the leaf), the stage a
 // static array of it, every protocol's; a range is as many whole rows as the
 // stage holds (the host refuses a row longer than a chunk: row_past_chunk).
-// A Simple step is enough chunk rows, each a tile (every peer's part of a
-// chunk row, two-shot; a tile row, one-shot), to cover the stage, whatever
-// the world; a range is one step (its count cut at the range's end), and the
-// inbox's chunk is what those rows take a peer (simple_chunk_bytes). LL's
-// and Lamport's steps are theirs (their inboxes hold a step), a range several.
+// A Simple step is enough passes to cover the stage, whatever the world.
 __host__ __device__ constexpr int64_t simple_chunk_rows(
     bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
     int64_t elem_bytes, int64_t chunk_bytes) {
-  const int64_t tile_bytes =
-      (two_shot ? world : 1) *
-      simple_row_elems(two_shot, world, threads, bytes_per_thread, elem_bytes) *
-      elem_bytes;
+  const int64_t tile_bytes = bytes_per_block(threads, bytes_per_thread);
   return (chunk_bytes + tile_bytes - 1) / tile_bytes;
 }
 

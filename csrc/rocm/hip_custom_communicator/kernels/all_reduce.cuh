@@ -88,12 +88,13 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     // fewer so that every block has one. Each: every rank its part (send),
     // the parts that came summed and the sum to every rank
     // (recv_reduce_send), the sums stored (recv_copy).
-    constexpr int kPartN =
-        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
         kUnit;
-    const int range = WORLD * min(chunk_size_m * kPartN, spread);
+    const int range = WORLD * min(chunk_size_m * kElemsPerLaneGroup, spread);
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range) {
       const int count = min(range, total - offset);
@@ -171,12 +172,13 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     }
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
-    constexpr int kPartN =
-        kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     const int spread =
         ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
         kUnit;
-    const int range = WORLD * min(chunk_size_m * kPartN, spread);
+    const int range = WORLD * min(chunk_size_m * kElemsPerLaneGroup, spread);
     for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
          offset += grid * range) {
       const int count = min(range, total - offset);
@@ -263,10 +265,10 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
                        int output_size_n, LamportBuffers buffers) {
   static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
                 "a Lamport part is 64 threads of 16 or 32 bytes");
-  constexpr int kPartN =
+  constexpr int kElemsPerPart =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kRange =
-      ALGORITHM == Algorithm::one_shot ? kPartN : WORLD * kPartN;
+      ALGORITHM == Algorithm::one_shot ? kElemsPerPart : WORLD * kElemsPerPart;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   // The block's last step: read by the first leaf, advanced by the recvs.

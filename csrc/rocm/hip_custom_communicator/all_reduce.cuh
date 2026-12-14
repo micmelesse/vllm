@@ -62,9 +62,9 @@ ErrorCode all_reduce_simple_push(
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
 
-  // The block, one row of threads_per_block threads, whole waves; the tile,
-  // threads_per_block by bytes_per_thread (tile_n elements); the grid,
-  // blocks_per_grid blocks. Packs are kPackBytes.
+  // The block, one row of threads_per_block threads, whole waves; a pass,
+  // threads_per_block by bytes_per_thread; the grid, blocks_per_grid blocks.
+  // Packs are kPackBytes.
   const int64_t pack_bytes = kPackBytes;
   if (blocks_per_grid < 1 || blocks_per_grid > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
@@ -75,7 +75,6 @@ ErrorCode all_reduce_simple_push(
     return common::error_code(Error::not_built);
   const int64_t grid_x = blocks_per_grid;
   const int64_t block_x = threads_per_block;
-  const int64_t tile_n = threads_per_block * bytes_per_thread / e;
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(block_x));
 
@@ -112,12 +111,11 @@ ErrorCode all_reduce_simple_push(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // The message a block sends a round, in elements: the two-shot's part (its
-  // lanes, threads / world, by bytes_per_thread), the one-shot's tile row.
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
   const int64_t elems = pack_bytes / e;
-  const int64_t row_elems = two_shot ? block_x / s.world * bytes_per_thread / e
-                                     : (tile_n + elems * block_x - 1) /
-                                           (elems * block_x) * elems * block_x;
+  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
+      two_shot, s.world, block_x, bytes_per_thread, e);
   // A row of the inbox: the two-shot's no longer than its share. A phase is
   // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t layout_row_elems = row_elems;
@@ -234,9 +232,9 @@ ErrorCode all_reduce_simple_pull(
     return common::error_code(Error::no_such_quantization);
   const bool int4_config = quantization_name == "int4";
 
-  // The block, one row of threads_per_block threads, whole waves; the tile,
-  // threads_per_block by bytes_per_thread (tile_n elements); the grid,
-  // blocks_per_grid blocks. Packs are kPackBytes.
+  // The block, one row of threads_per_block threads, whole waves; a pass,
+  // threads_per_block by bytes_per_thread; the grid, blocks_per_grid blocks.
+  // Packs are kPackBytes.
   const int64_t pack_bytes = kPackBytes;
   if (blocks_per_grid < 1 || blocks_per_grid > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
@@ -247,7 +245,6 @@ ErrorCode all_reduce_simple_pull(
     return common::error_code(Error::not_built);
   const int64_t grid_x = blocks_per_grid;
   const int64_t block_x = threads_per_block;
-  const int64_t tile_n = threads_per_block * bytes_per_thread / e;
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(block_x));
 
@@ -284,12 +281,11 @@ ErrorCode all_reduce_simple_pull(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // The message a block sends a round, in elements: the two-shot's part (its
-  // lanes, threads / world, by bytes_per_thread), the one-shot's tile row.
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
   const int64_t elems = pack_bytes / e;
-  const int64_t row_elems = two_shot ? block_x / s.world * bytes_per_thread / e
-                                     : (tile_n + elems * block_x - 1) /
-                                           (elems * block_x) * elems * block_x;
+  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
+      two_shot, s.world, block_x, bytes_per_thread, e);
   // A row of the inbox: the two-shot's no longer than its share. A phase is
   // as many of a block's tiles as a chunk has rows (REGIONS).
   int64_t layout_row_elems = row_elems;

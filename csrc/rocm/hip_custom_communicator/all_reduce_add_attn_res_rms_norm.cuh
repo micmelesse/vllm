@@ -276,18 +276,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
-  // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
-  // The message a block sends a round, in elements: the one-shot's tile
-  // row, the two-shot's share (exact, the tile; INT4, a group a lane).
-  const int64_t elems = pack / e;
-  // A row of the inbox is what the kernel moves a trip: the one-shot's tile
-  // row; the two-shot's piece of a part (exact, a rank's share of the tile;
-  // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t row_elems =
-      !simple_two_shot
-          ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-          : block_x / s.world * bytes_per_thread / e;
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
+  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
+      simple_two_shot, s.world, block_x, bytes_per_thread, e);
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -307,7 +299,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   const std::optional<SimplePushBuffers> buffers =
       common::layout_simple_push_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
-          kernels::primitives::common::simple_chunk_bytes(
+          kernels::primitives::common::inbox_bytes_per_peer(
               s.world, chunk_rows, row_elems, e,
               quantization == Quantization::int4));
   if (!buffers || buffers->inbox.size_m != chunk_rows)
@@ -627,18 +619,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
-  // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
-  // The message a block sends a round, in elements: the one-shot's tile
-  // row, the two-shot's share (exact, the tile; INT4, a group a lane).
-  const int64_t elems = pack / e;
-  // A row of the inbox is what the kernel moves a trip: the one-shot's tile
-  // row; the two-shot's piece of a part (exact, a rank's share of the tile;
-  // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t row_elems =
-      !simple_two_shot
-          ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-          : block_x / s.world * bytes_per_thread / e;
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
+  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
+      simple_two_shot, s.world, block_x, bytes_per_thread, e);
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -658,7 +642,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   const std::optional<SimplePullBuffers> buffers =
       common::layout_simple_pull_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
-          kernels::primitives::common::simple_chunk_bytes(
+          kernels::primitives::common::inbox_bytes_per_peer(
               s.world, chunk_rows, row_elems, e,
               quantization == Quantization::int4));
   if (!buffers || buffers->inbox.size_m != chunk_rows)
