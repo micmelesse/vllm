@@ -755,47 +755,49 @@ DINLINE void row_stored(
             asm volatile("" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
           }
+          // The step's TILE_K sources' spans, every load issued before any
+          // is used; a source past the last is neither loaded nor counted.
+          DTYPE v[TILE_K][K][P];
 #pragma unroll
           for (int s = 0; s < TILE_K; ++s) {
-            const int src = src0 + s < sources ? src0 + s : num_blocks;
-            DTYPE v[ROWS][K][P];
+            const int src = src0 + s;
+            if (src >= sources) continue;
             {
               // Source src of the mix: an earlier block's row, or (the last)
-              // the new prefix, read back from the prefix output.
-              const bool is_block = (src) < num_blocks;
-              const DTYPE* const source_ptr =
+              // the new prefix, read back from the prefix output; this thread's
+              // packs of the row's span (a pack past the row reads the row's
+              // last).
+              const bool is_block = src < num_blocks;
+              using Pack = vec<DTYPE, P>;
+              const Pack* const row_from = reinterpret_cast<const Pack*>(
                   is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
-                           : prefix_output_ptr;
+                           : prefix_output_ptr);
               const int64_t source_stride_m =
                   is_block ? blocks_stride_m : prefix_output_stride_m;
-              {
-                // This thread's packs of the row's span, into registers (a pack
-                // past the row reads the row's last).
-                using Pack = vec<DTYPE, P>;
-                const Pack* const row_from =
-                    reinterpret_cast<const Pack*>(source_ptr);
 #pragma unroll
-                for (int q = 0; q < K; ++q) {
-                  const int column = (c) / P + lane + q * kThreads;
-                  const int at_pack =
-                      column < (n_all) / P ? column : (n_all) / P - 1;
-                  int64_t at_elem =
-                      int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
-                  asm volatile("" : "+v"(at_elem));
-                  Pack loaded;
-                  if constexpr (sizeof(Pack) == 16) {
-                    const u32x4 raw =
-                        *(const global_u32x4*)(row_from + at_elem);
-                    __builtin_memcpy(&loaded, &raw, 16);
-                  } else {
-                    loaded = row_from[at_elem];
-                  }
-                  __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+              for (int q = 0; q < K; ++q) {
+                const int column = (c) / P + lane + q * kThreads;
+                const int at_pack =
+                    column < (n_all) / P ? column : (n_all) / P - 1;
+                int64_t at_elem =
+                    int64_t{offs_m} * ((source_stride_m) / P) + at_pack;
+                asm volatile("" : "+v"(at_elem));
+                Pack loaded;
+                if constexpr (sizeof(Pack) == 16) {
+                  const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
+                  __builtin_memcpy(&loaded, &raw, 16);
+                } else {
+                  loaded = row_from[at_elem];
                 }
-                asm volatile("" ::: "memory");
-                __builtin_amdgcn_sched_barrier(0);
+                __builtin_memcpy(v[s][q], &loaded, sizeof(loaded));
               }
             }
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+          for (int s = 0; s < TILE_K; ++s) {
+            if (src0 + s >= sources) continue;
 #pragma unroll
             for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -803,7 +805,7 @@ DINLINE void row_stored(
                 float ss_k = 0.0f, dw_k = 0.0f;
 #pragma unroll
                 for (int j = 0; j < P; ++j) {
-                  const float x = static_cast<float>(v[m][k][j]);
+                  const float x = static_cast<float>(v[s][k][j]);
                   ss_k = fmaf(x, x, ss_k);
                   dw_k = fmaf(x,
                               static_cast<float>(norm_weight[0][k][j]) *
@@ -924,23 +926,26 @@ DINLINE void row_stored(
             for (int k = 0; k < K; ++k)
 #pragma unroll
               for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
-            for (int src = 0; src < sources; ++src) {
-              DTYPE v[ROWS][K][P];
-              {
-                // Source src of the mix: an earlier block's row, or (the last)
-                // the new prefix, read back from the prefix output.
-                const bool is_block = (src) < num_blocks;
-                const DTYPE* const source_ptr =
-                    is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
-                             : prefix_output_ptr;
-                const int64_t source_stride_m =
-                    is_block ? blocks_stride_m : prefix_output_stride_m;
+            for (int src0 = 0; src0 < sources; src0 += TILE_K) {
+              // The trip's TILE_K sources' spans, every load issued before any
+              // is used; then each weighted by its softmax and added, in order.
+              DTYPE v[TILE_K][K][P];
+#pragma unroll
+              for (int s = 0; s < TILE_K; ++s) {
+                const int src = src0 + s;
+                if (src >= sources) continue;
                 {
-                  // This thread's packs of the row's span, into registers (a
-                  // pack past the row reads the row's last).
+                  // Source src of the mix: an earlier block's row, or (the
+                  // last) the new prefix, read back from the prefix output;
+                  // this thread's packs of the row's span (a pack past the row
+                  // reads the row's last).
+                  const bool is_block = src < num_blocks;
                   using Pack = vec<DTYPE, P>;
-                  const Pack* const row_from =
-                      reinterpret_cast<const Pack*>(source_ptr);
+                  const Pack* const row_from = reinterpret_cast<const Pack*>(
+                      is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
+                               : prefix_output_ptr);
+                  const int64_t source_stride_m =
+                      is_block ? blocks_stride_m : prefix_output_stride_m;
 #pragma unroll
                   for (int q = 0; q < K; ++q) {
                     const int column = (c) / P + lane + q * kThreads;
@@ -957,20 +962,25 @@ DINLINE void row_stored(
                     } else {
                       loaded = row_from[at_elem];
                     }
-                    __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                    __builtin_memcpy(v[s][q], &loaded, sizeof(loaded));
                   }
-                  asm volatile("" ::: "memory");
-                  __builtin_amdgcn_sched_barrier(0);
                 }
               }
-              const float weight = __expf(wide_logits[src] - softmax_max[0]) /
-                                   softmax_denominator[0];
+              asm volatile("" ::: "memory");
+              __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-              for (int k = 0; k < K; ++k)
+              for (int s = 0; s < TILE_K; ++s) {
+                const int src = src0 + s;
+                if (src >= sources) continue;
+                const float weight = __expf(wide_logits[src] - softmax_max[0]) /
+                                     softmax_denominator[0];
 #pragma unroll
-                for (int j = 0; j < P; ++j)
-                  acc[0][k][j] = fmaf(static_cast<float>(v[0][k][j]), weight,
-                                      acc[0][k][j]);
+                for (int k = 0; k < K; ++k)
+#pragma unroll
+                  for (int j = 0; j < P; ++j)
+                    acc[0][k][j] = fmaf(static_cast<float>(v[s][k][j]), weight,
+                                        acc[0][k][j]);
+              }
             }
           }
         }
@@ -1068,23 +1078,26 @@ DINLINE void row_stored(
           for (int k = 0; k < K; ++k)
 #pragma unroll
             for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
-          for (int src = 0; src < sources; ++src) {
-            DTYPE v[ROWS][K][P];
-            {
-              // Source src of the mix: an earlier block's row, or (the last)
-              // the new prefix, read back from the prefix output.
-              const bool is_block = (src) < num_blocks;
-              const DTYPE* const source_ptr =
-                  is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
-                           : prefix_output_ptr;
-              const int64_t source_stride_m =
-                  is_block ? blocks_stride_m : prefix_output_stride_m;
+          for (int src0 = 0; src0 < sources; src0 += TILE_K) {
+            // The trip's TILE_K sources' spans, every load issued before any
+            // is used; then each weighted by its softmax and added, in order.
+            DTYPE v[TILE_K][K][P];
+#pragma unroll
+            for (int s = 0; s < TILE_K; ++s) {
+              const int src = src0 + s;
+              if (src >= sources) continue;
               {
-                // This thread's packs of the row's span, into registers (a pack
-                // past the row reads the row's last).
+                // Source src of the mix: an earlier block's row, or (the last)
+                // the new prefix, read back from the prefix output; this
+                // thread's packs of the row's span (a pack past the row reads
+                // the row's last).
+                const bool is_block = src < num_blocks;
                 using Pack = vec<DTYPE, P>;
-                const Pack* const row_from =
-                    reinterpret_cast<const Pack*>(source_ptr);
+                const Pack* const row_from = reinterpret_cast<const Pack*>(
+                    is_block ? blocks_ptr + int64_t{src} * blocks_stride_r
+                             : prefix_output_ptr);
+                const int64_t source_stride_m =
+                    is_block ? blocks_stride_m : prefix_output_stride_m;
 #pragma unroll
                 for (int q = 0; q < K; ++q) {
                   const int column = (c) / P + lane + q * kThreads;
@@ -1101,20 +1114,25 @@ DINLINE void row_stored(
                   } else {
                     loaded = row_from[at_elem];
                   }
-                  __builtin_memcpy((v)[0][q], &loaded, sizeof(loaded));
+                  __builtin_memcpy(v[s][q], &loaded, sizeof(loaded));
                 }
-                asm volatile("" ::: "memory");
-                __builtin_amdgcn_sched_barrier(0);
               }
             }
-            const float weight = __expf(wide_logits[src] - softmax_max[0]) /
-                                 softmax_denominator[0];
+            asm volatile("" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-            for (int k = 0; k < K; ++k)
+            for (int s = 0; s < TILE_K; ++s) {
+              const int src = src0 + s;
+              if (src >= sources) continue;
+              const float weight = __expf(wide_logits[src] - softmax_max[0]) /
+                                   softmax_denominator[0];
 #pragma unroll
-              for (int j = 0; j < P; ++j)
-                acc[0][k][j] =
-                    fmaf(static_cast<float>(v[0][k][j]), weight, acc[0][k][j]);
+              for (int k = 0; k < K; ++k)
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                  acc[0][k][j] = fmaf(static_cast<float>(v[s][k][j]), weight,
+                                      acc[0][k][j]);
+            }
           }
         }
       }
