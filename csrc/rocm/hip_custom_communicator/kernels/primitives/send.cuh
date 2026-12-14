@@ -17,6 +17,110 @@ namespace hip_custom_communicator::kernels::primitives::send {
 
 using namespace types;
 using namespace constants;
+
+// THE INBOX'S UNIT, the format the primitives move, held as 32-bit words: an
+// INT4 group (kInt4GroupPacks words of a pack's values, 4 bits each, then the
+// group's scale) or an exact pack (kPackBytes of values).
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitPacks = QUANTIZE_INT4 ? kInt4GroupPacks : 1;
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitWords =
+    QUANTIZE_INT4 ? kInt4GroupPacks + 1 : kPackBytes / 4;
+
+// A unit's words from its values (T: the input's DTYPE, or a sum in float):
+// INT4 scaled by the group's largest magnitude and rounded to 4 bits; exact
+// rounded to DTYPE.
+// Lamport's format reserves the 2-byte 0xffff (the sentinel): with SENTINEL,
+// a half that is 0xffff goes as 0x7fff, both NaN.
+template <typename DTYPE, bool QUANTIZE_INT4, bool SENTINEL = false, typename T>
+DINLINE void encode(
+    const T (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N],
+    uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>]) {
+  if constexpr (QUANTIZE_INT4) {
+    uint32_t extreme = 0;
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      extreme = max(extreme, common::quantization_extreme(values[g]));
+    const uint32_t scale_bits = common::quantization_scale(extreme);
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      unit[g] = common::quantize(values[g], scale_bits);
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    DTYPE rounded[traits<DTYPE, kPackBytes>::N];
+#pragma unroll
+    for (int e = 0; e < traits<DTYPE, kPackBytes>::N; ++e)
+      rounded[e] = static_cast<DTYPE>(values[0][e]);
+    __builtin_memcpy(unit, rounded, kPackBytes);
+    if constexpr (SENTINEL) {
+      static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+#pragma unroll
+      for (int w = 0; w < kUnitWords<QUANTIZE_INT4>; ++w) {
+        uint32_t m = 0;
+        if ((unit[w] & 0xffffu) == 0xffffu) m |= 0x8000u;
+        if ((unit[w] >> 16) == 0xffffu) m |= 0x80000000u;
+        unit[w] ^= m;
+      }
+    }
+  }
+}
+// THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one load; INT4, its words there (TAIL: a word from `words_in` on is
+// past the row's end, and zero) and its scale from `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void load(U& unit, const void* at, const void* scale_at = nullptr,
+                  int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    const u32x4 packed = *(const global_u32x4*)(at);
+    const uint32_t scale_bits =
+        __builtin_bit_cast(uint16_t, *(const global_f16*)(scale_at));
+#pragma unroll
+    for (int word = 0; word < kInt4GroupPacks; ++word)
+      unit[word] = TAIL && word >= words_in ? kInt4ZeroWord : packed[word];
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(&unit, &raw, sizeof(U));
+  }
+}
+
+// THE STORE of a unit at `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one store; INT4, its words there (TAIL: the first `words_in` alone,
+// the rest past the row's end) and its scale at `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void store(const U& unit, void* at, void* scale_at = nullptr,
+                   int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    if (!TAIL || words_in >= kInt4GroupPacks) {
+      *(global_u32x4*)(at) = u32x4{unit[0], unit[1], unit[2], unit[3]};
+    } else {
+#pragma unroll
+      for (int word = 0; word < kInt4GroupPacks; ++word)
+        if (word < words_in)
+          *(global_u32*)(static_cast<char*>(at) + word * kInt4WordBytes) =
+              unit[word];
+    }
+    *(global_f16*)(scale_at) = __builtin_bit_cast(
+        __fp16, static_cast<uint16_t>(unit[kInt4GroupPacks]));
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    Raw raw;
+    __builtin_memcpy(&raw, &unit, sizeof(U));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
+}
+
+// THE UNALIGNED LOAD, of a pack from the user's tensor: Lamport reads it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_load(U& unit, const void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  const Bytes raw = *reinterpret_cast<const Unaligned*>(at);
+  __builtin_memcpy(&unit, &raw, sizeof(U));
+}
+
 // The phase posted: the block's waves meet, then one more to each peer's tail
 // (COUNTERS), a lane a peer. The caller's stores have landed before the call.
 template <int WORLD, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename BUFFERS>
@@ -259,8 +363,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                        (e - r * size_n) * input_stride_n;
                 }
               }
-              const u32x4 raw = *(const global_u32x4*)(at);
-              __builtin_memcpy(part[j][p], &raw, sizeof(raw));
+              load(part[j][p], at);
             }
             if constexpr (TAIL) {
 #pragma unroll
@@ -274,18 +377,9 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
         }
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
-          // Every lane quantizes (its scale's max crosses lanes), then stores
-          // its group if the tile has it. The group's range, its scale, then
-          // each pack's word.
-          uint32_t extreme = 0;
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            extreme = max(extreme, common::quantization_extreme(part[j][g]));
-          const uint32_t scale_bits = common::quantization_scale(extreme);
-          uint32_t encoded[kInt4GroupPacks];
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            encoded[g] = common::quantize(part[j][g], scale_bits);
+          // Every lane encodes its group, then stores it if the tile has it.
+          uint32_t encoded[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(part[j], encoded);
           // The group stored, if the piece has it: its words among the row's
           // values, its scale among the row's scales. TAIL: a last group cut
           // short stores its words alone.
@@ -304,22 +398,12 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
             asm volatile("" : "+v"(scale_at));
             const int words_in =
                 cols / (kInt4Group / kInt4GroupPacks) - lane * kInt4GroupPacks;
-            if (!TAIL || words_in >= kInt4GroupPacks) {
-              *(global_u32x4*)(values + value_at) =
-                  u32x4{encoded[0], encoded[1], encoded[2], encoded[3]};
-            } else {
-#pragma unroll
-              for (int word = 0; word < kInt4GroupPacks; ++word)
-                if (word < words_in)
-                  *(global_u32*)(values + value_at + word * kInt4WordBytes) =
-                      encoded[word];
-            }
-            *(global_f16*)(scales + scale_at) =
-                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+            store<QUANTIZE_INT4, TAIL>(encoded, values + value_at,
+                                       scales + scale_at, words_in);
           }
         }
       } else {
-        DTYPE part[1][kPacks][kPackElems] = {};
+        DTYPE part[kPacks][1][kPackElems] = {};
         if (end_w > lo) {
           // This thread's packs of the piece, read where part w lies in the
           // tensor, row-major. A pack past the part's end reads the part's
@@ -349,8 +433,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                      (e - r * size_n) * input_stride_n;
               }
             }
-            const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(part[0][p], &raw, sizeof(V));
+            load(part[p][0], at);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -364,10 +447,9 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
           if (c >= cols / kPackElems) continue;
           uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
           asm volatile("" : "+v"(offset));
-          W raw;
-          __builtin_memcpy(&raw, part[0][p], sizeof(V));
-          *(__attribute__((address_space(1)))
-            W*)(reinterpret_cast<char*>(to + slot * stride_n) + offset) = raw;
+          uint32_t unit[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(part[p], unit);
+          store(unit, reinterpret_cast<char*>(to + slot * stride_n) + offset);
         }
       }
     }
@@ -544,8 +626,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                        (e - r * size_n) * input_stride_n;
                 }
               }
-              const u32x4 raw = *(const global_u32x4*)(at);
-              __builtin_memcpy(part[j][p], &raw, sizeof(raw));
+              load(part[j][p], at);
             }
             if constexpr (TAIL) {
 #pragma unroll
@@ -559,18 +640,9 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         }
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
-          // Every lane quantizes (its scale's max crosses lanes), then stores
-          // its group if the tile has it. The group's range, its scale, then
-          // each pack's word.
-          uint32_t extreme = 0;
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            extreme = max(extreme, common::quantization_extreme(part[j][g]));
-          const uint32_t scale_bits = common::quantization_scale(extreme);
-          uint32_t encoded[kInt4GroupPacks];
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            encoded[g] = common::quantize(part[j][g], scale_bits);
+          // Every lane encodes its group, then stores it if the tile has it.
+          uint32_t encoded[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(part[j], encoded);
           // The group stored, if the piece has it: its words among the row's
           // values, its scale among the row's scales. TAIL: a last group cut
           // short stores its words alone.
@@ -589,22 +661,12 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
             asm volatile("" : "+v"(scale_at));
             const int words_in =
                 cols / (kInt4Group / kInt4GroupPacks) - lane * kInt4GroupPacks;
-            if (!TAIL || words_in >= kInt4GroupPacks) {
-              *(global_u32x4*)(values + value_at) =
-                  u32x4{encoded[0], encoded[1], encoded[2], encoded[3]};
-            } else {
-#pragma unroll
-              for (int word = 0; word < kInt4GroupPacks; ++word)
-                if (word < words_in)
-                  *(global_u32*)(values + value_at + word * kInt4WordBytes) =
-                      encoded[word];
-            }
-            *(global_f16*)(scales + scale_at) =
-                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+            store<QUANTIZE_INT4, TAIL>(encoded, values + value_at,
+                                       scales + scale_at, words_in);
           }
         }
       } else {
-        DTYPE part[1][kPacks][kPackElems] = {};
+        DTYPE part[kPacks][1][kPackElems] = {};
         if (end_w > lo) {
           // This thread's packs of the piece, read where part w lies in the
           // tensor, row-major. A pack past the part's end reads the part's
@@ -634,8 +696,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                      (e - r * size_n) * input_stride_n;
               }
             }
-            const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(part[0][p], &raw, sizeof(V));
+            load(part[p][0], at);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -649,10 +710,9 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
           if (c >= cols / kPackElems) continue;
           uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
           asm volatile("" : "+v"(offset));
-          W raw;
-          __builtin_memcpy(&raw, part[0][p], sizeof(V));
-          *(__attribute__((address_space(1)))
-            W*)(reinterpret_cast<char*>(to + slot * stride_n) + offset) = raw;
+          uint32_t unit[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(part[p], unit);
+          store(unit, reinterpret_cast<char*>(to + slot * stride_n) + offset);
         }
       }
     }
@@ -691,7 +751,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kWords = 4;
   using Words =
       __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
-  using Unaligned = Words __attribute__((aligned(2)));
   (void)size_m;
   // THE RANGE'S PARTS: WORLD equal parts of whole packs; part w is peer w's,
   // `slice` long, the last cut at the range's end. A wave moves a part's first
@@ -731,7 +790,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
         at = input_ptr + row * input_stride_m +
              (e - row * size_n) * input_stride_n;
       }
-      mine[p] = *reinterpret_cast<const Unaligned*>(at);
+      unaligned_load(mine[p], at);
     }
   }
 
@@ -769,19 +828,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   for (int p = 0; p < kPacks; ++p) {
     const int col = lane + p * kWaveSize;
     if (col < packs) {
-      Words sent = mine[p];
-      // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both
-      // NaN.
-#pragma unroll
-      for (int j = 0; j < kWords; ++j) {
-        const uint32_t w = sent[j];
-        uint32_t m = 0;
-        if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
-        if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-        sent[j] = w ^ m;
-      }
-      // A plain store, not a non-temporal one: 0.35 to 0.5 us a call.
-      *(__attribute__((address_space(1))) Words*)(to + col) = sent;
+      // Encoded (no sentinel), then a plain store, not a non-temporal one:
+      // 0.35 to 0.5 us a call.
+      DTYPE values[1][kPackElems];
+      __builtin_memcpy(values, &mine[p], sizeof(values));
+      uint32_t unit[kUnitWords<false>];
+      encode<DTYPE, false, true>(values, unit);
+      store(unit, to + col);
     }
   }
 }
