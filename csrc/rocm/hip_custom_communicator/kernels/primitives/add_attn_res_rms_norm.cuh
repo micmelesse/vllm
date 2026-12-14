@@ -1272,5 +1272,78 @@ DINLINE void add_attn_res_rms_norm(
         num_blocks, eps, output_eps);
 }
 
+// THE OP ON HELD SUMS: add_attn_res_rms_norm of the range's rows (whole rows)
+// where the sums are in the threads' registers (a recv's held, not the
+// output): held[t][u] is a thread's tile t, unit u, as WORDS words, and
+// decode(held[t][u], p, values) its pack p, element base + t * TILE_STRIDE +
+// u * UNIT_STRIDE + p * P of the range, a sum where it ends at or before
+// `end`. The op takes a row as every thread's packs of it, so the sums meet
+// in the block's shared memory (STAGE_N elements, the range's), each at its
+// place, not in the output; then each row is the op's step in registers.
+template <int TILE_K, typename DTYPE, int TILE_N, int BLOCK_X, int WAVE_SIZE,
+          int PACK_BYTES, int HOLD_TILES, int UNITS, int WORDS, int UNIT_PACKS,
+          int TILE_STRIDE, int UNIT_STRIDE, int STAGE_N, typename DECODE>
+DINLINE void add_attn_res_rms_norm_held(
+    uint32_t (&held)[HOLD_TILES][UNITS][WORDS], const DECODE& decode, int base,
+    int end, int offset, int count, const DTYPE* prefix_ptr,
+    int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
+    int64_t blocks_stride_r, const DTYPE* norm_weight_ptr,
+    const DTYPE* qk_weight_ptr, const DTYPE* output_norm_weight_ptr,
+    DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
+    int64_t output_stride_m, DTYPE* block_output_ptr,
+    int64_t block_output_stride_m, int size_m, int size_n, int num_blocks,
+    float eps, float output_eps) {
+  constexpr int kThreads = BLOCK_X;
+  constexpr int P = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
+  using Pack = vec<DTYPE, P>;
+  __shared__ Pack stage[STAGE_N / P];
+  // What follows from the thread is computed here, not hoisted out of the
+  // caller's loop into the steps before (as recv's).
+  int thread = static_cast<int>(threadIdx.x);
+  asm volatile("" : "+v"(thread));
+
+  // The held sums into the stage, at their places in the range, after the
+  // last range's reads of it.
+  __syncthreads();
+#pragma unroll
+  for (int t = 0; t < HOLD_TILES; ++t)
+#pragma unroll
+    for (int u = 0; u < UNITS; ++u)
+#pragma unroll
+      for (int p = 0; p < UNIT_PACKS; ++p) {
+        const int rel = base + t * TILE_STRIDE + u * UNIT_STRIDE + p * P;
+        if (rel + P > end) continue;
+        DTYPE x[P];
+        decode(held[t][u], p, x);
+        Pack v;
+        __builtin_memcpy(&v, x, sizeof(v));
+        stage[rel / P] = v;
+      }
+  __syncthreads();
+
+  // Each row: this thread's packs of it from the stage (a pack past the row
+  // reads the row's last), then the op's step in registers.
+  const int first_row = offset / size_n;
+  const int rows = count / size_n;
+  const int row_packs = size_n / P;
+  for (int r = 0; r < rows; ++r) {
+    DTYPE sum[1][K][P];
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = thread + q * kThreads;
+      const Pack v =
+          stage[r * row_packs + (column < row_packs ? column : row_packs - 1)];
+      __builtin_memcpy(sum[0][q], &v, sizeof(v));
+    }
+    row_in_registers<TILE_K, BLOCK_X, 1, WAVE_SIZE>(
+        sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+        blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
+        block_output_ptr, block_output_stride_m, size_m, size_n, first_row + r,
+        num_blocks, eps, output_eps);
+  }
+}
+
 }  // namespace
    // hip_custom_communicator::kernels::primitives::add_attn_res_rms_norm
