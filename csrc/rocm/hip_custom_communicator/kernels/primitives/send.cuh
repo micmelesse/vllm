@@ -313,7 +313,6 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_w = min(share_w, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {
@@ -574,7 +573,6 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_w = min(share_w, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {

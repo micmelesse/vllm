@@ -1231,8 +1231,8 @@ DINLINE void row_staged(
   }
 }
 
-template <int TILE_K, bool CHUNKED, typename DTYPE, int TILE_N, int BLOCK_X,
-          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+template <int TILE_K, bool CHUNKED, typename DTYPE, int ELEMS_PER_BLOCK,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void add_attn_res_rms_norm(
     int row0, int row1, const DTYPE* shared_stage, float* shared_logits,
     const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
@@ -1247,7 +1247,8 @@ DINLINE void add_attn_res_rms_norm(
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   // The op's span (common.cuh): K packs a thread, the block's threads.
-  constexpr int kElemsPerSpan = common::elems_per_span(TILE_N, kThreads, P);
+  constexpr int kElemsPerSpan =
+      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P);
   constexpr int K = kElemsPerSpan / (P * kThreads);
   // The rows' sums were stored into the stage by the block's threads: every
   // thread sees them.

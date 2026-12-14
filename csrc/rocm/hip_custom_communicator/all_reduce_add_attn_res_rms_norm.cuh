@@ -192,7 +192,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -243,7 +243,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
       chunked || simple_two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
+          ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
   const bool tail = quantization == Quantization::int4 &&
@@ -545,7 +545,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -596,7 +596,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
       chunked || simple_two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
+          ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
   const bool tail = quantization == Quantization::int4 &&
@@ -893,7 +893,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -948,9 +948,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked || two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
-          : 0;
+      chunked || two_shot ? static_cast<int>((num_blocks + 1) * sizeof(float))
+                          : 0;
 
   void* kernel = nullptr;
 
@@ -1199,7 +1198,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -1253,7 +1252,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float)) : 0;
+      chunked ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
 
   void* kernel = nullptr;
 

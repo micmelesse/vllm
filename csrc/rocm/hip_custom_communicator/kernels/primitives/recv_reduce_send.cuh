@@ -568,7 +568,6 @@ DINLINE void simple_push(int size_m, int size_n,
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       // A recv reads at least a group, past the end when the share is empty
@@ -653,7 +652,6 @@ DINLINE void simple_push(int size_m, int size_n,
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {
@@ -1041,7 +1039,6 @@ DINLINE void simple_pull(int size_m, int size_n,
       if (k >= in_phase) continue;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       // A recv reads at least a group, past the end when the share is empty
@@ -1126,7 +1123,6 @@ DINLINE void simple_pull(int size_m, int size_n,
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
-      [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (QUANTIZE_INT4) {

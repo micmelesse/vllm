@@ -441,12 +441,11 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // the same tile: row y reads the copies of writers y * kRanks on, then the
 // rows exchange them. The copies summed in float, in rank order, rounded once
 // and stored into the stage.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
                 int size_n, LlBuffers& protocol_buffers, int offset,
                 int count) {
-  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -455,13 +454,12 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
 #endif
   constexpr int kRanks = WORLD / BLOCK_Y;
   constexpr int kRows = 1;
-  constexpr int kThreadsM = 1;
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+  constexpr int kElemsPerGroup = (ELEMS_PER_GROUP + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerGroup + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using Got = DTYPE[kRanks][kRows][kPacks][kPackElems];
   using V = vec<DTYPE, kPackElems>;
   constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
@@ -476,8 +474,7 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
   (void)count;
 
   // The phase's tile.
-  const int rows = TILE_M;
-  const int cols = min(kTileN, count - 0);
+  const int cols = min(kElemsPerGroup, count);
 
   // This wave's step (STEPS), and the tile's: the next after the one the
   // block's last tile left (CONNECTION, types.cuh), of each row that exists.
@@ -498,16 +495,12 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
-  const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
-  const int clip_m = offs_m + rows;
   uint32_t flags[kRows];
 #pragma unroll
   for (int i = 0; i < kRows; ++i) {
-    const int row =
-        offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
     // Left in a vector register, as send_all's: a readfirstlane here, after
     // the sends' lane-masked stores, would wait for those stores to complete.
-    flags[i] = row < clip_m ? (last == kLastStep ? 3u : last + 1u) : last;
+    flags[i] = last == kLastStep ? 3u : last + 1u;
   }
 
   // This rank's inbox, its address scalar, at the slots of this row's writers.
@@ -545,8 +538,7 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
   for (int i = 0; i < kRows; ++i)
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
-      const int row_in =
-          offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+      const int row_in = static_cast<int>(blockIdx.x) + i;
       const int row =
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
@@ -556,7 +548,7 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
       const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
       line_at[i][p] = static_cast<uint32_t>(row) * half * kLineScale +
                       static_cast<uint32_t>(pack) * uint32_t{kLineBytes};
-      waits[i][p] = row_in < clip_m && n < cols / kPackElems;
+      waits[i][p] = n < cols / kPackElems;
     }
 
   // Polled until every line the tile has carries its row's step.
@@ -639,8 +631,7 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-    const int n =
-        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
     if (n >= count / kPackElems) continue;
     const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
     stage_store(sum[0][p], shared_stage + (e - stage_first));
@@ -808,13 +799,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;
 // summed in float, in rank order, rounded once, and stored into the stage.
 // Nothing is posted (the next phase's send_all posts).
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
                          int size_n, SimplePushBuffers& protocol_buffers,
                          int offset, int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_push tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_push pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -823,9 +814,10 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -833,10 +825,10 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
@@ -865,10 +857,10 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
       protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -897,7 +889,7 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       if (col >= cols / kPackElems) continue;
-      const int n = tile * kTileN / kPackElems + col;
+      const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       stage_store(sum[0][p], shared_stage + (e - stage_first));
     }
@@ -909,13 +901,13 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
 // rank's slot, at the row of the block's k-th tile of the phase, in the step's
 // bank; summed in float, in rank order, rounded once, and stored into the
 // stage. Nothing is posted (the next phase's send_all posts).
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
                          int size_n, SimplePullBuffers& protocol_buffers,
                          int offset, int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_pull tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_pull pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -924,9 +916,10 @@ DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -934,10 +927,10 @@ DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
@@ -957,10 +950,10 @@ DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
       protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -993,7 +986,7 @@ DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       if (col >= cols / kPackElems) continue;
-      const int n = tile * kTileN / kPackElems + col;
+      const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       stage_store(sum[0][p], shared_stage + (e - stage_first));
     }

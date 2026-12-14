@@ -71,13 +71,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
          offset < elems_per_call; offset += grid * elems_per_step) {
       const int count = min(elems_per_step, elems_per_call - offset);
-      send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1, kElemsPerBlock,
+      send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                             kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1,
-                                    kElemsPerBlock, kBlockX, 1, kWaveSize,
-                                    kPackBytes>(
+      recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                                    kBlockX, 1, kWaveSize, kPackBytes>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
@@ -157,13 +156,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
          offset < elems_per_call; offset += grid * elems_per_step) {
       const int count = min(elems_per_step, elems_per_call - offset);
-      send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1, kElemsPerBlock,
+      send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                             kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1,
-                                    kElemsPerBlock, kBlockX, 1, kWaveSize,
-                                    kPackBytes>(
+      recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                                    kBlockX, 1, kWaveSize, kPackBytes>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
@@ -221,7 +219,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                   LlBuffers buffers) {
   constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
   constexpr int kBlockY = ROWS_PER_BLOCK;
-  constexpr int kTileN =
+  constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems =
       QUANTIZE_INT4
@@ -229,19 +227,20 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
                 static_cast<int>(sizeof(DTYPE));
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
+  // An exchange is a group's pass, whole units: LL's inbox holds a row a
+  // block.
+  constexpr int kElemsPerExchange =
+      (kElemsPerGroup + kUnit - 1) / kUnit * kUnit;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // A range is a tile: LL's inbox holds a row a block.
-  constexpr int range = kRangeUnit;
-  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-       offset += grid * range) {
-    const int count = min(range, total - offset);
-    send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY,
+  for (int offset = static_cast<int>(blockIdx.x) * kElemsPerExchange;
+       offset < total; offset += grid * kElemsPerExchange) {
+    const int count = min(kElemsPerExchange, total - offset);
+    send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
                  kWaveSize, kPackBytes>(input_ptr, input_stride_m,
                                         input_stride_n, input_size_m,
                                         input_size_n, buffers, offset, count);
-    recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX,
+    recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
                          kBlockY, kWaveSize, kPackBytes>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, buffers, offset, count);

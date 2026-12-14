@@ -105,12 +105,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
       const int r1 = min(row1, r0 + rows_per_step);
       const int offset = r0 * n, count = (r1 - r0) * n;
-      send_all::simple_push<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX, 1,
+      send_all::simple_push<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
                             kWaveSize, kPackBytes>(input_ptr, input_stride_m,
                                                    input_stride_n, m, n,
                                                    buffers, offset, count);
-      recv_reduce::simple_push<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX,
-                               1, kWaveSize, kPackBytes>(
+      recv_reduce::simple_push<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
+                               kWaveSize, kPackBytes>(
           shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
@@ -228,12 +228,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
       const int r1 = min(row1, r0 + rows_per_step);
       const int offset = r0 * n, count = (r1 - r0) * n;
-      send_all::simple_pull<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX, 1,
+      send_all::simple_pull<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
                             kWaveSize, kPackBytes>(input_ptr, input_stride_m,
                                                    input_stride_n, m, n,
                                                    buffers, offset, count);
-      recv_reduce::simple_pull<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX,
-                               1, kWaveSize, kPackBytes>(
+      recv_reduce::simple_pull<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
+                               kWaveSize, kPackBytes>(
           shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
@@ -352,11 +352,11 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     const int r1 = min(row1, r0 + rows_per_step);
     for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
       const int count = min(kElemsPerExchange, r1 * n - offset);
-      send_all::ll<false, DTYPE, WORLD, 1, kElemsPerGroup, kBlockX, kBlockY,
+      send_all::ll<false, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
                    kWaveSize, kPackBytes>(input_ptr, input_stride_m,
                                           input_stride_n, m, n, buffers, offset,
                                           count);
-      recv_reduce::ll<false, DTYPE, WORLD, 1, kElemsPerGroup, kBlockX, kBlockY,
+      recv_reduce::ll<false, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
                       kWaveSize, kPackBytes>(shared_stage, int64_t{r0} * n, m,
                                              n, buffers, offset, count);
     }

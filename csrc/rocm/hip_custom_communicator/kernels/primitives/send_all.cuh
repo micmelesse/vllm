@@ -195,24 +195,22 @@ DINLINE void flagged_store(const uint32_t (&unit)[WORDS], uint32_t flag,
 // after the one the block's last tile left, read from the wave's slot (STEPS).
 // Half of each line is the data, half its row's step: the data is the signal,
 // so nothing is posted.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
                 int64_t input_stride_n, int size_m, int size_n,
                 LlBuffers& protocol_buffers, int offset, int count) {
-  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == WAVE_SIZE,
                 "the compiler's wave is not the one handed");
 #endif
   constexpr int kRows = 1;
-  constexpr int kThreadsM = 1;
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+  constexpr int kElemsPerGroup = (ELEMS_PER_GROUP + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerGroup + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
                              ? 1
@@ -227,16 +225,14 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   (void)count;
 
   // The phase's tile, loaded (and quantized once, to every rank).
-  const int rows = TILE_M;
-  const int cols = min(kTileN, count - 0);
+  const int cols = min(kElemsPerGroup, count);
   DTYPE mine[kRows][kPacks][kPackElems];
   // This thread's packs of the piece, read where the range lies in the tensor,
   // row-major (a pack past the range's end reads the range's last).
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-    const int n =
-        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
     const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
     const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
     const DTYPE* at = input_ptr + e * input_stride_n;
@@ -291,17 +287,13 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
-  const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
-  const int clip_m = offs_m + rows;
   uint32_t flags[kRows];
 #pragma unroll
   for (int i = 0; i < kRows; ++i) {
-    const int row =
-        offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
     // Left in a vector register: a readfirstlane is convergent, so a send to
     // each rank would keep its own, the sends' stores could not share a
     // branch, and each rank's address load would wait in its own.
-    flags[i] = row < clip_m ? (last == kLastStep ? 3u : last + 1u) : last;
+    flags[i] = last == kLastStep ? 3u : last + 1u;
   }
 
   // Every rank.
@@ -320,9 +312,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
                        slot_bytes;
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
-      const int row_in =
-          offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
-      if (!(kRows == 1 && kThreadsM == 1) && row_in >= clip_m) continue;
+      const int row_in = static_cast<int>(blockIdx.x) + i;
       const int row =
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (row >= inbox_m || flags[i] == 0))
@@ -457,14 +447,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // block's k-th tile of the phase, in the next step's bank, one receiver a
 // wave; then the phase posted, one added to every peer's counters (their tail
 // from this rank, COUNTERS), once, however many tiles the block had.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_push tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_push pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -473,9 +463,10 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -483,10 +474,10 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   // This wave's step (STEPS): the phase's (its buffers' step), read from
@@ -522,17 +513,17 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
     // tensor, row-major (a pack past the range's end reads the range's last).
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = tile * kTileN / kPackElems +
+      const int n = pass * kElemsPerBlock / kPackElems +
                     static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
       const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
@@ -581,14 +572,14 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 // input, into this rank's own inbox, a copy at every receiver's slot (a
 // connection a pair of ranks, NCCL's), at the row of the block's k-th tile of
 // the phase, in the next step's bank; then the phase posted, once.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_pull tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_pull pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -597,9 +588,10 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -607,10 +599,10 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   // This wave's step (STEPS): the phase's (its buffers' step), read from
@@ -651,17 +643,17 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       region;
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
     if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE mine[1][kPacks][kPackElems];
     // This thread's packs of the piece, read where the range lies in the
     // tensor, row-major (a pack past the range's end reads the range's last).
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = tile * kTileN / kPackElems +
+      const int n = pass * kElemsPerBlock / kPackElems +
                     static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
       const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;

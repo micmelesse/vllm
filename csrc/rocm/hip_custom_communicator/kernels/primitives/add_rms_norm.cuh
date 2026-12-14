@@ -64,7 +64,8 @@ DINLINE float wave_sum(float value) {
 // more spans than one, so the second pass reads each span again; else what the
 // first pass read is still held.
 template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
-          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+          int ELEMS_PER_BLOCK, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          int PACK_BYTES>
 DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
                           DTYPE* output_ptr, int64_t output_stride_m,
                           int size_n, const DTYPE* residual_ptr,
@@ -82,7 +83,8 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   // The op's span (common.cuh): K packs a thread, the block's threads.
-  constexpr int kElemsPerSpan = common::elems_per_span(TILE_N, kThreads, P);
+  constexpr int kElemsPerSpan =
+      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P);
   constexpr int K = kElemsPerSpan / (P * kThreads);
   constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
   __shared__ float shared_partial[kSumWaves];
