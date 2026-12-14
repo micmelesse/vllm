@@ -32,7 +32,13 @@ template <typename DTYPE, bool QUANTIZE_INT4>
 DINLINE void decode(
     const uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>],
     DTYPE (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N]) {
-  if constexpr (QUANTIZE_INT4) {
+  if constexpr (QUANTIZE_INT4 && HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC) {
+#pragma unroll
+    for (int p = 0; p < kInt4GroupPacks; ++p) {
+      __builtin_memset(values[p], 0, sizeof(values[p]));
+      __builtin_memcpy(values[p], &unit[p], sizeof(uint32_t));
+    }
+  } else if constexpr (QUANTIZE_INT4) {
 #pragma unroll
     for (int p = 0; p < kInt4GroupPacks; ++p)
       common::dequantize(unit[p], unit[kInt4GroupPacks], values[p]);

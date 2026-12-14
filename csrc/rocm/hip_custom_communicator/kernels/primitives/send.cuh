@@ -36,7 +36,12 @@ template <typename DTYPE, bool QUANTIZE_INT4, bool SENTINEL = false, typename T>
 DINLINE void encode(
     const T (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N],
     uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>]) {
-  if constexpr (QUANTIZE_INT4) {
+  if constexpr (QUANTIZE_INT4 && HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC) {
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      __builtin_memcpy(&unit[g], &values[g][0], sizeof(uint32_t));
+    unit[kInt4GroupPacks] = 0x3c00u;
+  } else if constexpr (QUANTIZE_INT4) {
     uint32_t extreme = 0;
 #pragma unroll
     for (int g = 0; g < kInt4GroupPacks; ++g)

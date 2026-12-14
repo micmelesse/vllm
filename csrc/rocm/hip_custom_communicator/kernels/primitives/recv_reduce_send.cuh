@@ -32,7 +32,13 @@ template <typename DTYPE, bool QUANTIZE_INT4>
 DINLINE void decode(
     const uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>],
     DTYPE (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N]) {
-  if constexpr (QUANTIZE_INT4) {
+  if constexpr (QUANTIZE_INT4 && HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC) {
+#pragma unroll
+    for (int p = 0; p < kInt4GroupPacks; ++p) {
+      __builtin_memset(values[p], 0, sizeof(values[p]));
+      __builtin_memcpy(values[p], &unit[p], sizeof(uint32_t));
+    }
+  } else if constexpr (QUANTIZE_INT4) {
 #pragma unroll
     for (int p = 0; p < kInt4GroupPacks; ++p)
       common::dequantize(unit[p], unit[kInt4GroupPacks], values[p]);
@@ -50,7 +56,12 @@ template <typename DTYPE, bool QUANTIZE_INT4, bool SENTINEL = false, typename T>
 DINLINE void encode(
     const T (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N],
     uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>]) {
-  if constexpr (QUANTIZE_INT4) {
+  if constexpr (QUANTIZE_INT4 && HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC) {
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      __builtin_memcpy(&unit[g], &values[g][0], sizeof(uint32_t));
+    unit[kInt4GroupPacks] = 0x3c00u;
+  } else if constexpr (QUANTIZE_INT4) {
     uint32_t extreme = 0;
 #pragma unroll
     for (int g = 0; g < kInt4GroupPacks; ++g)
@@ -701,26 +712,34 @@ DINLINE void simple_push(int size_m, int size_n,
           {
             // Every writer's part of this lane, through the block's shared
             // memory (a writer a lane group): every thread gets them all.
-            __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+            if constexpr (HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING) {
+              DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-            for (int u = 0; u < 1; ++u)
-#pragma unroll
-              for (int p = 0; p < kInt4GroupPacks; ++p)
-                __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
-                                 parts[u][p], sizeof(V));
-            __syncthreads();
-            DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-            for (int w = 0; w < WORLD; ++w)
+              for (int w = 0; w < WORLD; ++w)
+                __builtin_memcpy(values[w][0], parts[0], sizeof(parts[0]));
+              reduce<DTYPE, WORLD>(values, sum);
+            } else {
+              __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
 #pragma unroll
               for (int u = 0; u < 1; ++u)
 #pragma unroll
                 for (int p = 0; p < kInt4GroupPacks; ++p)
-                  __builtin_memcpy(values[w][u][p], &across[w][p][tid % kLanes],
-                                   sizeof(V));
-            // Read before the next tile's parts are written.
-            __syncthreads();
-            reduce<DTYPE, WORLD>(values, sum);
+                  __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                                   parts[u][p], sizeof(V));
+              __syncthreads();
+              DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
+#pragma unroll
+              for (int w = 0; w < WORLD; ++w)
+#pragma unroll
+                for (int u = 0; u < 1; ++u)
+#pragma unroll
+                  for (int p = 0; p < kInt4GroupPacks; ++p)
+                    __builtin_memcpy(values[w][u][p],
+                                     &across[w][p][tid % kLanes], sizeof(V));
+              // Read before the next tile's parts are written.
+              __syncthreads();
+              reduce<DTYPE, WORLD>(values, sum);
+            }
           }
           uint32_t payload[kUnitWords<QUANTIZE_INT4>];
           encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);
@@ -1174,26 +1193,34 @@ DINLINE void simple_pull(int size_m, int size_n,
           {
             // Every writer's part of this lane, through the block's shared
             // memory (a writer a lane group): every thread gets them all.
-            __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+            if constexpr (HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING) {
+              DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
 #pragma unroll
-            for (int u = 0; u < 1; ++u)
-#pragma unroll
-              for (int p = 0; p < kInt4GroupPacks; ++p)
-                __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
-                                 parts[u][p], sizeof(V));
-            __syncthreads();
-            DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-            for (int w = 0; w < WORLD; ++w)
+              for (int w = 0; w < WORLD; ++w)
+                __builtin_memcpy(values[w][0], parts[0], sizeof(parts[0]));
+              reduce<DTYPE, WORLD>(values, sum);
+            } else {
+              __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
 #pragma unroll
               for (int u = 0; u < 1; ++u)
 #pragma unroll
                 for (int p = 0; p < kInt4GroupPacks; ++p)
-                  __builtin_memcpy(values[w][u][p], &across[w][p][tid % kLanes],
-                                   sizeof(V));
-            // Read before the next tile's parts are written.
-            __syncthreads();
-            reduce<DTYPE, WORLD>(values, sum);
+                  __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                                   parts[u][p], sizeof(V));
+              __syncthreads();
+              DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
+#pragma unroll
+              for (int w = 0; w < WORLD; ++w)
+#pragma unroll
+                for (int u = 0; u < 1; ++u)
+#pragma unroll
+                  for (int p = 0; p < kInt4GroupPacks; ++p)
+                    __builtin_memcpy(values[w][u][p],
+                                     &across[w][p][tid % kLanes], sizeof(V));
+              // Read before the next tile's parts are written.
+              __syncthreads();
+              reduce<DTYPE, WORLD>(values, sum);
+            }
           }
           uint32_t payload[kUnitWords<QUANTIZE_INT4>];
           encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);

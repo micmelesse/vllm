@@ -1,5 +1,15 @@
 #pragma once
 
+// TIMING ONLY (exp/ablate-core): ABLATE_CODEC, the INT4 encode and decode are a
+// word copied, no arithmetic; ABLATE_MEETING, recv_reduce_send's INT4 two-shot
+// takes its own part for every writer's, no shared memory, no barrier.
+#ifndef HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC
+  #define HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC 1
+#endif
+#ifndef HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING
+  #define HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING 0
+#endif
+
 // THE CONSTANTS host, kernels and primitives agree on: the layout's values.
 // Values only: no function is defined here.
 
