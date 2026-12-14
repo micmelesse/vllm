@@ -71,6 +71,41 @@ DINLINE uint32_t group_max(uint32_t value) {
   return most;
 }
 
+// THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
+// values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
+// pack (a word of 8 values, 4 bits each, and its group's scale: the group is
+// 4 lanes' packs).
+template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
+inline constexpr int kUnitWords =
+    QUANTIZE_INT4 ? 2
+    : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4 < 2
+        ? 2
+        : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4;
+
+// A unit's words from its values: INT4 scaled by its group's largest
+// magnitude (the group's 4 lanes', so every lane of the group calls this) and
+// rounded to 4 bits; exact rounded to DTYPE, the words past it zero.
+template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS, typename T>
+DINLINE void encode(
+    const T (&values)[PACK_ELEMS],
+    uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>]) {
+  if constexpr (QUANTIZE_INT4) {
+    const uint32_t scale_bits = common::quantization_scale(
+        group_max(common::quantization_extreme(values)));
+    unit[0] = common::quantize(values, scale_bits);
+    unit[1] = scale_bits;
+  } else {
+    DTYPE rounded[PACK_ELEMS];
+#pragma unroll
+    for (int e = 0; e < PACK_ELEMS; ++e)
+      rounded[e] = static_cast<DTYPE>(values[e]);
+#pragma unroll
+    for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w)
+      unit[w] = 0;
+    __builtin_memcpy(unit, rounded, sizeof(rounded));
+  }
+}
+
 // An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
 // from the input (INT4: quantized once), to every rank, at this rank's slot of
 // its inbox, at the block's own row, in the bank of the tile's step: the next
@@ -132,20 +167,16 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   }
   asm volatile("" ::: "memory");
   __builtin_amdgcn_sched_barrier(0);
-  [[maybe_unused]] uint32_t payload[kRows][kPacks], scales[kRows][kPacks];
-  if constexpr (QUANTIZE_INT4) {
+  // Every pack encoded once, for every rank; a lane past the tile too (an
+  // INT4 group's scale crosses its 4 lanes).
+  static_assert(kUnitWords<DTYPE, QUANTIZE_INT4, kPackElems> == 2 * kLines,
+                "a unit is a line's payload, or two");
+  uint32_t units[kRows][kPacks][2 * kLines];
 #pragma unroll
-    for (int i = 0; i < kRows; ++i)
+  for (int i = 0; i < kRows; ++i)
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        // The group is this pack and its three neighbours': four lanes.
-        const uint32_t extreme =
-            group_max(common::quantization_extreme(mine[i][p]));
-        const uint32_t scale_bits = common::quantization_scale(extreme);
-        payload[i][p] = common::quantize(mine[i][p], scale_bits);
-        scales[i][p] = scale_bits;
-      }
-  }
+    for (int p = 0; p < kPacks; ++p)
+      encode<DTYPE, QUANTIZE_INT4, kPackElems>(mine[i][p], units[i][p]);
 
   // This rank's slot in each receiver's inbox.
   const int self = protocol_buffers.rank;
@@ -223,13 +254,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
         // step's line (block 256 at tile 512: a whole wave past the tile;
         // 2026-12-03).
         if (col >= cols / kPackElems) continue;
-        uint32_t words[2 * kLines] = {};
-        if constexpr (QUANTIZE_INT4) {
-          words[0] = payload[i][p];
-          words[1] = scales[i][p];
-        } else {
-          __builtin_memcpy(words, mine[i][p], sizeof(V));
-        }
+        const uint32_t (&words)[2 * kLines] = units[i][p];
         uint32_t at = static_cast<uint32_t>(row) * half * kLineScale +
                       static_cast<uint32_t>(col) * uint32_t{kLineBytes};
         asm volatile("" : "+v"(at));
@@ -465,8 +490,10 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
         if (col >= cols / kPackElems) continue;
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        encode<DTYPE, false, kPackElems>(mine[0][p], unit);
         W w;
-        __builtin_memcpy(&w, mine[0][p], sizeof(w));
+        __builtin_memcpy(&w, unit, sizeof(w));
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
@@ -590,8 +617,10 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
         if (col >= cols / kPackElems) continue;
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        encode<DTYPE, false, kPackElems>(mine[0][p], unit);
         W w;
-        __builtin_memcpy(&w, mine[0][p], sizeof(w));
+        __builtin_memcpy(&w, unit, sizeof(w));
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
