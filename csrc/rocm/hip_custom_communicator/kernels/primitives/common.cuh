@@ -219,6 +219,38 @@ __host__ __device__ constexpr int64_t elems_per_pass(bool two_shot,
          elem_bytes;
 }
 
+// BAND: a plain block's share of the call, ceil(elems_per_call / grid) in
+// whole units (a pack; an INT4 group), contiguous, the last cut at the
+// call's end (the fused ops' bands are whole rows instead). It is walked in
+// equal steps of whole units, as few as keep each within the config's
+// elems_per_step (the inbox's step), so every block has the same work and
+// none a short last round.
+struct Band {
+  int begin, end, elems_per_step;
+};
+__host__ __device__ constexpr Band band(int block, int grid, int elems_per_call,
+                                        int elems_per_unit,
+                                        int max_elems_per_step) {
+  const int units_per_call =
+      (elems_per_call + elems_per_unit - 1) / elems_per_unit;
+  const int units_per_band = (units_per_call + grid - 1) / grid;
+  const int max_units_per_step = max_elems_per_step / elems_per_unit;
+  const int steps_per_band =
+      (units_per_band + max_units_per_step - 1) / max_units_per_step;
+  const int units_per_step =
+      steps_per_band > 0
+          ? (units_per_band + steps_per_band - 1) / steps_per_band
+          : 1;
+  const int elems_per_band = units_per_band * elems_per_unit;
+  const int begin = block * elems_per_band < elems_per_call
+                        ? block * elems_per_band
+                        : elems_per_call;
+  const int end = begin + elems_per_band < elems_per_call
+                      ? begin + elems_per_band
+                      : elems_per_call;
+  return Band{begin, end, units_per_step * elems_per_unit};
+}
+
 // PART: a step's `count` elements from `offset`, cut in `parts` equal parts
 // of whole units (a pack; an INT4 group), the last cut at the step's end:
 // rank w's part is elems_per_part long from offset + w * elems_per_part,

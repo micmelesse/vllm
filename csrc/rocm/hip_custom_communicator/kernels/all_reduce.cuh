@@ -56,21 +56,25 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): passes_per_step passes of the block,
-  // the inbox's rows (it holds one step a bank, REGIONS). Block b takes
-  // steps b, b + grid, ... of the tensor, row-major; only its last is short.
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
+  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // takes its band of the tensor, row-major, in equal steps (BAND).
   const int passes_per_step = buffers.inbox.size_m;
   const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
+  constexpr int kPackElemsPerUnit = kSimpleUnitN<DTYPE, false>;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL,
                   "the one-shot is exact");
     // Each step: to every rank (send_all), then every rank's copy summed
     // and stored (recv_reduce_copy).
-    for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
-         offset < elems_per_call; offset += grid * elems_per_step) {
-      const int count = min(elems_per_step, elems_per_call - offset);
+    const primitives::common::Band band = primitives::common::band(
+        static_cast<int>(blockIdx.x), grid, elems_per_call, kPackElemsPerUnit,
+        elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
       send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                             kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
@@ -87,9 +91,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // Each step: every rank its part (send), the parts that came summed and
     // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
-    for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
-         offset < elems_per_call; offset += grid * elems_per_step) {
-      const int count = min(elems_per_step, elems_per_call - offset);
+    const primitives::common::Band band =
+        primitives::common::band(static_cast<int>(blockIdx.x), grid,
+                                 elems_per_call, kElemsPerUnit, elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
       const primitives::common::Part part = primitives::common::part(
           offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
@@ -141,21 +148,25 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): passes_per_step passes of the block,
-  // the inbox's rows (it holds one step a bank, REGIONS). Block b takes
-  // steps b, b + grid, ... of the tensor, row-major; only its last is short.
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
+  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // takes its band of the tensor, row-major, in equal steps (BAND).
   const int passes_per_step = buffers.inbox.size_m;
   const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
+  constexpr int kPackElemsPerUnit = kSimpleUnitN<DTYPE, false>;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL && !ZERO_COPY,
                   "the one-shot is exact, its input copied");
     // Each step: to every rank (send_all), then every rank's copy summed
     // and stored (recv_reduce_copy).
-    for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
-         offset < elems_per_call; offset += grid * elems_per_step) {
-      const int count = min(elems_per_step, elems_per_call - offset);
+    const primitives::common::Band band = primitives::common::band(
+        static_cast<int>(blockIdx.x), grid, elems_per_call, kPackElemsPerUnit,
+        elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
       send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                             kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
@@ -173,9 +184,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // Each step: every rank its part (send), the parts that came summed and
     // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
-    for (int offset = static_cast<int>(blockIdx.x) * elems_per_step;
-         offset < elems_per_call; offset += grid * elems_per_step) {
-      const int count = min(elems_per_step, elems_per_call - offset);
+    const primitives::common::Band band =
+        primitives::common::band(static_cast<int>(blockIdx.x), grid,
+                                 elems_per_call, kElemsPerUnit, elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
       const primitives::common::Part part = primitives::common::part(
           offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
