@@ -49,6 +49,9 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            int output_size_m, int output_size_n,
                            SimplePushBuffers buffers,
                            ZeroCopyInputs zero_copy_inputs) {
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  const uint64_t timer_start = wall_clock64();
+#endif
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
@@ -108,6 +111,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_size_n, buffers, offset, count);
     }
   }
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  if (threadIdx.x == 0 && blockIdx.x % 64 == 0)
+    printf(
+        "wait_timer simple_push rank %d block %u step %u total %llu "
+        "waited_reduce "
+        "%llu waited_copy %llu\n",
+        buffers.rank, blockIdx.x, buffers.step,
+        static_cast<unsigned long long>(wall_clock64() - timer_start),
+        static_cast<unsigned long long>(buffers.waited_reduce),
+        static_cast<unsigned long long>(buffers.waited_copy));
+#endif
 }
 
 // SIMPLE_PULL: simple_push's, the peers' data read from them. ZERO_COPY (an
@@ -125,6 +139,9 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            int output_size_m, int output_size_n,
                            SimplePullBuffers buffers,
                            ZeroCopyInputs zero_copy_inputs) {
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  const uint64_t timer_start = wall_clock64();
+#endif
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
@@ -177,6 +194,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_size_n, buffers, offset, count);
     }
   }
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  if (threadIdx.x == 0 && blockIdx.x % 64 == 0)
+    printf(
+        "wait_timer simple_pull rank %d block %u step %u total %llu "
+        "waited_reduce "
+        "%llu waited_copy %llu\n",
+        buffers.rank, blockIdx.x, buffers.step,
+        static_cast<unsigned long long>(wall_clock64() - timer_start),
+        static_cast<unsigned long long>(buffers.waited_reduce),
+        static_cast<unsigned long long>(buffers.waited_copy));
+#endif
 }
 
 // LL: the one-shot, exact or INT4. A block is rows_per_block rows of

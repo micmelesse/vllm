@@ -9,6 +9,13 @@
 #include <cstdint>
 #include <type_traits>
 
+// THE WAIT TIMER, a measurement build only (0 everywhere else): each Simple
+// wait's spin timed (wall clock ticks, 100 MHz) into the launch's buffers, and
+// the kernel prints a few blocks' totals at its end.
+#ifndef HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  #define HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER 0
+#endif
+
 namespace hip_custom_communicator::kernels::primitives::types {
 
 template <typename DTYPE, int VEC_SIZE>
@@ -192,6 +199,10 @@ struct SimplePushBuffers {
   } status;
   uint64_t timeout_ticks;
   uint32_t step;
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  // recv_reduce_send's waits, then recv_copy's.
+  uint64_t waited_reduce = 0, waited_copy = 0;
+#endif
 };
 
 // simple_pull's: as simple_push's, of its own inbox and counters: a sender
@@ -223,6 +234,10 @@ struct SimplePullBuffers {
   } status;
   uint64_t timeout_ticks;
   uint32_t step;
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  // recv_reduce_send's waits, then recv_copy's.
+  uint64_t waited_reduce = 0, waited_copy = 0;
+#endif
 };
 
 // A ZERO_COPY LAUNCH'S INPUTS, a choice of the launch and not of its

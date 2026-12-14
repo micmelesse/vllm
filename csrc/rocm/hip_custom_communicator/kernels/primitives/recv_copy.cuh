@@ -138,6 +138,9 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
       }
       __builtin_amdgcn_endpgm();
     }
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+    protocol_buffers.waited_copy += wall_clock64() - t0;
+#endif
   }
   if constexpr (kWaves > 1) __syncthreads();
   protocol_buffers.step = next;
