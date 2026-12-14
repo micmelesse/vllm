@@ -174,7 +174,7 @@ DINLINE void post(BUFFERS& protocol_buffers) {
 // had. A lane group a receiver, w.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          bool QUANTIZE_INT4>
+          bool QUANTIZE_INT4, bool PIPELINE = true>
 DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers,
@@ -310,30 +310,37 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
     (void)input_ptr;
   } else {
     // The step's passes.
-    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh): load_pass issues pass k's loads; loaded
+    // holds the pass's packs, next_loaded the next pass's.
+    constexpr int kUnits = QUANTIZE_INT4 ? kGroups : kPacks;
+    using Units = DTYPE[kUnits][kUnitPacks<QUANTIZE_INT4>][kPackElems];
+    const auto load_pass = [&](int k, Units& loaded) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_w = min(share_w, lo + kElemsPerLaneGroup);
+      __builtin_memset(loaded, 0, sizeof(loaded));
       if constexpr (QUANTIZE_INT4) {
-        DTYPE loaded[kGroups][kInt4GroupPacks][kPackElems] = {};
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
-          if (end_w > lo) {
+          if (PIPELINE || end_w > lo) {
             // This thread's group of the piece (kInt4GroupPacks packs), read
             // where part w lies in the tensor, row-major. A group past the
             // part's end reads the part's last; TAIL: a pack past the end reads
-            // the last pack and is zero.
+            // the last pack and is zero. PIPELINE: a pass past the part's end
+            // reads the step's first pack (THE PIPELINE: no load is skipped).
             static_assert(sizeof(V) == sizeof(u32x4),
                           "a pack is one 16-byte load");
-            const int64_t first = int64_t{offset} + int64_t{w} * elems_per_part;
+            const bool past = end_w <= lo;
+            const int64_t first =
+                past ? int64_t{offset}
+                     : int64_t{offset} + int64_t{w} * elems_per_part;
             const int g = lo / kInt4Group + (j * kLanes + tid % kLanes);
             const int groups = TAIL ? (end_w + kInt4Group - 1) / kInt4Group
                                     : end_w / kInt4Group;
-            const int at_group = min(g, groups - 1);
+            const int at_group = past ? 0 : min(g, groups - 1);
             const int last =
-                TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
-                     : kInt4GroupPacks - 1;
+                past   ? 0
+                : TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
+                       : kInt4GroupPacks - 1;
             [[maybe_unused]] uint32_t byte =
                 static_cast<uint32_t>(at_group) * (kInt4Group * sizeof(DTYPE));
             asm volatile("" : "+v"(byte));
@@ -372,6 +379,64 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
             }
           }
         }
+      } else {
+        if (PIPELINE || end_w > lo) {
+          // This thread's packs of the piece, read where part w lies in the
+          // tensor, row-major. A pack past the part's end reads the part's
+          // last: it goes nowhere. PIPELINE: a pass past the part's end reads
+          // the step's first pack (THE PIPELINE: no load is skipped).
+          const bool past = end_w <= lo;
+          const int64_t first =
+              past ? int64_t{offset}
+                   : int64_t{offset} + int64_t{w} * elems_per_part;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
+            const int col = past                     ? 0
+                            : n < end_w / kPackElems ? n
+                                                     : end_w / kPackElems - 1;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+              asm volatile("" : "+v"(byte));
+              at = reinterpret_cast<const DTYPE*>(
+                  reinterpret_cast<const char*>(input_ptr +
+                                                first * input_stride_n) +
+                  byte);
+            } else {
+              const int64_t e = first + int64_t{col} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            load(loaded[p][0], at);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    };
+    Units loaded;
+    if (PIPELINE && passes_per_part > 0) load_pass(0, loaded);
+    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_w = min(share_w, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, loaded);
+      Units next_loaded;
+      if constexpr (PIPELINE) {
+        load_pass(min(k + 1, passes_per_part - 1), next_loaded);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if constexpr (QUANTIZE_INT4) {
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           // Every lane encodes its group, then stores it if the tile has it.
@@ -400,41 +465,6 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
           }
         }
       } else {
-        DTYPE loaded[kPacks][1][kPackElems] = {};
-        if (end_w > lo) {
-          // This thread's packs of the piece, read where part w lies in the
-          // tensor, row-major. A pack past the part's end reads the part's
-          // last: it goes nowhere.
-          const int64_t first = int64_t{offset} + int64_t{w} * elems_per_part;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
-            const int col = n < end_w / kPackElems ? n : end_w / kPackElems - 1;
-            const DTYPE* at;
-            if constexpr (CONTIGUOUS) {
-              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-              asm volatile("" : "+v"(byte));
-              at = reinterpret_cast<const DTYPE*>(
-                  reinterpret_cast<const char*>(input_ptr +
-                                                first * input_stride_n) +
-                  byte);
-            } else {
-              const int64_t e = first + int64_t{col} * kPackElems;
-              at = input_ptr + e * input_stride_n;
-              if (input_stride_m != int64_t{size_n} * input_stride_n) {
-                const int64_t r = e < (int64_t{1} << 31)
-                                      ? int64_t{static_cast<uint32_t>(e) /
-                                                static_cast<uint32_t>(size_n)}
-                                      : e / size_n;
-                at = input_ptr + r * input_stride_m +
-                     (e - r * size_n) * input_stride_n;
-              }
-            }
-            load(loaded[p][0], at);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
         const int cols = max(end_w - lo, 0);
         DTYPE* const to =
             reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -449,6 +479,8 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
           store(unit, reinterpret_cast<char*>(to + slot * stride_n) + offset);
         }
       }
+      if constexpr (PIPELINE)
+        __builtin_memcpy(loaded, next_loaded, sizeof(loaded));
     }
   }
 
@@ -469,7 +501,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 // input was written before the launch, so no store of the block's need land.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool CONTIGUOUS, bool TAIL, bool ZERO_COPY,
-          bool QUANTIZE_INT4>
+          bool QUANTIZE_INT4, bool PIPELINE = true>
 DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers,
@@ -570,30 +602,37 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                             kInt4ScalesAlign * kInt4ScalesAlign
                       : 0;
     // The step's passes.
-    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
-        common::report_error(__FILE__, __LINE__);
-      const int lo = pass * kElemsPerLaneGroup;
+    // THE PIPELINE (common.cuh): load_pass issues pass k's loads; loaded
+    // holds the pass's packs, next_loaded the next pass's.
+    constexpr int kUnits = QUANTIZE_INT4 ? kGroups : kPacks;
+    using Units = DTYPE[kUnits][kUnitPacks<QUANTIZE_INT4>][kPackElems];
+    const auto load_pass = [&](int k, Units& loaded) {
+      const int lo = k * kElemsPerLaneGroup;
       const int end_w = min(share_w, lo + kElemsPerLaneGroup);
+      __builtin_memset(loaded, 0, sizeof(loaded));
       if constexpr (QUANTIZE_INT4) {
-        DTYPE loaded[kGroups][kInt4GroupPacks][kPackElems] = {};
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
-          if (end_w > lo) {
+          if (PIPELINE || end_w > lo) {
             // This thread's group of the piece (kInt4GroupPacks packs), read
             // where part w lies in the tensor, row-major. A group past the
             // part's end reads the part's last; TAIL: a pack past the end reads
-            // the last pack and is zero.
+            // the last pack and is zero. PIPELINE: a pass past the part's end
+            // reads the step's first pack (THE PIPELINE: no load is skipped).
             static_assert(sizeof(V) == sizeof(u32x4),
                           "a pack is one 16-byte load");
-            const int64_t first = int64_t{offset} + int64_t{w} * elems_per_part;
+            const bool past = end_w <= lo;
+            const int64_t first =
+                past ? int64_t{offset}
+                     : int64_t{offset} + int64_t{w} * elems_per_part;
             const int g = lo / kInt4Group + (j * kLanes + tid % kLanes);
             const int groups = TAIL ? (end_w + kInt4Group - 1) / kInt4Group
                                     : end_w / kInt4Group;
-            const int at_group = min(g, groups - 1);
+            const int at_group = past ? 0 : min(g, groups - 1);
             const int last =
-                TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
-                     : kInt4GroupPacks - 1;
+                past   ? 0
+                : TAIL ? end_w / kPackElems - 1 - at_group * kInt4GroupPacks
+                       : kInt4GroupPacks - 1;
             [[maybe_unused]] uint32_t byte =
                 static_cast<uint32_t>(at_group) * (kInt4Group * sizeof(DTYPE));
             asm volatile("" : "+v"(byte));
@@ -632,6 +671,64 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
             }
           }
         }
+      } else {
+        if (PIPELINE || end_w > lo) {
+          // This thread's packs of the piece, read where part w lies in the
+          // tensor, row-major. A pack past the part's end reads the part's
+          // last: it goes nowhere. PIPELINE: a pass past the part's end reads
+          // the step's first pack (THE PIPELINE: no load is skipped).
+          const bool past = end_w <= lo;
+          const int64_t first =
+              past ? int64_t{offset}
+                   : int64_t{offset} + int64_t{w} * elems_per_part;
+#pragma unroll
+          for (int p = 0; p < kPacks; ++p) {
+            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
+            const int col = past                     ? 0
+                            : n < end_w / kPackElems ? n
+                                                     : end_w / kPackElems - 1;
+            const DTYPE* at;
+            if constexpr (CONTIGUOUS) {
+              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+              asm volatile("" : "+v"(byte));
+              at = reinterpret_cast<const DTYPE*>(
+                  reinterpret_cast<const char*>(input_ptr +
+                                                first * input_stride_n) +
+                  byte);
+            } else {
+              const int64_t e = first + int64_t{col} * kPackElems;
+              at = input_ptr + e * input_stride_n;
+              if (input_stride_m != int64_t{size_n} * input_stride_n) {
+                const int64_t r = e < (int64_t{1} << 31)
+                                      ? int64_t{static_cast<uint32_t>(e) /
+                                                static_cast<uint32_t>(size_n)}
+                                      : e / size_n;
+                at = input_ptr + r * input_stride_m +
+                     (e - r * size_n) * input_stride_n;
+              }
+            }
+            load(loaded[p][0], at);
+          }
+          asm volatile("" ::: "memory");
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    };
+    Units loaded;
+    if (PIPELINE && passes_per_part > 0) load_pass(0, loaded);
+    for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
+        common::report_error(__FILE__, __LINE__);
+      const int lo = pass * kElemsPerLaneGroup;
+      const int end_w = min(share_w, lo + kElemsPerLaneGroup);
+      if constexpr (!PIPELINE) load_pass(k, loaded);
+      Units next_loaded;
+      if constexpr (PIPELINE) {
+        load_pass(min(k + 1, passes_per_part - 1), next_loaded);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if constexpr (QUANTIZE_INT4) {
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           // Every lane encodes its group, then stores it if the tile has it.
@@ -660,41 +757,6 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
           }
         }
       } else {
-        DTYPE loaded[kPacks][1][kPackElems] = {};
-        if (end_w > lo) {
-          // This thread's packs of the piece, read where part w lies in the
-          // tensor, row-major. A pack past the part's end reads the part's
-          // last: it goes nowhere.
-          const int64_t first = int64_t{offset} + int64_t{w} * elems_per_part;
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p) {
-            const int n = lo / kPackElems + tid % kLanes + p * kLanes;
-            const int col = n < end_w / kPackElems ? n : end_w / kPackElems - 1;
-            const DTYPE* at;
-            if constexpr (CONTIGUOUS) {
-              uint32_t byte = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
-              asm volatile("" : "+v"(byte));
-              at = reinterpret_cast<const DTYPE*>(
-                  reinterpret_cast<const char*>(input_ptr +
-                                                first * input_stride_n) +
-                  byte);
-            } else {
-              const int64_t e = first + int64_t{col} * kPackElems;
-              at = input_ptr + e * input_stride_n;
-              if (input_stride_m != int64_t{size_n} * input_stride_n) {
-                const int64_t r = e < (int64_t{1} << 31)
-                                      ? int64_t{static_cast<uint32_t>(e) /
-                                                static_cast<uint32_t>(size_n)}
-                                      : e / size_n;
-                at = input_ptr + r * input_stride_m +
-                     (e - r * size_n) * input_stride_n;
-              }
-            }
-            load(loaded[p][0], at);
-          }
-          asm volatile("" ::: "memory");
-          __builtin_amdgcn_sched_barrier(0);
-        }
         const int cols = max(end_w - lo, 0);
         DTYPE* const to =
             reinterpret_cast<DTYPE*>(output) + int64_t{k} * stride_m;
@@ -709,6 +771,8 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
           store(unit, reinterpret_cast<char*>(to + slot * stride_n) + offset);
         }
       }
+      if constexpr (PIPELINE)
+        __builtin_memcpy(loaded, next_loaded, sizeof(loaded));
     }
   } else {
     (void)input_ptr, (void)input_stride_m, (void)input_stride_n, (void)size_m,

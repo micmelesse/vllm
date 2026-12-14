@@ -615,8 +615,11 @@ DINLINE void simple_push(int size_m, int size_n,
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (!PIPELINE) load_pass(k, got);
       Units next_got;
-      if constexpr (PIPELINE)
+      if constexpr (PIPELINE) {
         load_pass(k + WORLD < in_phase ? k + WORLD : k, next_got);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -769,8 +772,11 @@ DINLINE void simple_push(int size_m, int size_n,
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (!PIPELINE) load_pass(k, got);
       Units next_got;
-      if constexpr (PIPELINE)
+      if constexpr (PIPELINE) {
         load_pass(min(k + 1, passes_per_part - 1), next_got);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
 #pragma unroll
@@ -1118,8 +1124,11 @@ DINLINE void simple_pull(int size_m, int size_n,
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (!PIPELINE) load_pass(k, got);
       Units next_got;
-      if constexpr (PIPELINE)
+      if constexpr (PIPELINE) {
         load_pass(k + WORLD < in_phase ? k + WORLD : k, next_got);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -1269,8 +1278,11 @@ DINLINE void simple_pull(int size_m, int size_n,
       const int end_me = min(share_me, lo + kElemsPerLaneGroup);
       if constexpr (!PIPELINE) load_pass(k, got);
       Units next_got;
-      if constexpr (PIPELINE)
+      if constexpr (PIPELINE) {
         load_pass(min(k + 1, passes_per_part - 1), next_got);
+        // Issued before the pass's own wait.
+        __builtin_amdgcn_sched_barrier(0);
+      }
       if constexpr (QUANTIZE_INT4) {
         // Writer w's part, every lane group's summed (reduce), quantized again.
 #pragma unroll

@@ -130,8 +130,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         static_cast<int>(primitives::common::elems_per_pass(
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // INT4 with more waves than a CU's SIMDs: the op fills a thread's share
-    // of the registers (compiled, the pipeline's next pass spills), so
-    // recv_reduce_send's passes run in series (common.cuh, THE PIPELINE).
+    // of the registers (compiled, the pipeline's next pass spills), so the
+    // leaves' passes run in series (common.cuh, THE PIPELINE).
     constexpr bool kPipeline =
         !QUANTIZE_INT4 || THREADS_PER_BLOCK / kWaveSize <= kSimdsPerCu;
     // A step: the step's rows in WORLD parts, every rank its part (send),
@@ -144,15 +144,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       const primitives::common::Part part = primitives::common::part(
           offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                        false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+                        false, TAIL, ZERO_COPY, QUANTIZE_INT4, kPipeline>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4, kPipeline>(
           m, n, buffers, zero_copy_inputs, part);
       recv::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
-                        QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
-                                       part);
+                        QUANTIZE_INT4, kPipeline>(shared_stage, int64_t{r0} * n,
+                                                  buffers, part);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
                             kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
@@ -258,8 +258,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         static_cast<int>(primitives::common::elems_per_pass(
             true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
     // INT4 with more waves than a CU's SIMDs: the op fills a thread's share
-    // of the registers (compiled, the pipeline's next pass spills), so
-    // recv_reduce_send's passes run in series (common.cuh, THE PIPELINE).
+    // of the registers (compiled, the pipeline's next pass spills), so the
+    // leaves' passes run in series (common.cuh, THE PIPELINE).
     constexpr bool kPipeline =
         !QUANTIZE_INT4 || THREADS_PER_BLOCK / kWaveSize <= kSimdsPerCu;
     // A step: the step's rows in WORLD parts, every rank its part (send),
@@ -272,15 +272,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
       const primitives::common::Part part = primitives::common::part(
           offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                        false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+                        false, TAIL, ZERO_COPY, QUANTIZE_INT4, kPipeline>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, part);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4, kPipeline>(
           m, n, buffers, zero_copy_inputs, part);
       recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
-                        QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
-                                       part);
+                        QUANTIZE_INT4, kPipeline>(shared_stage, int64_t{r0} * n,
+                                                  buffers, part);
       // THE OP, on the step's rows, their sums in the stage.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
                             kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(

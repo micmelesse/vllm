@@ -278,9 +278,9 @@ __host__ __device__ constexpr Part part(int offset, int count,
 // registers, so two passes' round trips overlap; without, a pass's loads
 // wait behind the pass before (a kernel with no registers to spare). The
 // next pass's loads are never skipped (the last pass loads its own row
-// again: it goes nowhere): the compiler waits for a load by the count of
-// memory operations issued after it, and a path that skipped some would
-// make it wait for all.
+// again, send's pass past the part's end the step's first pack: they go
+// nowhere): the compiler waits for a load by the count of memory operations
+// issued after it, and a path that skipped some would make it wait for all.
 
 // THE INBOX: what a peer of a Simple step takes a bank, its part's passes
 // (passes_per_part rows of elems_per_row), counted at what crosses: exact,
