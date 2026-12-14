@@ -234,7 +234,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
+  // A wide row's logits (the op's), after the stage.
+  const int logits_bytes =
       n > tile_n || simple_two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
@@ -274,25 +275,6 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  hipFuncAttributes attributes;
-  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
-    return common::error_code(Error::hip_failed);
-  if (block_x > attributes.maxThreadsPerBlock)
-    return common::error_code(Error::block_too_large);
-  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
-      s.device.lds_bytes)
-    return common::error_code(Error::lds_too_large);
-  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
-    return common::error_code(Error::scratch_too_large);
-
-  int blocks_a_cu = 0;
-  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
-          &blocks_a_cu, kernel, static_cast<int>(block_x),
-          shared_memory_bytes) != hipSuccess)
-    return common::error_code(Error::hip_failed);
-  if (grid_x > blocks_a_cu * s.device.compute_units)
-    return common::error_code(Error::grid_not_resident);
-
   // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
   // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
   // The message a block sends a round, in elements: the one-shot's tile
@@ -305,11 +287,73 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
       !simple_two_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
           : block_x / s.world * bytes_per_thread / e;
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (block_x > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  // THE STAGE'S ROOM: a fused leaf's stage holds its range, as many whole
+  // rows as a step (stage.cuh), so a step is no more than the shared memory
+  // a block has at the grid's residency (the CU's, shared by the grid's
+  // blocks a CU, less the kernel's own) holds: chunk_size is capped to it.
+  const int64_t grid_blocks_a_cu =
+      (grid_x + s.device.compute_units - 1) / s.device.compute_units;
+  const int64_t stage_room = s.device.lds_bytes / grid_blocks_a_cu -
+                             static_cast<int64_t>(attributes.sharedSizeBytes) -
+                             logits_bytes;
+  const int64_t room_rows = stage_room / (n * e);
+  if (room_rows < 1) return common::error_code(Error::lds_too_large);
+  // A step of chunk rows, each `row_elems` a writer (two-shot) or one tile
+  // row (one-shot); its stage is step / n rows, at least one.
+  const int64_t step_row_elems =
+      (algorithm ==
+               kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+           ? s.world
+           : 1) *
+      row_elems;
+  const int64_t room_chunk_rows =
+      std::max<int64_t>(1, ((room_rows + 1) * n - 1) / step_row_elems);
+  const int64_t chunk_bytes = std::min<int64_t>(
+      chunk_size,
+      common::simple_chunk_bytes(room_chunk_rows, row_elems, e,
+                                 quantization == Quantization::int4));
   const std::optional<SimplePushBuffers> buffers =
       common::layout_simple_push_buffers(s, grid_x, row_elems, e,
                                          quantization == Quantization::int4,
-                                         chunk_size);
+                                         chunk_bytes);
   if (!buffers) return common::error_code(Error::inbox_too_small);
+
+  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // launch's dynamic shared memory.
+  const int stage_step = kernels::primitives::stage::simple_step(
+      algorithm ==
+          kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
+      chunked, static_cast<int>(s.world), static_cast<int>(threads_per_block),
+      static_cast<int>(bytes_per_thread), static_cast<int>(e),
+      buffers->inbox.size_m, static_cast<int>(n));
+  const int stage_rows = kernels::primitives::stage::stage_rows(
+      stage_step, static_cast<int>(n),
+      static_cast<int>((input_size_m + grid_x - 1) / grid_x));
+  const int shared_memory_bytes =
+      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
+                                              static_cast<int>(e)) +
+      logits_bytes;
+
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
+      s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(block_x),
+          shared_memory_bytes) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
+
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
@@ -568,7 +612,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
+  // A wide row's logits (the op's), after the stage.
+  const int logits_bytes =
       n > tile_n || simple_two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
@@ -608,25 +653,6 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  hipFuncAttributes attributes;
-  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
-    return common::error_code(Error::hip_failed);
-  if (block_x > attributes.maxThreadsPerBlock)
-    return common::error_code(Error::block_too_large);
-  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
-      s.device.lds_bytes)
-    return common::error_code(Error::lds_too_large);
-  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
-    return common::error_code(Error::scratch_too_large);
-
-  int blocks_a_cu = 0;
-  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
-          &blocks_a_cu, kernel, static_cast<int>(block_x),
-          shared_memory_bytes) != hipSuccess)
-    return common::error_code(Error::hip_failed);
-  if (grid_x > blocks_a_cu * s.device.compute_units)
-    return common::error_code(Error::grid_not_resident);
-
   // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
   // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
   // The message a block sends a round, in elements: the one-shot's tile
@@ -639,11 +665,73 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
       !simple_two_shot
           ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
           : block_x / s.world * bytes_per_thread / e;
+  hipFuncAttributes attributes;
+  if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (block_x > attributes.maxThreadsPerBlock)
+    return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  // THE STAGE'S ROOM: a fused leaf's stage holds its range, as many whole
+  // rows as a step (stage.cuh), so a step is no more than the shared memory
+  // a block has at the grid's residency (the CU's, shared by the grid's
+  // blocks a CU, less the kernel's own) holds: chunk_size is capped to it.
+  const int64_t grid_blocks_a_cu =
+      (grid_x + s.device.compute_units - 1) / s.device.compute_units;
+  const int64_t stage_room = s.device.lds_bytes / grid_blocks_a_cu -
+                             static_cast<int64_t>(attributes.sharedSizeBytes) -
+                             logits_bytes;
+  const int64_t room_rows = stage_room / (n * e);
+  if (room_rows < 1) return common::error_code(Error::lds_too_large);
+  // A step of chunk rows, each `row_elems` a writer (two-shot) or one tile
+  // row (one-shot); its stage is step / n rows, at least one.
+  const int64_t step_row_elems =
+      (algorithm ==
+               kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+           ? s.world
+           : 1) *
+      row_elems;
+  const int64_t room_chunk_rows =
+      std::max<int64_t>(1, ((room_rows + 1) * n - 1) / step_row_elems);
+  const int64_t chunk_bytes = std::min<int64_t>(
+      chunk_size,
+      common::simple_chunk_bytes(room_chunk_rows, row_elems, e,
+                                 quantization == Quantization::int4));
   const std::optional<SimplePullBuffers> buffers =
       common::layout_simple_pull_buffers(s, grid_x, row_elems, e,
                                          quantization == Quantization::int4,
-                                         chunk_size);
+                                         chunk_bytes);
   if (!buffers) return common::error_code(Error::inbox_too_small);
+
+  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // launch's dynamic shared memory.
+  const int stage_step = kernels::primitives::stage::simple_step(
+      algorithm ==
+          kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
+      chunked, static_cast<int>(s.world), static_cast<int>(threads_per_block),
+      static_cast<int>(bytes_per_thread), static_cast<int>(e),
+      buffers->inbox.size_m, static_cast<int>(n));
+  const int stage_rows = kernels::primitives::stage::stage_rows(
+      stage_step, static_cast<int>(n),
+      static_cast<int>((input_size_m + grid_x - 1) / grid_x));
+  const int shared_memory_bytes =
+      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
+                                              static_cast<int>(e)) +
+      logits_bytes;
+
+  if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
+      s.device.lds_bytes)
+    return common::error_code(Error::lds_too_large);
+
+  int blocks_a_cu = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_a_cu, kernel, static_cast<int>(block_x),
+          shared_memory_bytes) != hipSuccess)
+    return common::error_code(Error::hip_failed);
+  if (grid_x > blocks_a_cu * s.device.compute_units)
+    return common::error_code(Error::grid_not_resident);
+
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
@@ -903,7 +991,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const bool two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
+  // A wide row's logits (the op's), after the stage.
+  const int logits_bytes =
       n > tile_n || two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
@@ -921,6 +1010,21 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         i.chunked == chunked)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // launch's dynamic shared memory.
+  const int stage_step = kernels::primitives::stage::lamport_step(
+      algorithm ==
+          kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
+      static_cast<int>(s.world), static_cast<int>(bytes_per_thread),
+      static_cast<int>(e));
+  const int stage_rows = kernels::primitives::stage::stage_rows(
+      stage_step, static_cast<int>(n),
+      static_cast<int>((input_size_m + grid_x - 1) / grid_x));
+  const int shared_memory_bytes =
+      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
+                                              static_cast<int>(e)) +
+      logits_bytes;
 
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
@@ -1196,7 +1300,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   if (block_output_ptr != nullptr && block_output_stride_m * e % pack != 0)
     return common::error_code(Error::row_stride_not_packs);
 
-  const int shared_memory_bytes =
+  // A wide row's logits (the op's), after the stage.
+  const int logits_bytes =
       n > tile_n ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
                  : 0;
 
@@ -1215,6 +1320,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
         i.chunked == chunked)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  // THE STAGE (stage.cuh): a range of whole rows, the leaf's, in the
+  // launch's dynamic shared memory.
+  const int stage_step = kernels::primitives::stage::ll_step(
+      chunked, static_cast<int>(row_threads),
+      static_cast<int>(bytes_per_thread), static_cast<int>(e),
+      static_cast<int>(n));
+  const int stage_rows = kernels::primitives::stage::stage_rows(
+      stage_step, static_cast<int>(n),
+      static_cast<int>((input_size_m + grid_x - 1) / grid_x));
+  const int shared_memory_bytes =
+      kernels::primitives::stage::stage_bytes(stage_rows, static_cast<int>(n),
+                                              static_cast<int>(e)) +
+      logits_bytes;
 
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)

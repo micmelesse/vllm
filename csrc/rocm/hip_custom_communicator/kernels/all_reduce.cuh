@@ -295,15 +295,16 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
       send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, last_step, offset, count);
-      // This rank's own part is read from the input and its sum written into
-      // the output: a rank's own part crosses no inbox.
+      // This rank's own part is read from the input and its sum kept in
+      // registers, then stored with the peers': a rank's own part crosses no
+      // inbox.
+      u32x4 own[BYTES_PER_THREAD / 16];
       recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          input_ptr, input_stride_m, input_stride_n, output_ptr,
-          output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
-          last_step, offset, count);
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, last_step, offset, count, own);
       recv_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, last_step, offset, count);
+          input_size_n, buffers, last_step, offset, count, own);
     }
   }
 }

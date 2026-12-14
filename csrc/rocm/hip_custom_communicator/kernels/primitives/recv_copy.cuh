@@ -782,13 +782,14 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 // bank of the range's step (the next after the one the block's last range
 // left, STEPS, written back once the range is read), each pack until no
 // element is the sentinel, then re-arms it, and stores it into the output at
-// part w. Wave `rank` has nothing to take: recv_reduce_send wrote this rank's
-// own part.
+// part w. Wave `rank` polls nothing: its part is this rank's own sum, `own`,
+// recv_reduce_send's.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
 DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
                      int64_t output_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
-                     uint32_t& last_step, int offset, int count) {
+                     uint32_t& last_step, int offset, int count,
+                     const u32x4 (&own)[BYTES_PER_THREAD / 16]) {
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
   static_assert(kWaveSize >= kStepWaves, "a wave writes the block's steps");
@@ -863,7 +864,11 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   rearm<kPacks>(from, peer != self, packs, lane);
 
   // Peer w's sum is part w of the range, written where it lies in the tensor.
-  if (peer != self) {
+  if (peer == self) {
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) __builtin_memcpy(&got[p], &own[p], 16);
+  }
+  {
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int col = lane + p * kWaveSize;

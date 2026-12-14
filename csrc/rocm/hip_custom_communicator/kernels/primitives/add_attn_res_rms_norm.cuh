@@ -1,10 +1,11 @@
 #pragma once
 
-// ADD_ATTN_RES_RMS_NORM ON ROWS WHOSE SUMS ARE IN THE OUTPUT: the op of
+// ADD_ATTN_RES_RMS_NORM ON ROWS WHOSE SUMS ARE IN THE STAGE: the op of
 // all_reduce_add_attn_res_rms_norm after its all-reduce, on rows [row0, row1)
-// of this block's. The op kernel calls it once a chunk, after the chunk's
-// communication (send, recv_reduce_send, recv_copy) has put the rows' sums in
-// the output. Nothing here knows a protocol or an inbox.
+// of this block's. The op kernel calls it once a range, after the range's
+// communication (its last step recv or recv_reduce) has put the rows' sums in
+// the block's stage in shared memory, row r at stage + (r - row0) * size_n.
+// Nothing here knows a protocol or an inbox.
 
 #include "constants.cuh"
 #include "types.cuh"
@@ -537,20 +538,23 @@ DINLINE void row_in_registers(
   }
 }
 
-// THE OP'S STEP on a row whose sums are stored in the output. A row the
+// THE OP'S STEP on a row whose sums are in the stage, at stage_row
+// (wide_logits: the block's shared memory for a wide row's logits, num_blocks
+// + 1 floats, after the stage). A row the
 // block's registers hold is read and taken there; a wider one a span a trip:
 // the prefix, the softmax's logits over the spans (kept in the block's
 // shared memory), the output's norm over the spans, the output.
 template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int K, int P,
           bool CHUNKED, typename DTYPE>
-DINLINE void row_stored(
-    const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
-    int64_t blocks_stride_m, int64_t blocks_stride_r,
-    const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
-    const DTYPE* output_norm_weight_ptr, DTYPE* prefix_output_ptr,
-    int64_t prefix_output_stride_m, DTYPE* output_ptr, int64_t output_stride_m,
-    DTYPE* block_output_ptr, int64_t block_output_stride_m, int input_size_m,
-    int input_size_n, int offs_m, int num_blocks, float eps, float output_eps) {
+DINLINE void row_staged(
+    const DTYPE* stage_row, float* wide_logits, const DTYPE* prefix_ptr,
+    int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
+    int64_t blocks_stride_r, const DTYPE* norm_weight_ptr,
+    const DTYPE* qk_weight_ptr, const DTYPE* output_norm_weight_ptr,
+    DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
+    int64_t output_stride_m, DTYPE* block_output_ptr,
+    int64_t block_output_stride_m, int input_size_m, int input_size_n,
+    int offs_m, int num_blocks, float eps, float output_eps) {
   // The block's threads counted flat, row after row of threads: a Simple
   // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
   // rows_per_block rows.
@@ -562,8 +566,6 @@ DINLINE void row_stored(
   const int lane = thread;
   constexpr int tile_n = K * P * kThreads;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
-  const DTYPE* const sum_ptr = output_ptr;
-  const int64_t sum_stride_m = output_stride_m;
   if constexpr (CHUNKED) {
     const int n_all = input_size_n;
     for (int c = 0; c < n_all; c += tile_n) {
@@ -572,20 +574,12 @@ DINLINE void row_stored(
         // This thread's packs of the row's span, into registers (a pack past
         // the row reads the row's last).
         using Pack = vec<DTYPE, P>;
-        const Pack* const row_from = reinterpret_cast<const Pack*>(sum_ptr);
+        const Pack* const row_from = reinterpret_cast<const Pack*>(stage_row);
 #pragma unroll
         for (int q = 0; q < K; ++q) {
           const int column = (c) / P + lane + q * kThreads;
           const int at_pack = column < (n_all) / P ? column : (n_all) / P - 1;
-          int64_t at_elem = int64_t{offs_m} * ((sum_stride_m) / P) + at_pack;
-          asm volatile("" : "+v"(at_elem));
-          Pack loaded;
-          if constexpr (sizeof(Pack) == 16) {
-            const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
-            __builtin_memcpy(&loaded, &raw, 16);
-          } else {
-            loaded = row_from[at_elem];
-          }
+          const Pack loaded = row_from[at_pack];
           __builtin_memcpy((d)[0][q], &loaded, sizeof(loaded));
         }
         asm volatile("" ::: "memory");
@@ -690,7 +684,6 @@ DINLINE void row_stored(
       }
     }
 
-    extern __shared__ float wide_logits[];
     const int sources = num_blocks + 1;
     float softmax_max[ROWS], softmax_denominator[ROWS];
 #pragma unroll
@@ -1215,21 +1208,13 @@ DINLINE void row_stored(
       // This thread's packs of the row's span, into registers (a pack past the
       // row reads the row's last).
       using Pack = vec<DTYPE, P>;
-      const Pack* const row_from = reinterpret_cast<const Pack*>(sum_ptr);
+      const Pack* const row_from = reinterpret_cast<const Pack*>(stage_row);
 #pragma unroll
       for (int q = 0; q < K; ++q) {
         const int column = (0) / P + lane + q * kThreads;
         const int at_pack =
             column < (input_size_n) / P ? column : (input_size_n) / P - 1;
-        int64_t at_elem = int64_t{offs_m} * ((sum_stride_m) / P) + at_pack;
-        asm volatile("" : "+v"(at_elem));
-        Pack loaded;
-        if constexpr (sizeof(Pack) == 16) {
-          const u32x4 raw = *(const global_u32x4*)(row_from + at_elem);
-          __builtin_memcpy(&loaded, &raw, 16);
-        } else {
-          loaded = row_from[at_elem];
-        }
+        const Pack loaded = row_from[at_pack];
         __builtin_memcpy((sum)[0][q], &loaded, sizeof(loaded));
       }
       asm volatile("" ::: "memory");
@@ -1247,8 +1232,9 @@ DINLINE void row_stored(
 template <int TILE_K, bool CHUNKED, typename DTYPE, int TILE_N, int BLOCK_X,
           int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void add_attn_res_rms_norm(
-    int row0, int row1, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
-    const DTYPE* blocks_ptr, int64_t blocks_stride_m, int64_t blocks_stride_r,
+    int row0, int row1, const DTYPE* stage, float* wide_logits,
+    const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
+    int64_t blocks_stride_m, int64_t blocks_stride_r,
     const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
     const DTYPE* output_norm_weight_ptr, DTYPE* prefix_output_ptr,
     int64_t prefix_output_stride_m, DTYPE* output_ptr, int64_t output_stride_m,
@@ -1259,17 +1245,19 @@ DINLINE void add_attn_res_rms_norm(
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
-  // The rows' sums were stored by the block's threads: the stores have
-  // landed, and every thread sees them.
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  // The rows' sums were stored into the stage by the block's threads: every
+  // thread sees them.
   __syncthreads();
   for (int row = row0; row < row1; ++row)
-    row_stored<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, CHUNKED, DTYPE>(
-        prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
-        blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
-        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
-        block_output_ptr, block_output_stride_m, size_m, size_n, row,
-        num_blocks, eps, output_eps);
+    row_staged<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, CHUNKED, DTYPE>(
+        stage + (row - row0) * size_n, wide_logits, prefix_ptr, prefix_stride_m,
+        blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
+        qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
+        prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
+        block_output_stride_m, size_m, size_n, row, num_blocks, eps,
+        output_eps);
+  // Every thread's reads of the stage done: the next range may store into it.
+  __syncthreads();
 }
 
 }  // namespace

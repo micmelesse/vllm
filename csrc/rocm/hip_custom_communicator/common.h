@@ -45,6 +45,15 @@ constexpr int64_t simple_rows_a_chunk(int64_t world, int64_t row_elems,
   return rows;
 }
 
+// The chunk_bytes of `rows` Simple chunk rows (simple_rows_a_chunk's
+// inverse: it gives `rows` back, or fewer).
+constexpr int64_t simple_chunk_bytes(int64_t rows, int64_t row_elems,
+                                     int64_t elem_bytes, bool quantize_int4) {
+  return quantize_int4
+             ? rows * (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes)
+             : rows * row_elems * elem_bytes;
+}
+
 template <typename ERROR>
 std::optional<int64_t> error_code(ERROR error) {
   return static_cast<int64_t>(error);

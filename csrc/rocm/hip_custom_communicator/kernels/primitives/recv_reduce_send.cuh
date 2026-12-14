@@ -1345,15 +1345,14 @@ DINLINE void simple_pull(int size_m, int size_n,
 // wave `rank` reads this rank's own copy from the input. Every wave then has
 // every copy (through shared memory), sums them in float, in rank order,
 // rounded once, and sends the sum to its peer in the bank of the step after;
-// wave `rank` writes it into the output. The data is the signal: there is no
-// wait and nothing is posted.
+// wave `rank` keeps it, in `own` (the recv after stores it with the peers'
+// sums). The data is the signal: there is no wait and nothing is posted.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
-                     int64_t input_stride_n, DTYPE* output_ptr,
-                     int64_t output_stride_m, int64_t output_stride_n,
-                     int size_m, int size_n,
+                     int64_t input_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
-                     uint32_t& last_step, int offset, int count) {
+                     uint32_t& last_step, int offset, int count,
+                     u32x4 (&own)[BYTES_PER_THREAD / 16]) {
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -1492,25 +1491,10 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 
   // The sum to the peer, at this rank's slot of its inbox, in the next step's
-  // bank; with the wave's own rank, into the output.
+  // bank; the wave of this rank's own part keeps it.
   if (peer == self) {
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) {
-        const int n = self * (slice / kPackElems) + col;
-        if (n < count / kPackElems) {
-          const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-          DTYPE* to = output_ptr + e * output_stride_n;
-          if (output_stride_m != int64_t{size_n} * output_stride_n) {
-            const int64_t row = e / size_n;
-            to = output_ptr + row * output_stride_m +
-                 (e - row * size_n) * output_stride_n;
-          }
-          unaligned_store(sum[p], to);
-        }
-      }
-    }
+    for (int p = 0; p < kPacks; ++p) __builtin_memcpy(&own[p], &sum[p], 16);
     return;
   }
   const uint32_t next = step == kLastStep ? 3u : step + 1u;
