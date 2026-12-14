@@ -16,11 +16,12 @@ using namespace constants;
 // The all-reduce on simple_push: its algorithm, quantization and knobs. A
 // block is threads_per_block threads in one row, a tile threads_per_block by
 // bytes_per_thread; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a phase carries chunk_size bytes to a peer (REGIONS).
+// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
+// holds one a bank).
 ErrorCode all_reduce_simple_push(
     int64_t state, torch::Tensor& input, torch::Tensor& output,
     const std::string& algorithm_name, const std::string& quantization_name,
-    int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
+    int64_t bytes_per_thread, int64_t threads_per_block, int64_t bytes_per_step,
     int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
@@ -32,7 +33,7 @@ ErrorCode all_reduce_simple_push(
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v : {bytes_per_thread, threads_per_block, chunk_size,
+  for (const int64_t v : {bytes_per_thread, threads_per_block, bytes_per_step,
                           waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
@@ -111,26 +112,36 @@ ErrorCode all_reduce_simple_push(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
-  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
-  const int64_t elems = pack_bytes / e;
-  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
-      two_shot, s.world, block_x, bytes_per_thread, e);
-  // A row of the inbox: the two-shot's no longer than its share. A phase is
-  // as many of a block's tiles as a chunk has rows (REGIONS).
-  int64_t layout_row_elems = row_elems;
-  if (two_shot) {
-    const int64_t unit = quantize_int4 ? kInt4Group : elems;
-    const int64_t total = m * n;
-    const int64_t units = (total + unit - 1) / unit;
-    const int64_t slice = (units + s.world - 1) / s.world * unit;
-    layout_row_elems = std::min(row_elems, slice);
-  }
+  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
+  // whole passes of the block. The inbox holds a step's part a bank
+  // (REGIONS), a pass a row: the two-shot's a lane group's, no longer than
+  // the call's part.
+  const int64_t bytes_per_block = kernels::primitives::common::bytes_per_block(
+      threads_per_block, bytes_per_thread);
+  if (bytes_per_step < bytes_per_block || bytes_per_step % bytes_per_block != 0)
+    return common::error_code(Error::field_out_of_range);
+  const int elems_per_unit =
+      static_cast<int>(quantize_int4 ? kInt4Group : pack_bytes / e);
+  const int parts = two_shot ? s.world : 1;
+  const int elems_per_pass =
+      static_cast<int>(kernels::primitives::common::elems_per_pass(
+          two_shot, s.world, block_x, bytes_per_thread, e));
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(0, static_cast<int>(bytes_per_step / e),
+                                        elems_per_unit, parts, elems_per_pass)
+          .passes_per_part;
+  const int64_t elems_per_row =
+      two_shot ? std::min<int64_t>(elems_per_pass,
+                                   kernels::primitives::common::part(
+                                       0, static_cast<int>(m * n),
+                                       elems_per_unit, parts, elems_per_pass)
+                                       .elems_per_part)
+               : elems_per_pass;
   // simple_push copies its input into the inbox, captured or not.
   const ZeroCopyInputs zero_copy_inputs = common::no_zero_copy_inputs();
   const std::optional<SimplePushBuffers> buffers =
-      common::layout_simple_push_buffers(s, grid_x, layout_row_elems, e,
-                                         quantize_int4, chunk_size);
+      common::layout_simple_push_buffers(s, grid_x, elems_per_row, e,
+                                         quantize_int4, passes_per_part);
   if (!buffers) return common::error_code(Error::inbox_too_small);
   void* kernel = nullptr;
 
@@ -190,7 +201,7 @@ ErrorCode all_reduce_simple_push(
 ErrorCode all_reduce_simple_pull(
     int64_t state, torch::Tensor& input, torch::Tensor& output,
     const std::string& algorithm_name, const std::string& quantization_name,
-    int64_t bytes_per_thread, int64_t threads_per_block, int64_t chunk_size,
+    int64_t bytes_per_thread, int64_t threads_per_block, int64_t bytes_per_step,
     int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
@@ -202,7 +213,7 @@ ErrorCode all_reduce_simple_pull(
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v : {bytes_per_thread, threads_per_block, chunk_size,
+  for (const int64_t v : {bytes_per_thread, threads_per_block, bytes_per_step,
                           waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
@@ -281,21 +292,31 @@ ErrorCode all_reduce_simple_pull(
   const bool tail = quantize_int4 &&
                     (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
 
-  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
-  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
-  const int64_t elems = pack_bytes / e;
-  const int64_t row_elems = kernels::primitives::common::elems_per_pass(
-      two_shot, s.world, block_x, bytes_per_thread, e);
-  // A row of the inbox: the two-shot's no longer than its share. A phase is
-  // as many of a block's tiles as a chunk has rows (REGIONS).
-  int64_t layout_row_elems = row_elems;
-  if (two_shot) {
-    const int64_t unit = quantize_int4 ? kInt4Group : elems;
-    const int64_t total = m * n;
-    const int64_t units = (total + unit - 1) / unit;
-    const int64_t slice = (units + s.world - 1) / s.world * unit;
-    layout_row_elems = std::min(row_elems, slice);
-  }
+  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
+  // whole passes of the block. The inbox holds a step's part a bank
+  // (REGIONS), a pass a row: the two-shot's a lane group's, no longer than
+  // the call's part.
+  const int64_t bytes_per_block = kernels::primitives::common::bytes_per_block(
+      threads_per_block, bytes_per_thread);
+  if (bytes_per_step < bytes_per_block || bytes_per_step % bytes_per_block != 0)
+    return common::error_code(Error::field_out_of_range);
+  const int elems_per_unit =
+      static_cast<int>(quantize_int4 ? kInt4Group : pack_bytes / e);
+  const int parts = two_shot ? s.world : 1;
+  const int elems_per_pass =
+      static_cast<int>(kernels::primitives::common::elems_per_pass(
+          two_shot, s.world, block_x, bytes_per_thread, e));
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(0, static_cast<int>(bytes_per_step / e),
+                                        elems_per_unit, parts, elems_per_pass)
+          .passes_per_part;
+  const int64_t elems_per_row =
+      two_shot ? std::min<int64_t>(elems_per_pass,
+                                   kernels::primitives::common::part(
+                                       0, static_cast<int>(m * n),
+                                       elems_per_unit, parts, elems_per_pass)
+                                       .elems_per_part)
+               : elems_per_pass;
   // A captured exact two-shot is zero-copy, its build's ZERO_COPY
   // twin: its input takes the next slot of the input tables
   // (ZeroCopyInputTables), which the launch reads and register_graph fills
@@ -315,8 +336,8 @@ ErrorCode all_reduce_simple_pull(
                       input_stride_n, input_size_m, input_size_n)
                 : common::no_zero_copy_inputs();
   const std::optional<SimplePullBuffers> buffers =
-      common::layout_simple_pull_buffers(s, grid_x, layout_row_elems, e,
-                                         quantize_int4, chunk_size);
+      common::layout_simple_pull_buffers(s, grid_x, elems_per_row, e,
+                                         quantize_int4, passes_per_part);
   if (!buffers) return common::error_code(Error::inbox_too_small);
   void* kernel = nullptr;
 

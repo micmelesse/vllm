@@ -1,8 +1,8 @@
 #pragma once
 
-// A two-shot's last step: the peers' sums of the block's chunk in, written to
+// A two-shot's last step: the peers' sums of the block's step in, written to
 // the output. One function a protocol (recv_copy_<protocol>), each all of its
-// protocol: the wait, where the chunk's pieces are, the pieces moved, the post.
+// protocol: the wait, where the step's pieces are, the pieces moved, the post.
 // The public function only picks the protocol's.
 
 #include "common.cuh"
@@ -275,7 +275,7 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
   protocol_buffers.step = next;
 }
 
-// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// AN INT4 PAYLOAD IN AN INBOX REGION: a step's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
@@ -358,7 +358,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
               : ((InboxTable)protocol_buffers.inbox
                      .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                 stride_m = protocol_buffers.inbox.stride_m,
                 stride_n = protocol_buffers.inbox.stride_n;
@@ -373,7 +373,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                     : 0;
   // The step's passes.
   for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = pass * kElemsPerLaneGroup;
@@ -615,7 +615,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                     (char*)reinterpret_cast<__attribute__((
                         address_space(1))) char*>(inbox_of_lane))) +
       region;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                 stride_m = protocol_buffers.inbox.stride_m,
                 stride_n = protocol_buffers.inbox.stride_n;
@@ -630,7 +630,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                     : 0;
   // The step's passes.
   for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     [[maybe_unused]] const int row = 0;
     const int lo = pass * kElemsPerLaneGroup;

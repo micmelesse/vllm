@@ -1,8 +1,8 @@
 #pragma once
 
-// A one-shot's first step: every peer the block's whole chunk.
+// A one-shot's first step: every peer the block's whole step.
 // One function a protocol (send_all_<protocol>), each all of its protocol: the
-// wait, where the chunk's pieces are, the pieces moved, the post. The public
+// wait, where the step's pieces are, the pieces moved, the post. The public
 // function only picks the protocol's.
 
 #include "common.cuh"
@@ -514,7 +514,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(next % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t slot_offset = region + int64_t{self} *
                                            protocol_buffers.inbox.stride_slot *
                                            int64_t{sizeof(DTYPE)};
@@ -523,7 +523,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];
@@ -638,7 +638,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(next % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t slot_bytes =
       protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
   const uint32_t row_bytes = static_cast<uint32_t>(
@@ -652,7 +652,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE mine[1][kPacks][kPackElems];

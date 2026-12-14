@@ -1,8 +1,8 @@
 #pragma once
 
-// A one-shot's last step: every peer's copy of the block's chunk in, summed,
+// A one-shot's last step: every peer's copy of the block's step in, summed,
 // written to the output. One function a protocol (recv_reduce_copy_<protocol>),
-// each all of its protocol: the wait, where the chunk's pieces are, the pieces
+// each all of its protocol: the wait, where the step's pieces are, the pieces
 // moved, the post. The public function only picks the protocol's.
 
 #include "common.cuh"
@@ -461,7 +461,7 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
   protocol_buffers.step = next;
 }
 
-// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// AN INT4 PAYLOAD IN AN INBOX REGION: a step's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
@@ -907,7 +907,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
               : ((InboxTable)protocol_buffers.inbox
                      .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const uint32_t slot_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
   const uint32_t row_bytes = static_cast<uint32_t>(
@@ -915,7 +915,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
@@ -1006,7 +1006,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const uint32_t slot_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
   const uint32_t row_bytes = static_cast<uint32_t>(
@@ -1014,7 +1014,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 
   // The phase's tiles.
   for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
     const int cols = min(kTileN, count - tile * kTileN);
     DTYPE copies[WORLD][1][kPacks][kPackElems];

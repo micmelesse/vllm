@@ -16,12 +16,12 @@ namespace hip_custom_communicator::common {
 
 using namespace types;
 
-// AN INT4 PAYLOAD'S SIZES and A SIMPLE CHUNK'S ROWS: the leaves' own
+// AN INT4 PAYLOAD'S SIZES and THE INBOX's bytes a peer: the leaves' own
 // (kernels/primitives/common.cuh), so the host and the kernels agree.
+using kernels::primitives::common::inbox_bytes_per_peer;
 using kernels::primitives::common::int4_groups;
 using kernels::primitives::common::int4_payload_bytes;
 using kernels::primitives::common::int4_scales_offset;
-using kernels::primitives::common::simple_rows_a_chunk;
 
 template <typename ERROR>
 std::optional<int64_t> error_code(ERROR error) {
@@ -103,26 +103,26 @@ inline std::optional<LlBuffers> layout_ll_buffers(
 }
 
 // simple_push's: fixed regions (REGIONS), a block's own in each of
-// kSimpleBanks banks (a phase a bank), each the region's chunk a writer. A
-// launch's rows fill its own chunk (`chunk_bytes`, its config's chunk_size, at
-// most the region's; a row counted at its exact width), as many of a block's
-// tiles a phase as it has rows (a tile a row). An INT4 payload's values and
-// scales for every slot fit the chunks its exact rows would fill.
+// kSimpleBanks banks (a step a bank), each the region's slot a writer. A
+// launch's step fills passes_per_part rows of its slot, a pass a row, what
+// they take a peer (inbox_bytes_per_peer: exact, or the INT4 payload) at most
+// the region's slot.
 inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
-    const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
-    bool quantize_int4, int64_t chunk_bytes) {
+    const CommsState& s, int64_t blocks, int64_t elems_per_row,
+    int64_t elem_bytes, bool quantize_int4, int64_t passes_per_part) {
   const SimplePushMemory& m = s.symmetric.simple_push;
-  if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
-  const int64_t rows_a_chunk = simple_rows_a_chunk(
-      s.world, row_elems, elem_bytes, quantize_int4, chunk_bytes);
-  if (rows_a_chunk < 1 || blocks > m.blocks || blocks > s.symmetric.max_blocks)
+  if (passes_per_part < 1 ||
+      inbox_bytes_per_peer(s.world, passes_per_part, elems_per_row, elem_bytes,
+                           quantize_int4) > m.slot_bytes ||
+      blocks > m.blocks || blocks > s.symmetric.max_blocks)
     return std::nullopt;
-  const int64_t stride_bank = s.world * m.chunk_bytes;
+  const int64_t stride_bank = s.world * m.slot_bytes;
   return SimplePushBuffers{
       s.rank,
-      {m.inbox_ptr_array, s.world, rows_a_chunk * row_elems, row_elems,
-       int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
-       static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
+      {m.inbox_ptr_array, s.world, passes_per_part * elems_per_row,
+       elems_per_row, int64_t{1}, s.world, static_cast<int>(passes_per_part),
+       static_cast<int>(elems_per_row), kSimpleBanks * stride_bank,
+       stride_bank},
       {m.counters_ptr_array, s.world, s.symmetric.max_blocks * s.world,
        int64_t{s.world}, int64_t{1}, static_cast<int>(s.symmetric.max_blocks),
        s.world},
@@ -136,20 +136,21 @@ inline std::optional<SimplePushBuffers> layout_simple_push_buffers(
 
 // simple_pull's: as simple_push's, of its own inbox and counters.
 inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
-    const CommsState& s, int64_t blocks, int64_t row_elems, int64_t elem_bytes,
-    bool quantize_int4, int64_t chunk_bytes) {
+    const CommsState& s, int64_t blocks, int64_t elems_per_row,
+    int64_t elem_bytes, bool quantize_int4, int64_t passes_per_part) {
   const SimplePullMemory& m = s.symmetric.simple_pull;
-  if (chunk_bytes < 1 || chunk_bytes > m.chunk_bytes) return std::nullopt;
-  const int64_t rows_a_chunk = simple_rows_a_chunk(
-      s.world, row_elems, elem_bytes, quantize_int4, chunk_bytes);
-  if (rows_a_chunk < 1 || blocks > m.blocks || blocks > s.symmetric.max_blocks)
+  if (passes_per_part < 1 ||
+      inbox_bytes_per_peer(s.world, passes_per_part, elems_per_row, elem_bytes,
+                           quantize_int4) > m.slot_bytes ||
+      blocks > m.blocks || blocks > s.symmetric.max_blocks)
     return std::nullopt;
-  const int64_t stride_bank = s.world * m.chunk_bytes;
+  const int64_t stride_bank = s.world * m.slot_bytes;
   return SimplePullBuffers{
       s.rank,
-      {m.inbox_ptr_array, s.world, rows_a_chunk * row_elems, row_elems,
-       int64_t{1}, s.world, static_cast<int>(rows_a_chunk),
-       static_cast<int>(row_elems), kSimpleBanks * stride_bank, stride_bank},
+      {m.inbox_ptr_array, s.world, passes_per_part * elems_per_row,
+       elems_per_row, int64_t{1}, s.world, static_cast<int>(passes_per_part),
+       static_cast<int>(elems_per_row), kSimpleBanks * stride_bank,
+       stride_bank},
       {m.counters_ptr_array, s.world, s.symmetric.max_blocks * s.world,
        int64_t{s.world}, int64_t{1}, static_cast<int>(s.symmetric.max_blocks),
        s.world},

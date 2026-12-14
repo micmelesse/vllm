@@ -235,7 +235,7 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 isinstance(c, AllReduceSimplePushConfig | AllReduceSimplePullConfig)
                 and c.quantization == q
             ):
-                builds.setdefault(replace(c, blocks_per_grid=1, chunk_size=1), c)
+                builds.setdefault(replace(c, blocks_per_grid=1, bytes_per_step=1), c)
         for rows in NUM_TOKENS:
             for dtype in DTYPES:
                 xs = [

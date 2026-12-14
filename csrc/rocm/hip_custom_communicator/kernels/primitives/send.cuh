@@ -1,8 +1,8 @@
 #pragma once
 
-// A two-shot's first step: each peer its share of the block's chunk.
+// A two-shot's first step: each peer its share of the block's step.
 // One function a protocol (send_<protocol>), each all of its protocol: where
-// the chunk's pieces go, the pieces moved, the post. The public function only
+// the step's pieces go, the pieces moved, the post. The public function only
 // picks the protocol's.
 
 #include "common.cuh"
@@ -251,7 +251,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(next % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                 stride_m = protocol_buffers.inbox.stride_m,
                 stride_n = protocol_buffers.inbox.stride_n;
@@ -303,7 +303,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   if constexpr (ZERO_COPY) {
     (void)output;
     (void)slot;
-    (void)rows_a_chunk;
+    (void)rows_per_slot;
     (void)stride_m;
     (void)stride_n;
     (void)share_w;
@@ -311,7 +311,7 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
   } else {
     // The step's passes.
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
@@ -549,7 +549,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
         int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
         static_cast<int64_t>(next % kSimpleBanks) *
             protocol_buffers.inbox.stride_bank;
-    const int rows_a_chunk = protocol_buffers.inbox.size_m;
+    const int rows_per_slot = protocol_buffers.inbox.size_m;
     const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                   stride_m = protocol_buffers.inbox.stride_m,
                   stride_n = protocol_buffers.inbox.stride_n;
@@ -572,7 +572,7 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                       : 0;
     // The step's passes.
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;

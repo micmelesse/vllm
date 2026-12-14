@@ -169,8 +169,8 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
 // __shared__ declaration or a pointer into one, is shared_<what>.
 
 // AN INT4 PAYLOAD'S SIZES: its groups, where its scales start after its
-// values, and its bytes. The host lays out an inbox by them; the leaves size
-// their chunks by them.
+// values, and its bytes. The host lays out an inbox by them; the leaves find
+// a row's scales by them.
 __host__ __device__ constexpr int64_t int4_groups(int64_t n) {
   return (n + kInt4Group - 1) / kInt4Group;
 }
@@ -267,22 +267,6 @@ __host__ __device__ constexpr int elems_per_span(int elems_per_block,
   return (elems_per_block + elems_per_pack * threads_per_block - 1) /
          (elems_per_pack * threads_per_block) * elems_per_pack *
          threads_per_block;
-}
-
-// A Simple chunk's rows: as many as chunk_bytes holds, a row counted at what
-// crosses (inbox_bytes).
-__host__ __device__ constexpr int64_t simple_rows_a_chunk(int64_t world,
-                                                          int64_t row_elems,
-                                                          int64_t elem_bytes,
-                                                          bool quantize_int4,
-                                                          int64_t chunk_bytes) {
-  if (!quantize_int4) return chunk_bytes / (row_elems * elem_bytes);
-  int64_t rows =
-      chunk_bytes / (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
-  while (rows > 0 &&
-         int4_payload_bytes(world * rows, row_elems) > world * chunk_bytes)
-    --rows;
-  return rows;
 }
 
 // THE STAGE: a fused op's sums on chip, one step. A fused leaf's last

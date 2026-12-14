@@ -2,7 +2,7 @@
 
 // Opens the communicator: allocates its buffers and maps every peer's over IPC.
 // The Simple inboxes' regions (REGIONS, kernels/primitives/types.cuh) are the
-// caller's: simple_blocks blocks', chunk_bytes a writer in each bank.
+// caller's: simple_blocks blocks', simple_slot_bytes a writer in each bank.
 
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
@@ -18,8 +18,9 @@ using namespace types;
 using namespace constants;
 
 OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
-              int64_t max_cols, int64_t simple_blocks, int64_t chunk_bytes,
-              int64_t input_table_slots, double timeout_seconds) {
+              int64_t max_cols, int64_t simple_blocks,
+              int64_t simple_slot_bytes, int64_t input_table_slots,
+              double timeout_seconds) {
   c10::intrusive_ptr<c10d::ProcessGroup> process_group;
   try {
     process_group = c10d::resolve_process_group(group);
@@ -35,8 +36,8 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   if (rank < 0 || rank >= world ||
       std::find(kWorlds.begin(), kWorlds.end(), world) == kWorlds.end())
     return {common::error_code(Error::world_not_built), 0, ""};
-  if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 || chunk_bytes < 1 ||
-      input_table_slots < 1)
+  if (max_rows < 1 || max_cols < 1 || simple_blocks < 1 ||
+      simple_slot_bytes < 1 || input_table_slots < 1)
     return {common::error_code(Error::field_not_positive), 0, ""};
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, static_cast<int>(device)) != hipSuccess) {
@@ -92,7 +93,7 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
       kLamportBanks * lamport_blocks * world * slot_bytes;
   // The Simple inboxes' regions (REGIONS): no more blocks than the counters
   // hold, and each region where an INT4 payload's scales align.
-  if (simple_blocks > max_blocks || chunk_bytes % kInt4ScalesAlign != 0)
+  if (simple_blocks > max_blocks || simple_slot_bytes % kInt4ScalesAlign != 0)
     return {common::error_code(Error::field_out_of_range), 0, ""};
 
   const int64_t scratch_shares = 16;
@@ -135,16 +136,18 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   lamport.slot_bytes = slot_bytes;
   lamport.bytes = lamport_bytes;
   // A Simple inbox (REGIONS): a block's own region in each of its banks (a
-  // phase a bank, sync), a chunk a writer; its counters after it.
+  // step a bank, sync), a slot a writer; its counters after it.
   SimplePushMemory& simple_push = symmetric.simple_push;
   simple_push.blocks = simple_blocks;
-  simple_push.chunk_bytes = chunk_bytes;
-  simple_push.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
+  simple_push.slot_bytes = simple_slot_bytes;
+  simple_push.inbox_bytes =
+      simple_blocks * kSimpleBanks * world * simple_slot_bytes;
   simple_push.counters_bytes = counters_bytes;
   SimplePullMemory& simple_pull = symmetric.simple_pull;
   simple_pull.blocks = simple_blocks;
-  simple_pull.chunk_bytes = chunk_bytes;
-  simple_pull.inbox_bytes = simple_blocks * kSimpleBanks * world * chunk_bytes;
+  simple_pull.slot_bytes = simple_slot_bytes;
+  simple_pull.inbox_bytes =
+      simple_blocks * kSimpleBanks * world * simple_slot_bytes;
   simple_pull.counters_bytes = counters_bytes;
   s->zero_copy_input_tables.slots = input_table_slots;
 

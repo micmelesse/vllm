@@ -1,8 +1,8 @@
 #pragma once
 
-// A two-shot's second step: the peers' parts of the block's chunk in, their sum
+// A two-shot's second step: the peers' parts of the block's step in, their sum
 // out to every peer. One function a protocol (recv_reduce_send_<protocol>),
-// each all of its protocol: the wait, where the chunk's pieces are, the pieces
+// each all of its protocol: the wait, where the step's pieces are, the pieces
 // moved, the post. The public function only picks the protocol's.
 
 #include "common.cuh"
@@ -386,7 +386,7 @@ DINLINE void post(BUFFERS& protocol_buffers) {
   }
 }
 
-// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// AN INT4 PAYLOAD IN AN INBOX REGION: a step's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
@@ -456,7 +456,7 @@ DINLINE void simple_push(int size_m, int size_n,
   // The reads that follow are of what the peers wrote before their posts.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
-  // The block's own regions (a chunk a slot): the read passes', in the step's
+  // The block's own regions (a slot a writer): the read passes', in the step's
   // bank (the wait's); the sent ones', in the next step's.
   const int64_t block_region =
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block;
@@ -468,7 +468,7 @@ DINLINE void simple_push(int size_m, int size_n,
       block_region +
       static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                 stride_m = protocol_buffers.inbox.stride_m,
                 stride_n = protocol_buffers.inbox.stride_n;
@@ -566,7 +566,7 @@ DINLINE void simple_push(int size_m, int size_n,
     for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
       const int k = k0 + q, pass = k;
       if (k >= in_phase) continue;
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
@@ -651,7 +651,7 @@ DINLINE void simple_push(int size_m, int size_n,
     }
   } else {
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
@@ -932,7 +932,7 @@ DINLINE void simple_pull(int size_m, int size_n,
   // (ZERO_COPY: before the launch, so no acquire is needed).
   if constexpr (!ZERO_COPY) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 
-  // The block's own regions (a chunk a slot): the read passes', in the step's
+  // The block's own regions (a slot a writer): the read passes', in the step's
   // bank (the wait's); the sent ones', in the next step's.
   const int64_t block_region =
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block;
@@ -944,7 +944,7 @@ DINLINE void simple_pull(int size_m, int size_n,
       block_region +
       static_cast<int64_t>((protocol_buffers.step + 1u) % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const int64_t stride_slot = protocol_buffers.inbox.stride_slot,
                 stride_m = protocol_buffers.inbox.stride_m,
                 stride_n = protocol_buffers.inbox.stride_n;
@@ -1039,7 +1039,7 @@ DINLINE void simple_pull(int size_m, int size_n,
     for (int k0 = 0; k0 < in_phase; k0 += WORLD) {
       const int k = k0 + q, pass = k;
       if (k >= in_phase) continue;
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
@@ -1124,7 +1124,7 @@ DINLINE void simple_pull(int size_m, int size_n,
     }
   } else {
     for (int pass = 0, k = 0; pass < passes_per_part; ++pass, ++k) {
-      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+      if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
         common::report_error(__FILE__, __LINE__);
       [[maybe_unused]] const int row = 0;
       const int lo = pass * kElemsPerLaneGroup;
