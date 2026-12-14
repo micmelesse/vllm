@@ -157,7 +157,7 @@ class Error(IntEnum):
     peers_not_opened = 41
     no_such_protocol = 42
     graph_unknown = 43
-    block_rows_do_not_divide_world = 44
+    peers_per_group_do_not_divide_world = 44
     row_past_step = 45
 
     no_problem_size = 100
@@ -305,9 +305,9 @@ class AllReduceAddRmsNormLamportConfig:
 
 
 # The all-reduce with RMSNorm on LL: the one-shot, exact. A block is
-# rows_per_block rows of threads, each a share of the peers, its
-# threads_per_block / rows_per_block threads covering a tile of
-# bytes_per_thread each; the grid is blocks_per_grid blocks, a band of whole
+# world / peers_per_group groups (rows) of threads, each group
+# peers_per_group peers', its threads moving a pass of bytes_per_thread
+# each; the grid is blocks_per_grid blocks, a band of whole
 # rows each.
 # bytes_per_step is a step's bytes of input, the stage, as many whole rows as
 # it holds, several of the protocol's exchanges.
@@ -317,15 +317,19 @@ class AllReduceAddRmsNormLLConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Its groups share the world's peers and its block's threads evenly:
+        built and launched at the worlds where peers_per_group divides the
+        world and its world / peers_per_group groups divide its threads."""
+        return (
+            world % self.peers_per_group == 0
+            and self.threads_per_block % (world // self.peers_per_group) == 0
+        )
 
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: RMSNorm on Lamport's
@@ -349,16 +353,20 @@ class AllReduceAddAttnResRmsNormLLConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     attn_res_blocks_per_step: int
     bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Its groups share the world's peers and its block's threads evenly:
+        built and launched at the worlds where peers_per_group divides the
+        world and its world / peers_per_group groups divide its threads."""
+        return (
+            world % self.peers_per_group == 0
+            and self.threads_per_block % (world // self.peers_per_group) == 0
+        )
 
 
 # The all-reduce on Lamport: 16-byte packs. A block is a wave a peer (64 by
@@ -378,25 +386,28 @@ class AllReduceLamportConfig:
 
 
 # The all-reduce on LL: the one-shot, exact or INT4. A block is
-# rows_per_block rows of threads, each a share of the peers (world / rows
-# each), its threads_per_block / rows_per_block threads covering a tile of
-# bytes_per_thread each; the grid is blocks_per_grid blocks, each taking
-# tiles b, b + grid, ... Each knob a whole number from 1, checked by the host
-# and by builds.py.
+# world / peers_per_group groups (rows) of threads, each group
+# peers_per_group peers', its threads moving a pass of bytes_per_thread each;
+# the grid is blocks_per_grid blocks, each taking exchanges b, b + grid, ...
+# Each knob a whole number from 1, checked by the host and by builds.py.
 @dataclass(frozen=True)
 class AllReduceLLConfig:
     algorithm: Literal["one_shot"]
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Its groups share the world's peers and its block's threads evenly:
+        built and launched at the worlds where peers_per_group divides the
+        world and its world / peers_per_group groups divide its threads."""
+        return (
+            world % self.peers_per_group == 0
+            and self.threads_per_block % (world // self.peers_per_group) == 0
+        )
 
 
 AllReduceConfig = (
@@ -1093,7 +1104,7 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
     1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1112,19 +1123,19 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["rows_per_block"],
+        c["bytes_per_thread"], c["threads_per_block"], c["peers_per_group"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"LL's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu, blocks = ints
+    bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu, blocks = ints
     return AllReduceLLConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1430,7 +1441,7 @@ def _decode_all_reduce_add_rms_norm_ll(
     whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1451,7 +1462,7 @@ def _decode_all_reduce_add_rms_norm_ll(
     knobs = [
         c["bytes_per_thread"],
         c["threads_per_block"],
-        c["rows_per_block"],
+        c["peers_per_group"],
         c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
@@ -1462,7 +1473,7 @@ def _decode_all_reduce_add_rms_norm_ll(
     (
         bytes_per_thread,
         threads_per_block,
-        rows_per_block,
+        peers_per_group,
         bytes_per_step,
         waves_per_eu,
         blocks,
@@ -1472,7 +1483,7 @@ def _decode_all_reduce_add_rms_norm_ll(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
         bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
@@ -1543,7 +1554,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     knob a whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "attn_res_blocks_per_step", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1564,7 +1575,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     knobs = [
         c["bytes_per_thread"],
         c["threads_per_block"],
-        c["rows_per_block"],
+        c["peers_per_group"],
         c["attn_res_blocks_per_step"],
         c["bytes_per_step"],
         c["waves_per_eu"],
@@ -1576,7 +1587,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     (
         bytes_per_thread,
         threads_per_block,
-        rows_per_block,
+        peers_per_group,
         attn_res_blocks_per_step,
         bytes_per_step,
         waves_per_eu,
@@ -1587,7 +1598,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
         bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
@@ -2036,7 +2047,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2213,7 +2224,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
                     bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
@@ -2443,7 +2454,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
                     bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,

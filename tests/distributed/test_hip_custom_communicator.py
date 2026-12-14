@@ -212,8 +212,8 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
     # (DTYPES), and the config: the table's pick for the shape, each algorithm
     # and protocol's config nearest the shape, and every build of the table
     # that no input picks, as the table holds it. The width is pinned at
-    # HIDDEN, the model's. Left out: a build whose block has rows of threads at
-    # a world its rows do not divide, which the host refuses by name
+    # HIDDEN, the model's. Left out: an LL build at a world its groups do not
+    # fit (peers_per_group not dividing it), which the host refuses by name
     # (test_hip_custom_communicator_refusal). Every case runs: a refusal fails
     # the test.
     def body(comm, group, device, rank):
@@ -972,17 +972,18 @@ def test_hip_custom_communicator_refusal(monkeypatch):
             assert torch.equal(comm.all_reduce(x), want)
 
         x = torch.ones(4, HIDDEN, dtype=torch.bfloat16, device=device)
-        # An LL block of 8 rows of threads at world 2: the rows share the peers
-        # evenly, so the host refuses rows that do not divide the world.
-        rows_of_threads = next(
+        # An LL block of groups of 8 peers at world 2: the groups share the
+        # peers evenly, so the host refuses a group that does not divide the
+        # world.
+        groups_of_8 = next(
             c
             for c in comm.state.tuned_table.configs
             if isinstance(c, AllReduceLLConfig)
-            and c.rows_per_block == 8
+            and c.peers_per_group == 8
             and c.quantization == "exact"
         )
-        with pytest.raises(RuntimeError, match="^block_rows_do_not_divide_world:"):
-            comm.all_reduce(x, config=rows_of_threads)
+        with pytest.raises(RuntimeError, match="^peers_per_group_do_not_divide_world:"):
+            comm.all_reduce(x, config=groups_of_8)
 
         # A Lamport grid past the inbox's 1024 rows is refused, not capped; 4
         # blocks cover 128 by HIDDEN, each taking 448 of its 1792 ranges.

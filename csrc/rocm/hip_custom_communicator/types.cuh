@@ -75,7 +75,7 @@ enum class Error : int {
   peers_not_opened = 41,
   no_such_protocol = 42,
   graph_unknown = 43,
-  block_rows_do_not_divide_world = 44,
+  peers_per_group_do_not_divide_world = 44,
   row_past_step = 45,
 };
 
@@ -125,7 +125,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
 // The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddAttnResRmsNormLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block,
+  int bytes_per_thread, threads_per_block, peers_per_group,
       attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
@@ -174,7 +174,7 @@ struct AllReduceAddRmsNormLamportInstance {
 // The all-reduce with RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddRmsNormLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu,
+  int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu,
       bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
@@ -211,7 +211,7 @@ struct AllReduceSimplePullInstance {
 // The all-reduce on LL: the one-shot.
 struct AllReduceLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
   void* kernel;

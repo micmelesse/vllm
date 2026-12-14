@@ -1034,8 +1034,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
 }
 
 // The op on LL: its one-shot, quantization (exact: the fused one-shot is) and
-// knobs, as the all-reduce's: a block rows_per_block rows of threads that
-// share the peers, a tile a row's threads by bytes_per_thread; the AttnRes
+// knobs, as the all-reduce's: a block groups of threads, peers_per_group
+// peers each, a group's pass its threads by bytes_per_thread; the AttnRes
 // blocks a softmax step; the grid blocks_per_grid blocks, a band of whole rows
 // each, every block resident.
 ErrorCode all_reduce_add_attn_res_rms_norm_ll(
@@ -1047,7 +1047,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t rows_per_block,
+    int64_t threads_per_block, int64_t peers_per_group,
     int64_t attn_res_blocks_per_step, int64_t bytes_per_step,
     int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
@@ -1133,7 +1133,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
       if (meets(at, a.width, bt) || meets(bt, b.width, at))
         return common::error_code(Error::inputs_overlap_outputs);
     }
-  for (const int64_t v : {bytes_per_thread, threads_per_block, rows_per_block,
+  for (const int64_t v : {bytes_per_thread, threads_per_block, peers_per_group,
                           attn_res_blocks_per_step, bytes_per_step,
                           waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
@@ -1203,26 +1203,28 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
   if (tile_k < 1) return common::error_code(Error::field_not_positive);
-  // The block: rows of threads that share the peers evenly, each row whole
-  // waves; the tile, a row's threads by bytes_per_thread (tile_n elements);
-  // the grid, blocks_per_grid blocks, a band of rows each.
-  if (rows_per_block < 1 || s.world % rows_per_block != 0)
-    return common::error_code(Error::block_rows_do_not_divide_world);
-  if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
-      threads_per_block / rows_per_block % s.device.wave_size != 0 ||
+  // The block: groups of threads, each world / groups_per_block peers'
+  // (peers_per_group), each group whole waves; a group's pass, its threads by
+  // bytes_per_thread (elems_per_group); the grid, blocks_per_grid blocks, a
+  // band of rows each.
+  if (peers_per_group < 1 || s.world % peers_per_group != 0)
+    return common::error_code(Error::peers_per_group_do_not_divide_world);
+  const int64_t groups_per_block = s.world / peers_per_group;
+  if (threads_per_block < 1 || threads_per_block % groups_per_block != 0 ||
+      threads_per_block / groups_per_block % s.device.wave_size != 0 ||
       bytes_per_thread < 1 || blocks_per_grid < 1)
     return common::error_code(Error::not_built);
-  const int64_t row_threads = threads_per_block / rows_per_block;
-  if (row_threads * bytes_per_thread % e != 0)
+  const int64_t threads_per_group = threads_per_block / groups_per_block;
+  if (threads_per_group * bytes_per_thread % e != 0)
     return common::error_code(Error::not_built);
-  const int64_t tile_n = row_threads * bytes_per_thread / e;
+  const int64_t elems_per_group = threads_per_group * bytes_per_thread / e;
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
   const int64_t threads = threads_per_block;
   const dim3 grid(static_cast<unsigned>(grid_x));
-  const dim3 block(static_cast<unsigned>(row_threads),
-                   static_cast<unsigned>(rows_per_block));
+  const dim3 block(static_cast<unsigned>(threads_per_group),
+                   static_cast<unsigned>(groups_per_block));
   if (n * e % pack != 0) return common::error_code(Error::row_not_packs);
 
   if (input_stride_n != 1 || blocks_stride_n != 1 ||
@@ -1246,10 +1248,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     return common::error_code(Error::row_stride_not_packs);
 
   // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
-  const bool chunked =
-      n > kernels::primitives::common::elems_per_span(
-              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
-              static_cast<int>(kPackBytes / e));
+  const bool chunked = n > kernels::primitives::common::elems_per_span(
+                               static_cast<int>(elems_per_group),
+                               static_cast<int>(threads_per_block),
+                               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
       chunked ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
@@ -1260,7 +1262,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     if (i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.rows_per_block == rows_per_block &&
+        i.peers_per_group == peers_per_group &&
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
         i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
@@ -1298,8 +1300,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   // LL's buffers, as the all-reduce's: fixed lines, a row a block in each
   // bank (the arrival signal is in the data); none when a tile's lines pass a
   // row or the grid the rows.
-  const std::optional<LlBuffers> ll =
-      common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, false);
+  const std::optional<LlBuffers> ll = common::layout_ll_buffers(
+      s, grid_x, elems_per_group, e, kPackBytes, false);
   if (!ll) return common::error_code(Error::inbox_too_small);
   const auto launch = [&]<typename T>() {
     const auto typed =

@@ -519,17 +519,17 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
 }
 
 // The all-reduce's LL case: its algorithm (the one-shot), quantization and
-// knobs. A block is rows_per_block rows of threads, each row a share of the
-// peers (WORLD / rows each) and threads_per_block / rows_per_block threads
-// that cover a tile, bytes_per_thread of it each. The grid is blocks_per_grid
-// blocks (a block takes tiles b, b + grid, ...): a block an inbox row of
+// knobs. A block is groups of threads, each group peers_per_group peers'
+// (WORLD / peers_per_group groups) and threads_per_block / groups threads
+// that move a pass, bytes_per_thread of it each. The grid is blocks_per_grid
+// blocks (a block takes exchanges b, b + grid, ...): a block an inbox row of
 // LL's, every block resident.
 ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
                         torch::Tensor& output,
                         const std::string& algorithm_name,
                         const std::string& quantization_name,
                         int64_t bytes_per_thread, int64_t threads_per_block,
-                        int64_t rows_per_block, int64_t waves_per_eu,
+                        int64_t peers_per_group, int64_t waves_per_eu,
                         int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
@@ -566,21 +566,22 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
       return common::error_code(Error::inputs_overlap_outputs);
   }
 
-  // The block: rows of threads that share the peers evenly, each row whole
-  // waves.
-  if (rows_per_block < 1 || s.world % rows_per_block != 0)
-    return common::error_code(Error::block_rows_do_not_divide_world);
-  if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
-      threads_per_block / rows_per_block % s.device.wave_size != 0 ||
+  // The block: groups of threads, each peers_per_group peers', each group
+  // whole waves.
+  if (peers_per_group < 1 || s.world % peers_per_group != 0)
+    return common::error_code(Error::peers_per_group_do_not_divide_world);
+  const int64_t groups_per_block = s.world / peers_per_group;
+  if (threads_per_block < 1 || threads_per_block % groups_per_block != 0 ||
+      threads_per_block / groups_per_block % s.device.wave_size != 0 ||
       bytes_per_thread < 1 || blocks_per_grid < 1)
     return common::error_code(Error::not_built);
-  const int64_t row_threads = threads_per_block / rows_per_block;
-  if (row_threads * bytes_per_thread % e != 0)
+  const int64_t threads_per_group = threads_per_block / groups_per_block;
+  if (threads_per_group * bytes_per_thread % e != 0)
     return common::error_code(Error::not_built);
-  // The tile, a row's threads by bytes_per_thread: the kernel's step
+  // A group's pass, its threads by bytes_per_thread: the kernel's exchange
   // (kernels/all_reduce.cuh). The grid, blocks_per_grid blocks, each taking
-  // tiles b, b + grid, ...; one with none idles.
-  const int64_t tile_n = row_threads * bytes_per_thread / e;
+  // exchanges b, b + grid, ...; one with none idles.
+  const int64_t elems_per_group = threads_per_group * bytes_per_thread / e;
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
@@ -589,9 +590,9 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
     if (i.quantization == (int4 ? Quantization::int4 : Quantization::exact) &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.rows_per_block == rows_per_block && i.waves_per_eu == waves_per_eu &&
-        i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype)
+        i.peers_per_group == peers_per_group &&
+        i.waves_per_eu == waves_per_eu && i.world == s.world &&
+        i.wave_size == s.device.wave_size && i.dtype == dtype)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
@@ -614,13 +615,13 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
 
   // LL's buffers: fixed lines, a row a block in each bank (the arrival signal
   // is in the data); none when a tile's lines pass a row or the grid the rows.
-  const std::optional<LlBuffers> ll =
-      common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, int4);
+  const std::optional<LlBuffers> ll = common::layout_ll_buffers(
+      s, grid_x, elems_per_group, e, kPackBytes, int4);
   if (!ll) return common::error_code(Error::inbox_too_small);
 
   const dim3 grid(static_cast<unsigned>(grid_x));
-  const dim3 block(static_cast<unsigned>(row_threads),
-                   static_cast<unsigned>(rows_per_block));
+  const dim3 block(static_cast<unsigned>(threads_per_group),
+                   static_cast<unsigned>(groups_per_block));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto launch = [&]<typename T>() {
     const auto typed = reinterpret_cast<AllReduceLlKernel<T>>(kernel);

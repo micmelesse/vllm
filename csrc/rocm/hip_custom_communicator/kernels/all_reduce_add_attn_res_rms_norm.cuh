@@ -283,12 +283,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   }
 }
 
-// LL: the one-shot, exact. A block is rows_per_block rows of
-// threads_per_block / rows_per_block threads, each row a share of the peers;
-// a row's tile is its threads by bytes_per_thread. An LL line is half data,
+// LL: the one-shot, exact. A block is WORLD / PEERS_PER_GROUP groups (rows)
+// of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
+// threads by bytes_per_thread. An LL line is half data,
 // so a pack is no wider than a line's payload. The op's step takes the
 // block's threads flat.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int ROWS_PER_BLOCK,
+template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int PEERS_PER_GROUP,
           int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int BYTES_PER_STEP,
           int WORLD, typename DTYPE, bool CHUNKED>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
@@ -313,8 +313,9 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, LlBuffers buffers, int num_blocks, float eps,
         float output_eps) {
-  constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
-  constexpr int kBlockY = ROWS_PER_BLOCK;
+  constexpr int kGroupsPerBlock = WORLD / PEERS_PER_GROUP;
+  constexpr int kBlockX = THREADS_PER_BLOCK / kGroupsPerBlock;
+  constexpr int kBlockY = kGroupsPerBlock;
   constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   const int m = input_size_m, n = input_size_n;

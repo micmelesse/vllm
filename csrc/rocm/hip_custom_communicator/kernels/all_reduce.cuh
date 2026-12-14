@@ -205,20 +205,21 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 #endif
 }
 
-// LL: the one-shot, exact or INT4. A block is rows_per_block rows of
-// threads_per_block / rows_per_block threads, each row a share of the peers;
-// a row's tile is its threads by bytes_per_thread. An LL line is half data,
+// LL: the one-shot, exact or INT4. A block is WORLD / PEERS_PER_GROUP groups
+// (rows) of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
+// threads by bytes_per_thread. An LL line is half data,
 // so an exact pack is no wider than a line's payload.
 template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
-          int ROWS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE>
+          int PEERS_PER_GROUP, int WAVES_PER_EU, int WORLD, typename DTYPE>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_ll(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int input_size_m, int input_size_n,
                   DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int output_size_m, int output_size_n,
                   LlBuffers buffers) {
-  constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
-  constexpr int kBlockY = ROWS_PER_BLOCK;
+  constexpr int kGroupsPerBlock = WORLD / PEERS_PER_GROUP;
+  constexpr int kBlockX = THREADS_PER_BLOCK / kGroupsPerBlock;
+  constexpr int kBlockY = kGroupsPerBlock;
   constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems =

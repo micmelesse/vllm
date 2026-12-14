@@ -249,24 +249,61 @@ class AllReduceSimplePullInstance:
         )
 
 
-# The all-reduce on LL: the one-shot, exact or INT4. A block is rows_per_block
-# rows of threads, each a share of the peers, threads_per_block /
-# rows_per_block threads a row covering a tile of bytes_per_thread each;
-# blocks_per_grid is the launch's. It is built at the worlds its rows divide.
+# LL'S GROUPS: a block is world / peers_per_group groups (rows) of threads,
+# each group peers_per_group peers', each whole waves moving whole 2-byte
+# elements. A build is built at the worlds its groups fit.
+def ll_groups_fit(
+    world: int, peers_per_group: int, threads_per_block: int, bytes_per_thread: int
+) -> bool:
+    if world % peers_per_group:
+        return False
+    groups_per_block = world // peers_per_group
+    threads_per_group = threads_per_block // groups_per_block
+    return (
+        threads_per_block % groups_per_block == 0
+        and threads_per_group % WAVE_SIZE == 0
+        and threads_per_group * bytes_per_thread % 2 == 0
+    )
+
+
+def ll_groups_error(
+    at: "ConfigAt", peers_per_group: int, threads_per_block: int, bytes_per_thread: int
+) -> "BuildsError | None":
+    """None if the groups fit at some world; else what is wrong with them at
+    the least world peers_per_group divides."""
+    worlds = [w for w in WORLDS if w % peers_per_group == 0]
+    if any(
+        ll_groups_fit(w, peers_per_group, threads_per_block, bytes_per_thread)
+        for w in worlds
+    ):
+        return None
+    groups_per_block = worlds[0] // peers_per_group
+    if threads_per_block % groups_per_block:
+        return GroupsNotSharedError(at, groups_per_block, threads_per_block)
+    threads_per_group = threads_per_block // groups_per_block
+    if threads_per_group % WAVE_SIZE:
+        return BlockNotWholeWavesError(at, threads_per_group)
+    return TileNotWholeElementsError(at, threads_per_group, bytes_per_thread)
+
+
+# The all-reduce on LL: the one-shot, exact or INT4. A block is groups of
+# threads (LL'S GROUPS), a group's threads moving a pass of bytes_per_thread
+# each; blocks_per_grid is the launch's. It is built at the worlds its groups
+# fit.
 @dataclass(frozen=True)
 class AllReduceLlBuild:
     algorithm: str
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     waves_per_eu: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_ll_{self.algorithm}_"
             f"{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_r{self.rows_per_block}_"
+            f"t{self.threads_per_block}_p{self.peers_per_group}_"
             f"w{self.waves_per_eu}.hip"
         )
 
@@ -275,7 +312,12 @@ class AllReduceLlBuild:
             AllReduceLlInstance(self, world, dtype)
             for dtype in DTYPES
             for world in WORLDS
-            if world % self.rows_per_block == 0
+            if ll_groups_fit(
+                world,
+                self.peers_per_group,
+                self.threads_per_block,
+                self.bytes_per_thread,
+            )
         ]
 
     @staticmethod
@@ -306,7 +348,7 @@ class AllReduceLlInstance:
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.rows_per_block),
+            str(b.peers_per_group),
             str(b.waves_per_eu),
             str(self.world),
             format_cpp_type(self.dtype),
@@ -322,7 +364,7 @@ class AllReduceLlInstance:
             f"    {{.quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".rows_per_block = {b.rows_per_block}, "
+            f".peers_per_group = {b.peers_per_group}, "
             f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)},\n"
@@ -775,8 +817,8 @@ class AllReduceAddRmsNormLamportInstance:
 
 
 # The all-reduce with RMSNorm on LL: its one-shot, as the all-reduce's, a block
-# rows_per_block rows of threads that share the peers, a tile a row's threads
-# by bytes_per_thread; the op's span is the block's threads. Exact: the fused
+# groups of threads (LL'S GROUPS), a group's pass its threads by
+# bytes_per_thread; the op's span is the block's threads. Exact: the fused
 # one-shot is.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLlBuild:
@@ -784,7 +826,7 @@ class AllReduceAddRmsNormLlBuild:
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     waves_per_eu: int
     bytes_per_step: int
 
@@ -792,7 +834,7 @@ class AllReduceAddRmsNormLlBuild:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_r{self.rows_per_block}_"
+            f"t{self.threads_per_block}_p{self.peers_per_group}_"
             f"w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
         )
 
@@ -803,7 +845,12 @@ class AllReduceAddRmsNormLlBuild:
             )
             for dtype in DTYPES
             for world in WORLDS
-            if world % self.rows_per_block == 0
+            if ll_groups_fit(
+                world,
+                self.peers_per_group,
+                self.threads_per_block,
+                self.bytes_per_thread,
+            )
             for weight_dtype in (dtype, WEIGHT_DTYPE)
             for chunked in (True, False)
             for residual in (True, False)
@@ -844,7 +891,7 @@ class AllReduceAddRmsNormLlInstance:
         args = (
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.rows_per_block),
+            str(b.peers_per_group),
             str(b.waves_per_eu),
             str(b.bytes_per_step),
             str(self.world),
@@ -870,7 +917,7 @@ class AllReduceAddRmsNormLlInstance:
             f"    {{.quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".rows_per_block = {b.rows_per_block}, "
+            f".peers_per_group = {b.peers_per_group}, "
             f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
@@ -1232,16 +1279,16 @@ class AllReduceAddAttnResRmsNormLamportInstance:
 
 
 # The all-reduce with AttnRes and RMSNorm on LL: its one-shot, as the
-# all-reduce's, a block rows_per_block rows of threads that share the peers, a
-# tile a row's threads by bytes_per_thread; the op's span is the block's
-# threads. Exact: the fused one-shot is.
+# all-reduce's, a block groups of threads (LL'S GROUPS), a group's pass its
+# threads by bytes_per_thread; the op's span is the block's threads. Exact:
+# the fused one-shot is.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLlBuild:
     algorithm: str
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     attn_res_blocks_per_step: int
     waves_per_eu: int
     bytes_per_step: int
@@ -1250,7 +1297,7 @@ class AllReduceAddAttnResRmsNormLlBuild:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_r{self.rows_per_block}_"
+            f"t{self.threads_per_block}_p{self.peers_per_group}_"
             f"s{self.attn_res_blocks_per_step}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
         )
 
@@ -1259,7 +1306,12 @@ class AllReduceAddAttnResRmsNormLlBuild:
             AllReduceAddAttnResRmsNormLlInstance(self, world, dtype, chunked)
             for dtype in DTYPES
             for world in WORLDS
-            if world % self.rows_per_block == 0
+            if ll_groups_fit(
+                world,
+                self.peers_per_group,
+                self.threads_per_block,
+                self.bytes_per_thread,
+            )
             for chunked in (True, False)
         ]
 
@@ -1296,7 +1348,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
         args = (
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.rows_per_block),
+            str(b.peers_per_group),
             str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
             str(b.bytes_per_step),
@@ -1318,7 +1370,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
             f"    {{.quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".rows_per_block = {b.rows_per_block}, "
+            f".peers_per_group = {b.peers_per_group}, "
             f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
             f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
             f".world = {self.world}, "
@@ -1446,7 +1498,7 @@ class StepNotWholePassesError:
 
 @dataclass(frozen=True)
 class BlockNotWholeWavesError:
-    """A block (or a row of threads, LL's) is whole waves."""
+    """A block (or a group of threads, LL's) is whole waves."""
 
     at: ConfigAt
     threads: int
@@ -1454,7 +1506,7 @@ class BlockNotWholeWavesError:
 
 @dataclass(frozen=True)
 class TileNotWholeElementsError:
-    """A row of threads moves whole 2-byte elements."""
+    """A row (or group) of threads moves whole 2-byte elements."""
 
     at: ConfigAt
     threads: int
@@ -1462,11 +1514,11 @@ class TileNotWholeElementsError:
 
 
 @dataclass(frozen=True)
-class RowsNotSharedError:
-    """LL's rows of threads divide its block's threads."""
+class GroupsNotSharedError:
+    """LL's groups (world / peers_per_group) divide its block's threads."""
 
     at: ConfigAt
-    rows_per_block: int
+    groups_per_block: int
     threads_per_block: int
 
 
@@ -1488,7 +1540,7 @@ BuildsError = (
     | StepNotWholePassesError
     | BlockNotWholeWavesError
     | TileNotWholeElementsError
-    | RowsNotSharedError
+    | GroupsNotSharedError
     | LamportInt4NotBuiltError
 )
 
@@ -1720,7 +1772,7 @@ def decode_all_reduce_ll(
 ) -> AllReduceLlBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -1749,13 +1801,13 @@ def decode_all_reduce_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["rows_per_block"]:
-        case int(rows_per_block) if not isinstance(
-            rows_per_block, bool
-        ) and rows_per_block in (1, *WORLDS):
+    match config["peers_per_group"]:
+        case int(peers_per_group) if not isinstance(
+            peers_per_group, bool
+        ) and peers_per_group in (1, *WORLDS):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "rows_per_block", value)
+            return ConfigFieldRefusedError(at, "peers_per_group", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -1763,16 +1815,13 @@ def decode_all_reduce_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if threads_per_block % rows_per_block:
-        return RowsNotSharedError(at, rows_per_block, threads_per_block)
-    row = threads_per_block // rows_per_block
-    if row % WAVE_SIZE:
-        return BlockNotWholeWavesError(at, row)
-    if row * bytes_per_thread % 2:
-        return TileNotWholeElementsError(at, row, bytes_per_thread)
+    if error := ll_groups_error(
+        at, peers_per_group, threads_per_block, bytes_per_thread
+    ):
+        return error
     return AllReduceLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        rows_per_block, waves_per_eu,
+        peers_per_group, waves_per_eu,
     )  # fmt: skip
 
 
@@ -2155,7 +2204,7 @@ def decode_all_reduce_add_rms_norm_ll(
 ) -> AllReduceAddRmsNormLlBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2186,13 +2235,13 @@ def decode_all_reduce_add_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["rows_per_block"]:
-        case int(rows_per_block) if not isinstance(
-            rows_per_block, bool
-        ) and rows_per_block in (1, *WORLDS):
+    match config["peers_per_group"]:
+        case int(peers_per_group) if not isinstance(
+            peers_per_group, bool
+        ) and peers_per_group in (1, *WORLDS):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "rows_per_block", value)
+            return ConfigFieldRefusedError(at, "peers_per_group", value)
     match config["bytes_per_step"]:
         case int(bytes_per_step) if (
             not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
@@ -2207,16 +2256,13 @@ def decode_all_reduce_add_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if threads_per_block % rows_per_block:
-        return RowsNotSharedError(at, rows_per_block, threads_per_block)
-    row = threads_per_block // rows_per_block
-    if row % WAVE_SIZE:
-        return BlockNotWholeWavesError(at, row)
-    if row * bytes_per_thread % 2:
-        return TileNotWholeElementsError(at, row, bytes_per_thread)
+    if error := ll_groups_error(
+        at, peers_per_group, threads_per_block, bytes_per_thread
+    ):
+        return error
     return AllReduceAddRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        rows_per_block, waves_per_eu, bytes_per_step,
+        peers_per_group, waves_per_eu, bytes_per_step,
     )  # fmt: skip
 
 
@@ -2284,7 +2330,7 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
 ) -> AllReduceAddAttnResRmsNormLlBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "attn_res_blocks_per_step", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2315,13 +2361,13 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["rows_per_block"]:
-        case int(rows_per_block) if not isinstance(
-            rows_per_block, bool
-        ) and rows_per_block in (1, *WORLDS):
+    match config["peers_per_group"]:
+        case int(peers_per_group) if not isinstance(
+            peers_per_group, bool
+        ) and peers_per_group in (1, *WORLDS):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "rows_per_block", value)
+            return ConfigFieldRefusedError(at, "peers_per_group", value)
     match config["attn_res_blocks_per_step"]:
         case int(attn_res_blocks_per_step) if (
             not isinstance(attn_res_blocks_per_step, bool)
@@ -2344,16 +2390,13 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if threads_per_block % rows_per_block:
-        return RowsNotSharedError(at, rows_per_block, threads_per_block)
-    row = threads_per_block // rows_per_block
-    if row % WAVE_SIZE:
-        return BlockNotWholeWavesError(at, row)
-    if row * bytes_per_thread % 2:
-        return TileNotWholeElementsError(at, row, bytes_per_thread)
+    if error := ll_groups_error(
+        at, peers_per_group, threads_per_block, bytes_per_thread
+    ):
+        return error
     return AllReduceAddAttnResRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        rows_per_block, attn_res_blocks_per_step, waves_per_eu, bytes_per_step,
+        peers_per_group, attn_res_blocks_per_step, waves_per_eu, bytes_per_step,
     )  # fmt: skip
 
 
@@ -2661,8 +2704,11 @@ def encode_builds_error(error: BuildsError) -> str:
                 f"{format_where(at)}: {threads} threads of {bytes_per_thread} "
                 "bytes are not whole 2-byte elements"
             )
-        case RowsNotSharedError(at, rows, threads):
-            return f"{format_where(at)}: {rows} rows of threads do not divide {threads}"
+        case GroupsNotSharedError(at, groups, threads):
+            return (
+                f"{format_where(at)}: {groups} groups of threads do not divide "
+                f"{threads}"
+            )
         case LamportInt4NotBuiltError(at):
             return f"{format_where(at)}: Lamport has no INT4 build yet"
 
