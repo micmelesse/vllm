@@ -17,6 +17,55 @@ namespace hip_custom_communicator::kernels::primitives::recv_reduce_send {
 
 using namespace types;
 using namespace constants;
+
+// THE INBOX'S UNIT, the format the primitives move, held as 32-bit words: an
+// INT4 group (kInt4GroupPacks words of a pack's values, 4 bits each, then the
+// group's scale) or an exact pack (kPackBytes of values).
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitPacks = QUANTIZE_INT4 ? kInt4GroupPacks : 1;
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitWords =
+    QUANTIZE_INT4 ? kInt4GroupPacks + 1 : kPackBytes / 4;
+
+// A unit's values from its words: INT4 scaled back from 4 bits; exact as is.
+template <typename DTYPE, bool QUANTIZE_INT4>
+DINLINE void decode(
+    const uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>],
+    DTYPE (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N]) {
+  if constexpr (QUANTIZE_INT4) {
+#pragma unroll
+    for (int p = 0; p < kInt4GroupPacks; ++p)
+      common::dequantize(unit[p], unit[kInt4GroupPacks], values[p]);
+  } else {
+    __builtin_memcpy(values[0], unit, kPackBytes);
+  }
+}
+
+// A unit's words from its values (T: the input's DTYPE, or a sum in float):
+// INT4 scaled by the group's largest magnitude and rounded to 4 bits; exact
+// rounded to DTYPE.
+template <typename DTYPE, bool QUANTIZE_INT4, typename T>
+DINLINE void encode(
+    const T (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N],
+    uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>]) {
+  if constexpr (QUANTIZE_INT4) {
+    uint32_t extreme = 0;
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      extreme = max(extreme, common::quantization_extreme(values[g]));
+    const uint32_t scale_bits = common::quantization_scale(extreme);
+#pragma unroll
+    for (int g = 0; g < kInt4GroupPacks; ++g)
+      unit[g] = common::quantize(values[g], scale_bits);
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    DTYPE rounded[traits<DTYPE, kPackBytes>::N];
+#pragma unroll
+    for (int e = 0; e < traits<DTYPE, kPackBytes>::N; ++e)
+      rounded[e] = static_cast<DTYPE>(values[0][e]);
+    __builtin_memcpy(unit, rounded, kPackBytes);
+  }
+}
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -378,7 +427,7 @@ DINLINE void simple_push(int size_m, int size_n,
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       const int read_me = max(end_me - lo, kInt4Group);
-      uint32_t got[WORLD][kGroups][kInt4GroupPacks][2];
+      uint32_t got[WORLD][kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
 #pragma unroll
@@ -411,11 +460,10 @@ DINLINE void simple_push(int size_m, int size_n,
                                    group_row / kInt4Group * kInt4ScaleBytes +
                                    scale_at));
 #pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word) {
-            (got[i][j])[word][0] =
+          for (int word = 0; word < kInt4GroupPacks; ++word)
+            got[i][j][word] =
                 TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            (got[i][j])[word][1] = scale_bits;
-          }
+          got[i][j][kInt4GroupPacks] = scale_bits;
         }
       }
 #pragma unroll
@@ -435,11 +483,12 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
               for (; writer + 1 < WORLD; writer += 2) {
                 float first[kPackElems], second[kPackElems];
-                const uint32_t first_pack[2] = {got[writer][j][pack][0],
-                                                got[writer][j][0][1]};
+                const uint32_t first_pack[2] = {
+                    got[writer][j][pack], got[writer][j][kInt4GroupPacks]};
                 common::dequantize(first_pack[0], first_pack[1], first);
-                const uint32_t second_pack[2] = {got[writer + 1][j][pack][0],
-                                                 got[writer + 1][j][0][1]};
+                const uint32_t second_pack[2] = {
+                    got[writer + 1][j][pack],
+                    got[writer + 1][j][kInt4GroupPacks]};
                 common::dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
                 for (int e = 0; e < kPackElems; ++e)
@@ -455,8 +504,8 @@ DINLINE void simple_push(int size_m, int size_n,
 #pragma unroll
             for (; writer < WORLD; ++writer) {
               float first[kPackElems];
-              const uint32_t first_pack[2] = {got[writer][j][pack][0],
-                                              got[writer][j][0][1]};
+              const uint32_t first_pack[2] = {got[writer][j][pack],
+                                              got[writer][j][kInt4GroupPacks]};
               common::dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
@@ -468,16 +517,8 @@ DINLINE void simple_push(int size_m, int size_n,
             }
           }
         }
-        // The group's range, its scale, then each pack's word.
-        uint32_t extreme = 0;
-#pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          extreme = max(extreme, common::quantization_extreme(sum[0][g]));
-        const uint32_t scale_bits = common::quantization_scale(extreme);
-        uint32_t payload[kInt4GroupPacks];
-#pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          payload[g] = common::quantize(sum[0][g], scale_bits);
+        uint32_t payload[kUnitWords<QUANTIZE_INT4>];
+        encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);
 #pragma unroll
         for (int i = 0; i < WORLD; ++i) {
           // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -515,7 +556,8 @@ DINLINE void simple_push(int size_m, int size_n,
             *(global_f16*)(group_region + scales_offset +
                            group_row / kInt4Group * kInt4ScaleBytes +
                            scale_at) =
-                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+                __builtin_bit_cast(
+                    __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
           }
         }
       }
@@ -531,7 +573,7 @@ DINLINE void simple_push(int size_m, int size_n,
         // Writer w's part, every lane group's summed (reduce), quantized again.
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
-        uint32_t got[kGroups][kInt4GroupPacks][2];
+        uint32_t got[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           {
@@ -563,19 +605,16 @@ DINLINE void simple_push(int size_m, int size_n,
                                      group_row / kInt4Group * kInt4ScaleBytes +
                                      scale_at));
 #pragma unroll
-            for (int word = 0; word < kInt4GroupPacks; ++word) {
-              (got)[j][word][0] =
+            for (int word = 0; word < kInt4GroupPacks; ++word)
+              got[j][word] =
                   TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-              (got)[j][word][1] = scale_bits;
-            }
+            got[j][kInt4GroupPacks] = scale_bits;
           }
         }
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           DTYPE parts[kInt4GroupPacks][kPackElems];
-#pragma unroll
-          for (int p = 0; p < kInt4GroupPacks; ++p)
-            common::dequantize(got[j][p][0], got[j][p][1], parts[p]);
+          decode<DTYPE, QUANTIZE_INT4>(got[j], parts);
           float sum[1][kInt4GroupPacks][kPackElems];
           {
             // The writers' parts summed across the lane groups, through the
@@ -608,16 +647,8 @@ DINLINE void simple_push(int size_m, int size_n,
             }
             __syncthreads();
           }
-          // The group's range, its scale, then each pack's word.
-          uint32_t extreme = 0;
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            extreme = max(extreme, common::quantization_extreme(sum[0][g]));
-          const uint32_t scale_bits = common::quantization_scale(extreme);
-          uint32_t payload[kInt4GroupPacks];
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            payload[g] = common::quantize(sum[0][g], scale_bits);
+          uint32_t payload[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);
           {
             // THE INT4 GROUP STORED, if the row has it: its words among the
             // row's values, its scale among the row's scales. TAIL: a last
@@ -650,7 +681,8 @@ DINLINE void simple_push(int size_m, int size_n,
               *(global_f16*)(group_region + scales_offset +
                              group_row / kInt4Group * kInt4ScaleBytes +
                              scale_at) =
-                  __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+                  __builtin_bit_cast(
+                      __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
             }
           }
         }
@@ -658,7 +690,7 @@ DINLINE void simple_push(int size_m, int size_n,
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
+        uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
         if constexpr (ZERO_COPY) {
           // A pack past the tile or the input reads the last pack of both,
           // which is the input's: those values go nowhere. Counted from `place`
@@ -689,7 +721,7 @@ DINLINE void simple_push(int size_m, int size_n,
                        zero_copy_inputs.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+            __builtin_memcpy(got[p], &raw, sizeof(V));
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -708,20 +740,24 @@ DINLINE void simple_push(int size_m, int size_n,
                 const __attribute__((address_space(1)))
                 W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
                     offset);
-            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+            __builtin_memcpy(got[p], &raw, sizeof(V));
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
         }
-        DTYPE sum[1][kPacks][kPackElems];
+        DTYPE parts[kPacks][1][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+          decode<DTYPE, QUANTIZE_INT4>(got[p], parts[p]);
+        float sum[kPacks][1][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
           // block's shared memory: every thread gets its lane's sum.
           __shared__ V across[WORLD][kPacks][kLanes];
 #pragma unroll
           for (int p = 0; p < kPacks; ++p)
-            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], got[0][p],
-                             sizeof(V));
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                             parts[p][0], sizeof(V));
           __syncthreads();
 #pragma unroll
           for (int p = 0; p < kPacks; ++p) {
@@ -739,8 +775,7 @@ DINLINE void simple_push(int size_m, int size_n,
                                   reinterpret_cast<const DTYPE*>(&v)[j]);
             }
 #pragma unroll
-            for (int j = 0; j < kPackElems; ++j)
-              sum[0][p][j] = static_cast<DTYPE>(x[j]);
+            for (int j = 0; j < kPackElems; ++j) sum[p][0][j] = x[j];
           }
           __syncthreads();
         }
@@ -754,8 +789,10 @@ DINLINE void simple_push(int size_m, int size_n,
           if (c >= cols / kPackElems) continue;
           uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
           asm volatile("" : "+v"(offset));
+          uint32_t unit[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(sum[p], unit);
           W raw;
-          __builtin_memcpy(&raw, sum[0][p], sizeof(V));
+          __builtin_memcpy(&raw, unit, sizeof(V));
           *(__attribute__((address_space(1)))
             W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
               raw;
@@ -958,7 +995,7 @@ DINLINE void simple_pull(int size_m, int size_n,
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
       const int read_me = max(end_me - lo, kInt4Group);
-      uint32_t got[WORLD][kGroups][kInt4GroupPacks][2];
+      uint32_t got[WORLD][kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
 #pragma unroll
@@ -994,11 +1031,10 @@ DINLINE void simple_pull(int size_m, int size_n,
                                    group_row / kInt4Group * kInt4ScaleBytes +
                                    scale_at));
 #pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word) {
-            (got[i][j])[word][0] =
+          for (int word = 0; word < kInt4GroupPacks; ++word)
+            got[i][j][word] =
                 TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            (got[i][j])[word][1] = scale_bits;
-          }
+          got[i][j][kInt4GroupPacks] = scale_bits;
         }
       }
 #pragma unroll
@@ -1018,11 +1054,12 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
               for (; writer + 1 < WORLD; writer += 2) {
                 float first[kPackElems], second[kPackElems];
-                const uint32_t first_pack[2] = {got[writer][j][pack][0],
-                                                got[writer][j][0][1]};
+                const uint32_t first_pack[2] = {
+                    got[writer][j][pack], got[writer][j][kInt4GroupPacks]};
                 common::dequantize(first_pack[0], first_pack[1], first);
-                const uint32_t second_pack[2] = {got[writer + 1][j][pack][0],
-                                                 got[writer + 1][j][0][1]};
+                const uint32_t second_pack[2] = {
+                    got[writer + 1][j][pack],
+                    got[writer + 1][j][kInt4GroupPacks]};
                 common::dequantize(second_pack[0], second_pack[1], second);
 #pragma unroll
                 for (int e = 0; e < kPackElems; ++e)
@@ -1038,8 +1075,8 @@ DINLINE void simple_pull(int size_m, int size_n,
 #pragma unroll
             for (; writer < WORLD; ++writer) {
               float first[kPackElems];
-              const uint32_t first_pack[2] = {got[writer][j][pack][0],
-                                              got[writer][j][0][1]};
+              const uint32_t first_pack[2] = {got[writer][j][pack],
+                                              got[writer][j][kInt4GroupPacks]};
               common::dequantize(first_pack[0], first_pack[1], first);
 #pragma unroll
               for (int e = 0; e < kPackElems; ++e)
@@ -1051,16 +1088,8 @@ DINLINE void simple_pull(int size_m, int size_n,
             }
           }
         }
-        // The group's range, its scale, then each pack's word.
-        uint32_t extreme = 0;
-#pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          extreme = max(extreme, common::quantization_extreme(sum[0][g]));
-        const uint32_t scale_bits = common::quantization_scale(extreme);
-        uint32_t payload[kInt4GroupPacks];
-#pragma unroll
-        for (int g = 0; g < kInt4GroupPacks; ++g)
-          payload[g] = common::quantize(sum[0][g], scale_bits);
+        uint32_t payload[kUnitWords<QUANTIZE_INT4>];
+        encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);
         // Stored once, at this rank's own slot (BROADCAST): every rank reads it
         // there.
         {
@@ -1095,7 +1124,8 @@ DINLINE void simple_pull(int size_m, int size_n,
             *(global_f16*)(group_region + scales_offset +
                            group_row / kInt4Group * kInt4ScaleBytes +
                            scale_at) =
-                __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+                __builtin_bit_cast(
+                    __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
           }
         }
       }
@@ -1111,7 +1141,7 @@ DINLINE void simple_pull(int size_m, int size_n,
         // Writer w's part, every lane group's summed (reduce), quantized again.
         // A recv reads at least a group, past the end when the share is empty
         // here: those values go nowhere.
-        uint32_t got[kGroups][kInt4GroupPacks][2];
+        uint32_t got[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           {
@@ -1143,19 +1173,16 @@ DINLINE void simple_pull(int size_m, int size_n,
                                      group_row / kInt4Group * kInt4ScaleBytes +
                                      scale_at));
 #pragma unroll
-            for (int word = 0; word < kInt4GroupPacks; ++word) {
-              (got)[j][word][0] =
+            for (int word = 0; word < kInt4GroupPacks; ++word)
+              got[j][word] =
                   TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-              (got)[j][word][1] = scale_bits;
-            }
+            got[j][kInt4GroupPacks] = scale_bits;
           }
         }
 #pragma unroll
         for (int j = 0; j < kGroups; ++j) {
           DTYPE parts[kInt4GroupPacks][kPackElems];
-#pragma unroll
-          for (int p = 0; p < kInt4GroupPacks; ++p)
-            common::dequantize(got[j][p][0], got[j][p][1], parts[p]);
+          decode<DTYPE, QUANTIZE_INT4>(got[j], parts);
           float sum[1][kInt4GroupPacks][kPackElems];
           {
             // The writers' parts summed across the lane groups, through the
@@ -1188,16 +1215,8 @@ DINLINE void simple_pull(int size_m, int size_n,
             }
             __syncthreads();
           }
-          // The group's range, its scale, then each pack's word.
-          uint32_t extreme = 0;
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            extreme = max(extreme, common::quantization_extreme(sum[0][g]));
-          const uint32_t scale_bits = common::quantization_scale(extreme);
-          uint32_t payload[kInt4GroupPacks];
-#pragma unroll
-          for (int g = 0; g < kInt4GroupPacks; ++g)
-            payload[g] = common::quantize(sum[0][g], scale_bits);
+          uint32_t payload[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(sum[0], payload);
           // Stored once, by the lanes whose w is this rank (BROADCAST).
           {
             // THE INT4 GROUP STORED, if the row has it: its words among the
@@ -1231,7 +1250,8 @@ DINLINE void simple_pull(int size_m, int size_n,
               *(global_f16*)(group_region + scales_offset +
                              group_row / kInt4Group * kInt4ScaleBytes +
                              scale_at) =
-                  __builtin_bit_cast(__fp16, static_cast<uint16_t>(scale_bits));
+                  __builtin_bit_cast(
+                      __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
             }
           }
         }
@@ -1239,7 +1259,7 @@ DINLINE void simple_pull(int size_m, int size_n,
         // A recv reads at least a pack, past the end when the share is empty
         // here: those values go nowhere.
         const int read_me = max(end_me - lo, kPackElems);
-        DTYPE got[1][kPacks][kPackElems];
+        uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
         if constexpr (ZERO_COPY) {
           // A pack past the tile or the input reads the last pack of both,
           // which is the input's: those values go nowhere. Counted from `place`
@@ -1270,7 +1290,7 @@ DINLINE void simple_pull(int size_m, int size_n,
                        zero_copy_inputs.stride_n;
             }
             const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+            __builtin_memcpy(got[p], &raw, sizeof(V));
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -1289,20 +1309,24 @@ DINLINE void simple_pull(int size_m, int size_n,
                 const __attribute__((address_space(1)))
                 W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
                     offset);
-            __builtin_memcpy(got[0][p], &raw, sizeof(V));
+            __builtin_memcpy(got[p], &raw, sizeof(V));
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
         }
-        DTYPE sum[1][kPacks][kPackElems];
+        DTYPE parts[kPacks][1][kPackElems];
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+          decode<DTYPE, QUANTIZE_INT4>(got[p], parts[p]);
+        float sum[kPacks][1][kPackElems];
         {
           // The writers' parts summed across the lane groups, through the
           // block's shared memory: every thread gets its lane's sum.
           __shared__ V across[WORLD][kPacks][kLanes];
 #pragma unroll
           for (int p = 0; p < kPacks; ++p)
-            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes], got[0][p],
-                             sizeof(V));
+            __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                             parts[p][0], sizeof(V));
           __syncthreads();
 #pragma unroll
           for (int p = 0; p < kPacks; ++p) {
@@ -1320,8 +1344,7 @@ DINLINE void simple_pull(int size_m, int size_n,
                                   reinterpret_cast<const DTYPE*>(&v)[j]);
             }
 #pragma unroll
-            for (int j = 0; j < kPackElems; ++j)
-              sum[0][p][j] = static_cast<DTYPE>(x[j]);
+            for (int j = 0; j < kPackElems; ++j) sum[p][0][j] = x[j];
           }
           __syncthreads();
         }
@@ -1335,8 +1358,10 @@ DINLINE void simple_pull(int size_m, int size_n,
           if (w != self || c >= cols / kPackElems) continue;
           uint32_t offset = static_cast<uint32_t>(c) * uint32_t{sizeof(V)};
           asm volatile("" : "+v"(offset));
+          uint32_t unit[kUnitWords<QUANTIZE_INT4>];
+          encode<DTYPE, QUANTIZE_INT4>(sum[p], unit);
           W raw;
-          __builtin_memcpy(&raw, sum[0][p], sizeof(V));
+          __builtin_memcpy(&raw, unit, sizeof(V));
           *(__attribute__((address_space(1)))
             W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
               raw;

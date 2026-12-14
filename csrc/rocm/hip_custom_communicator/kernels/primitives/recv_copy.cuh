@@ -17,6 +17,29 @@ namespace hip_custom_communicator::kernels::primitives::recv_copy {
 
 using namespace types;
 using namespace constants;
+
+// THE INBOX'S UNIT, the format the primitives move, held as 32-bit words: an
+// INT4 group (kInt4GroupPacks words of a pack's values, 4 bits each, then the
+// group's scale) or an exact pack (kPackBytes of values).
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitPacks = QUANTIZE_INT4 ? kInt4GroupPacks : 1;
+template <bool QUANTIZE_INT4>
+inline constexpr int kUnitWords =
+    QUANTIZE_INT4 ? kInt4GroupPacks + 1 : kPackBytes / 4;
+
+// A unit's values from its words: INT4 scaled back from 4 bits; exact as is.
+template <typename DTYPE, bool QUANTIZE_INT4>
+DINLINE void decode(
+    const uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>],
+    DTYPE (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N]) {
+  if constexpr (QUANTIZE_INT4) {
+#pragma unroll
+    for (int p = 0; p < kInt4GroupPacks; ++p)
+      common::dequantize(unit[p], unit[kInt4GroupPacks], values[p]);
+  } else {
+    __builtin_memcpy(values[0], unit, kPackBytes);
+  }
+}
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -254,7 +277,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
     if constexpr (QUANTIZE_INT4) {
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
-      uint32_t words[kGroups][kInt4GroupPacks][2];
+      uint32_t words[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         {
@@ -285,19 +308,16 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                                    group_row / kInt4Group * kInt4ScaleBytes +
                                    scale_at));
 #pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word) {
-            (words)[j][word][0] =
+          for (int word = 0; word < kInt4GroupPacks; ++word)
+            words[j][word] =
                 TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            (words)[j][word][1] = scale_bits;
-          }
+          words[j][kInt4GroupPacks] = scale_bits;
         }
       }
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE out[1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p)
-          common::dequantize(words[j][p][0], words[j][p][1], out[0][p]);
+        decode<DTYPE, QUANTIZE_INT4>(words[j], out[0]);
         {
           // This thread's group of the piece (kInt4GroupPacks packs), written
           // where part w lies in the tensor, row-major. A group past the part's
@@ -348,7 +368,8 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       // A recv reads at least a pack, past the end when the share is empty
       // here: those values go nowhere.
       const int read_w = max(end_w - lo, kPackElems);
-      DTYPE out[1][kPacks][kPackElems];
+      uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
+      DTYPE out[kPacks][1][kPackElems];
       // A pack past the tile reads the tile's last: it goes nowhere.
       const DTYPE* const from =
           reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
@@ -361,10 +382,13 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
         const W raw = *(
             const __attribute__((address_space(1)))
             W*)(reinterpret_cast<const char*>(from + slot * stride_n) + offset);
-        __builtin_memcpy(out[0][p], &raw, sizeof(V));
+        __builtin_memcpy(got[p], &raw, sizeof(V));
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p)
+        decode<DTYPE, QUANTIZE_INT4>(got[p], out[p]);
       {
         // This thread's packs of the piece, written where part w lies in the
         // tensor, row-major. A pack past the part's end is not written.
@@ -393,7 +417,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
             }
           }
           W raw;
-          __builtin_memcpy(&raw, out[0][p], sizeof(V));
+          __builtin_memcpy(&raw, out[p][0], sizeof(V));
           *(__attribute__((address_space(1))) W*)(at) = raw;
         }
       }
@@ -525,7 +549,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
     if constexpr (QUANTIZE_INT4) {
       // A recv reads at least a group, past the end when the share is empty
       // here: those values go nowhere.
-      uint32_t words[kGroups][kInt4GroupPacks][2];
+      uint32_t words[kGroups][kUnitWords<QUANTIZE_INT4>];
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         {
@@ -556,19 +580,16 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                                    group_row / kInt4Group * kInt4ScaleBytes +
                                    scale_at));
 #pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word) {
-            (words)[j][word][0] =
+          for (int word = 0; word < kInt4GroupPacks; ++word)
+            words[j][word] =
                 TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            (words)[j][word][1] = scale_bits;
-          }
+          words[j][kInt4GroupPacks] = scale_bits;
         }
       }
 #pragma unroll
       for (int j = 0; j < kGroups; ++j) {
         DTYPE out[1][kInt4GroupPacks][kPackElems];
-#pragma unroll
-        for (int p = 0; p < kInt4GroupPacks; ++p)
-          common::dequantize(words[j][p][0], words[j][p][1], out[0][p]);
+        decode<DTYPE, QUANTIZE_INT4>(words[j], out[0]);
         {
           // This thread's group of the piece (kInt4GroupPacks packs), written
           // where part w lies in the tensor, row-major. A group past the part's
@@ -619,7 +640,8 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       // A recv reads at least a pack, past the end when the share is empty
       // here: those values go nowhere.
       const int read_w = max(end_w - lo, kPackElems);
-      DTYPE out[1][kPacks][kPackElems];
+      uint32_t got[kPacks][kUnitWords<QUANTIZE_INT4>];
+      DTYPE out[kPacks][1][kPackElems];
       // A pack past the tile reads the tile's last: it goes nowhere.
       const DTYPE* const from =
           reinterpret_cast<const DTYPE*>(inbox) + int64_t{k} * stride_m;
@@ -632,10 +654,13 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
         const W raw = *(
             const __attribute__((address_space(1)))
             W*)(reinterpret_cast<const char*>(from + slot * stride_n) + offset);
-        __builtin_memcpy(out[0][p], &raw, sizeof(V));
+        __builtin_memcpy(got[p], &raw, sizeof(V));
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p)
+        decode<DTYPE, QUANTIZE_INT4>(got[p], out[p]);
       {
         // This thread's packs of the piece, written where part w lies in the
         // tensor, row-major. A pack past the part's end is not written.
@@ -664,7 +689,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
             }
           }
           W raw;
-          __builtin_memcpy(&raw, out[0][p], sizeof(V));
+          __builtin_memcpy(&raw, out[p][0], sizeof(V));
           *(__attribute__((address_space(1))) W*)(at) = raw;
         }
       }
