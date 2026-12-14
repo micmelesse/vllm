@@ -207,7 +207,7 @@ class AllReduceSimplePullConfig:
 # INT4 (the two-shot). A block is one row of threads_per_block threads, a tile
 # threads_per_block by bytes_per_thread of a row; the grid is blocks_per_grid
 # blocks, each a region of the Simple inbox; chunk_size is the stage's bytes,
-# whole tiles, a phase carrying what their rows take a peer
+# a phase carrying what the tiles covering it take a peer
 # (all_reduce_add_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddRmsNormSimplePushConfig:
@@ -239,8 +239,8 @@ class AllReduceAddRmsNormSimplePullConfig:
 # threads_per_block threads, a tile threads_per_block by bytes_per_thread of a
 # row; its softmax takes attn_res_blocks_per_step AttnRes blocks a step
 # (add_attn_res_rms_norm.cuh); the grid is blocks_per_grid blocks, each a
-# region of the Simple inbox; chunk_size is the stage's bytes, whole tiles, a
-# phase carrying what their rows take a peer
+# region of the Simple inbox; chunk_size is the stage's bytes, a phase
+# carrying what the tiles covering it take a peer
 # (all_reduce_add_attn_res_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormSimplePushConfig:

@@ -1834,14 +1834,6 @@ def decode_all_reduce_add_rms_norm_simple_push(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    # The stage is one chunk, whole tiles (kernels/primitives/common.cuh).
-    tile_bytes = threads_per_block * (
-        bytes_per_thread
-        if algorithm == "two_shot"
-        else -(-bytes_per_thread // PACK_BYTES) * PACK_BYTES
-    )
-    if chunk_size < tile_bytes:
-        return ConfigFieldRefusedError(at, "chunk_size", chunk_size)
     return AllReduceAddRmsNormSimplePushBuild(
         algorithm,
         quantization,
@@ -1908,14 +1900,6 @@ def decode_all_reduce_add_rms_norm_simple_pull(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    # The stage is one chunk, whole tiles (kernels/primitives/common.cuh).
-    tile_bytes = threads_per_block * (
-        bytes_per_thread
-        if algorithm == "two_shot"
-        else -(-bytes_per_thread // PACK_BYTES) * PACK_BYTES
-    )
-    if chunk_size < tile_bytes:
-        return ConfigFieldRefusedError(at, "chunk_size", chunk_size)
     return AllReduceAddRmsNormSimplePullBuild(
         algorithm,
         quantization,
@@ -1990,14 +1974,6 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    # The stage is one chunk, whole tiles (kernels/primitives/common.cuh).
-    tile_bytes = threads_per_block * (
-        bytes_per_thread
-        if algorithm == "two_shot"
-        else -(-bytes_per_thread // PACK_BYTES) * PACK_BYTES
-    )
-    if chunk_size < tile_bytes:
-        return ConfigFieldRefusedError(at, "chunk_size", chunk_size)
     return AllReduceAddAttnResRmsNormSimplePushBuild(
         algorithm,
         quantization,
@@ -2073,14 +2049,6 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    # The stage is one chunk, whole tiles (kernels/primitives/common.cuh).
-    tile_bytes = threads_per_block * (
-        bytes_per_thread
-        if algorithm == "two_shot"
-        else -(-bytes_per_thread // PACK_BYTES) * PACK_BYTES
-    )
-    if chunk_size < tile_bytes:
-        return ConfigFieldRefusedError(at, "chunk_size", chunk_size)
     return AllReduceAddAttnResRmsNormSimplePullBuild(
         algorithm,
         quantization,

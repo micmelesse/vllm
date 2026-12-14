@@ -58,13 +58,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  // A step's rows: the chunk's, a tile each (common.cuh, THE STAGE); the
-  // inbox's chunk holds them (REGIONS).
+  // A step's rows: a tile each, enough to cover the stage (common.cuh, THE
+  // STAGE); the inbox's chunk holds them (REGIONS).
   constexpr int kChunkM =
-      static_cast<int>(primitives::common::simple_stage_rows(
+      static_cast<int>(primitives::common::simple_chunk_rows(
           ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
           BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
-  static_assert(kChunkM > 0, "a chunk holds a tile");
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.
@@ -73,10 +72,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
   const int row1 = min(m, row0 + rows_a_block);
   // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN =
-      static_cast<int>(primitives::common::simple_stage_elems(
-          ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
-          BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
+  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kStageN > 0, "a chunk holds an element");
   __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
   (void)residual_stride_n;
   (void)weight_stride_n;
@@ -171,13 +168,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kBlockX = THREADS_PER_BLOCK;
   constexpr int kTileN =
       THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  // A step's rows: the chunk's, a tile each (common.cuh, THE STAGE); the
-  // inbox's chunk holds them (REGIONS).
+  // A step's rows: a tile each, enough to cover the stage (common.cuh, THE
+  // STAGE); the inbox's chunk holds them (REGIONS).
   constexpr int kChunkM =
-      static_cast<int>(primitives::common::simple_stage_rows(
+      static_cast<int>(primitives::common::simple_chunk_rows(
           ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
           BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
-  static_assert(kChunkM > 0, "a chunk holds a tile");
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's norm
   // is its block's.
@@ -186,10 +182,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
   const int row1 = min(m, row0 + rows_a_block);
   // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN =
-      static_cast<int>(primitives::common::simple_stage_elems(
-          ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
-          BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
+  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kStageN > 0, "a chunk holds an element");
   __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
   (void)residual_stride_n;
   (void)weight_stride_n;

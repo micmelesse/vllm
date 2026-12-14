@@ -297,25 +297,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     return common::error_code(Error::scratch_too_large);
 
   // THE STAGE (kernels/primitives/common.cuh): one chunk, the kernel's static
-  // shared memory, whole chunk rows; a row fits it. The inbox's chunk is
-  // what those rows take a peer.
-  const int64_t stage_rows = kernels::primitives::common::simple_stage_rows(
+  // shared memory; a row fits it. A step is enough chunk rows to cover it,
+  // the inbox's chunk what those rows take a peer.
+  const int64_t chunk_rows = kernels::primitives::common::simple_chunk_rows(
       algorithm ==
           kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
       s.world, threads_per_block, bytes_per_thread, e, chunk_size);
-  if (stage_rows < 1 ||
-      n > kernels::primitives::common::simple_stage_elems(
-              algorithm == kernels::all_reduce_add_attn_res_rms_norm::
-                               Algorithm::two_shot,
-              s.world, threads_per_block, bytes_per_thread, e, chunk_size))
-    return common::error_code(Error::row_past_chunk);
+  if (n * e > chunk_size) return common::error_code(Error::row_past_chunk);
   const std::optional<SimplePushBuffers> buffers =
       common::layout_simple_push_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
           kernels::primitives::common::simple_chunk_bytes(
-              s.world, stage_rows, row_elems, e,
+              s.world, chunk_rows, row_elems, e,
               quantization == Quantization::int4));
-  if (!buffers || buffers->inbox.size_m != stage_rows)
+  if (!buffers || buffers->inbox.size_m != chunk_rows)
     return common::error_code(Error::inbox_too_small);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;
@@ -653,25 +648,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     return common::error_code(Error::scratch_too_large);
 
   // THE STAGE (kernels/primitives/common.cuh): one chunk, the kernel's static
-  // shared memory, whole chunk rows; a row fits it. The inbox's chunk is
-  // what those rows take a peer.
-  const int64_t stage_rows = kernels::primitives::common::simple_stage_rows(
+  // shared memory; a row fits it. A step is enough chunk rows to cover it,
+  // the inbox's chunk what those rows take a peer.
+  const int64_t chunk_rows = kernels::primitives::common::simple_chunk_rows(
       algorithm ==
           kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
       s.world, threads_per_block, bytes_per_thread, e, chunk_size);
-  if (stage_rows < 1 ||
-      n > kernels::primitives::common::simple_stage_elems(
-              algorithm == kernels::all_reduce_add_attn_res_rms_norm::
-                               Algorithm::two_shot,
-              s.world, threads_per_block, bytes_per_thread, e, chunk_size))
-    return common::error_code(Error::row_past_chunk);
+  if (n * e > chunk_size) return common::error_code(Error::row_past_chunk);
   const std::optional<SimplePullBuffers> buffers =
       common::layout_simple_pull_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
           kernels::primitives::common::simple_chunk_bytes(
-              s.world, stage_rows, row_elems, e,
+              s.world, chunk_rows, row_elems, e,
               quantization == Quantization::int4));
-  if (!buffers || buffers->inbox.size_m != stage_rows)
+  if (!buffers || buffers->inbox.size_m != chunk_rows)
     return common::error_code(Error::inbox_too_small);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;

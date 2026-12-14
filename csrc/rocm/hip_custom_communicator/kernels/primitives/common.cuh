@@ -233,28 +233,21 @@ __host__ __device__ constexpr int64_t simple_chunk_bytes(int64_t world,
 // (recv, the two-shot's; recv_reduce, the one-shot's) stores a range's sums
 // into the block's stage, and the op reads its rows there. A chunk is
 // chunk_size bytes of sums (a template argument of the leaf), the stage a
-// static array of it. Simple: whole chunk rows, each a tile (every peer's
-// part of a chunk row, two-shot; a tile row, one-shot), whatever the world;
-// the inbox's chunk is what those rows take a peer (simple_chunk_bytes). LL,
-// Lamport: chunk_size bytes, several of their steps (their inboxes hold a
-// step). A range is as many whole rows as the stage holds; the host refuses
-// a row longer than a chunk (row_past_chunk).
-__host__ __device__ constexpr int64_t simple_stage_rows(
+// static array of it, every protocol's; a range is as many whole rows as the
+// stage holds (the host refuses a row longer than a chunk: row_past_chunk).
+// A Simple step is enough chunk rows, each a tile (every peer's part of a
+// chunk row, two-shot; a tile row, one-shot), to cover the stage, whatever
+// the world; a range is one step (its count cut at the range's end), and the
+// inbox's chunk is what those rows take a peer (simple_chunk_bytes). LL's
+// and Lamport's steps are theirs (their inboxes hold a step), a range several.
+__host__ __device__ constexpr int64_t simple_chunk_rows(
     bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
     int64_t elem_bytes, int64_t chunk_bytes) {
-  return chunk_bytes / ((two_shot ? world : 1) *
-                        simple_row_elems(two_shot, world, threads,
-                                         bytes_per_thread, elem_bytes) *
-                        elem_bytes);
-}
-__host__ __device__ constexpr int64_t simple_stage_elems(
-    bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
-    int64_t elem_bytes, int64_t chunk_bytes) {
-  return simple_stage_rows(two_shot, world, threads, bytes_per_thread,
-                           elem_bytes, chunk_bytes) *
-         (two_shot ? world : 1) *
-         simple_row_elems(two_shot, world, threads, bytes_per_thread,
-                          elem_bytes);
+  const int64_t tile_bytes =
+      (two_shot ? world : 1) *
+      simple_row_elems(two_shot, world, threads, bytes_per_thread, elem_bytes) *
+      elem_bytes;
+  return (chunk_bytes + tile_bytes - 1) / tile_bytes;
 }
 
 // A PROTOCOL'S STEP, in elements: what a leaf's round of communication moves.
