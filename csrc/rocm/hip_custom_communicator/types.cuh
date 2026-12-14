@@ -76,6 +76,7 @@ enum class Error : int {
   no_such_protocol = 42,
   graph_unknown = 43,
   block_rows_do_not_divide_world = 44,
+  row_past_chunk = 45,
 };
 
 // The all-reduce with AttnRes and RMSNorm's instances, a struct a protocol:
@@ -89,7 +90,7 @@ struct AllReduceAddAttnResRmsNormSimplePushInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu;
+      waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked, tail, zero_copy;
@@ -103,7 +104,7 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu;
+      waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked, tail, zero_copy;
@@ -114,7 +115,7 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
 struct AllReduceAddAttnResRmsNormLamportInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu;
+  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked;
@@ -125,7 +126,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
 struct AllReduceAddAttnResRmsNormLlInstance {
   Quantization quantization;
   int bytes_per_thread, threads_per_block, rows_per_block,
-      attn_res_blocks_per_step, waves_per_eu;
+      attn_res_blocks_per_step, waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked;
@@ -140,7 +141,7 @@ struct AllReduceAddAttnResRmsNormLlInstance {
 struct AllReduceAddRmsNormSimplePushInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, tail, residual, zero_copy;
@@ -152,7 +153,7 @@ struct AllReduceAddRmsNormSimplePushInstance {
 struct AllReduceAddRmsNormSimplePullInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, tail, residual, zero_copy;
@@ -163,7 +164,7 @@ struct AllReduceAddRmsNormSimplePullInstance {
 struct AllReduceAddRmsNormLamportInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, waves_per_eu;
+  int bytes_per_thread, waves_per_eu, chunk_size;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, residual;
@@ -173,7 +174,8 @@ struct AllReduceAddRmsNormLamportInstance {
 // The all-reduce with RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddRmsNormLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu,
+      chunk_size;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, residual;

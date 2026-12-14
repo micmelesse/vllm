@@ -16,43 +16,12 @@ namespace hip_custom_communicator::common {
 
 using namespace types;
 
-// AN INT4 PAYLOAD'S SIZES, the host's own: its groups, where its scales start
-// after its values, and its bytes. The primitives that read or write a
-// payload compute the same from the same constants.
-constexpr int64_t int4_groups(int64_t n) {
-  return (n + kInt4Group - 1) / kInt4Group;
-}
-constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
-  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
-         kInt4ScalesAlign;
-}
-constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
-  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
-}
-
-// A Simple chunk's rows: as many as chunk_bytes holds, a row counted at what
-// crosses: exact, its elements; INT4, its payload (values and scales, every
-// writer's slot together, as the inbox lays them out).
-constexpr int64_t simple_rows_a_chunk(int64_t world, int64_t row_elems,
-                                      int64_t elem_bytes, bool quantize_int4,
-                                      int64_t chunk_bytes) {
-  if (!quantize_int4) return chunk_bytes / (row_elems * elem_bytes);
-  int64_t rows =
-      chunk_bytes / (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
-  while (rows > 0 &&
-         int4_payload_bytes(world * rows, row_elems) > world * chunk_bytes)
-    --rows;
-  return rows;
-}
-
-// The chunk_bytes of `rows` Simple chunk rows (simple_rows_a_chunk's
-// inverse: it gives `rows` back, or fewer).
-constexpr int64_t simple_chunk_bytes(int64_t rows, int64_t row_elems,
-                                     int64_t elem_bytes, bool quantize_int4) {
-  return quantize_int4
-             ? rows * (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes)
-             : rows * row_elems * elem_bytes;
-}
+// AN INT4 PAYLOAD'S SIZES and A SIMPLE CHUNK'S ROWS: the leaves' own
+// (kernels/primitives/common.cuh), so the host and the kernels agree.
+using kernels::primitives::common::int4_groups;
+using kernels::primitives::common::int4_payload_bytes;
+using kernels::primitives::common::int4_scales_offset;
+using kernels::primitives::common::simple_rows_a_chunk;
 
 template <typename ERROR>
 std::optional<int64_t> error_code(ERROR error) {

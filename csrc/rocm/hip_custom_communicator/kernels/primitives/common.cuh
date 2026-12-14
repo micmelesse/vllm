@@ -168,11 +168,94 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
 // between two steps of one block. Every variable naming shared memory, a
 // __shared__ declaration or a pointer into one, is shared_<what>.
 
-// THE STAGE: a fused op's sums on chip. A fused leaf's last step (recv, the
-// two-shot's; recv_reduce, the one-shot's) stores a range's sums into the
-// block's stage in shared memory, and the op reads its rows there. The stage
-// is the launch's dynamic shared memory, sized by the host from the same
-// functions the leaves cut ranges with (these), so the two agree.
+// AN INT4 PAYLOAD'S SIZES: its groups, where its scales start after its
+// values, and its bytes. The host lays out an inbox by them; the leaves size
+// their chunks by them.
+__host__ __device__ constexpr int64_t int4_groups(int64_t n) {
+  return (n + kInt4Group - 1) / kInt4Group;
+}
+__host__ __device__ constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
+  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
+         kInt4ScalesAlign;
+}
+__host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
+  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
+}
+
+// A SIMPLE CHUNK ROW, in elements: what a block sends a peer a row of its
+// chunk. The one-shot's tile (rounded to whole packs a thread); the
+// two-shot's part, a rank's share of the tile.
+__host__ __device__ constexpr int64_t simple_row_elems(bool two_shot,
+                                                       int64_t world,
+                                                       int64_t threads,
+                                                       int64_t bytes_per_thread,
+                                                       int64_t elem_bytes) {
+  const int64_t pack = kPackBytes / elem_bytes;
+  const int64_t tile = threads * bytes_per_thread / elem_bytes;
+  return two_shot
+             ? threads / world * bytes_per_thread / elem_bytes
+             : (tile + pack * threads - 1) / (pack * threads) * pack * threads;
+}
+
+// A Simple chunk's rows: as many as chunk_bytes holds, a row counted at what
+// crosses: exact, its elements; INT4, its payload (values and scales, every
+// writer's slot together, as the inbox lays them out).
+__host__ __device__ constexpr int64_t simple_rows_a_chunk(int64_t world,
+                                                          int64_t row_elems,
+                                                          int64_t elem_bytes,
+                                                          bool quantize_int4,
+                                                          int64_t chunk_bytes) {
+  if (!quantize_int4) return chunk_bytes / (row_elems * elem_bytes);
+  int64_t rows =
+      chunk_bytes / (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
+  while (rows > 0 &&
+         int4_payload_bytes(world * rows, row_elems) > world * chunk_bytes)
+    --rows;
+  return rows;
+}
+
+// The fewest bytes a peer of a Simple chunk of `rows` rows takes
+// (simple_rows_a_chunk's inverse): what the host lays the inbox out by.
+__host__ __device__ constexpr int64_t simple_chunk_bytes(int64_t world,
+                                                         int64_t rows,
+                                                         int64_t row_elems,
+                                                         int64_t elem_bytes,
+                                                         bool quantize_int4) {
+  if (!quantize_int4) return rows * row_elems * elem_bytes;
+  const int64_t bytes =
+      rows * (row_elems / 2 + int4_groups(row_elems) * kInt4ScaleBytes);
+  const int64_t payload =
+      (int4_payload_bytes(world * rows, row_elems) + world - 1) / world;
+  return bytes > payload ? bytes : payload;
+}
+
+// THE STAGE: a fused op's sums on chip, one chunk. A fused leaf's last step
+// (recv, the two-shot's; recv_reduce, the one-shot's) stores a range's sums
+// into the block's stage, and the op reads its rows there. A chunk is
+// chunk_size bytes of sums (a template argument of the leaf), the stage a
+// static array of it. Simple: whole chunk rows, each a tile (every peer's
+// part of a chunk row, two-shot; a tile row, one-shot), whatever the world;
+// the inbox's chunk is what those rows take a peer (simple_chunk_bytes). LL,
+// Lamport: chunk_size bytes, several of their steps (their inboxes hold a
+// step). A range is as many whole rows as the stage holds; the host refuses
+// a row longer than a chunk (row_past_chunk).
+__host__ __device__ constexpr int64_t simple_stage_rows(
+    bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
+    int64_t elem_bytes, int64_t chunk_bytes) {
+  return chunk_bytes / ((two_shot ? world : 1) *
+                        simple_row_elems(two_shot, world, threads,
+                                         bytes_per_thread, elem_bytes) *
+                        elem_bytes);
+}
+__host__ __device__ constexpr int64_t simple_stage_elems(
+    bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
+    int64_t elem_bytes, int64_t chunk_bytes) {
+  return simple_stage_rows(two_shot, world, threads, bytes_per_thread,
+                           elem_bytes, chunk_bytes) *
+         (two_shot ? world : 1) *
+         simple_row_elems(two_shot, world, threads, bytes_per_thread,
+                          elem_bytes);
+}
 
 // A PROTOCOL'S STEP, in elements: what a leaf's round of communication moves.
 // Simple one-shot: chunk_size_m tile rows where a row is more than the
@@ -209,20 +292,12 @@ __host__ __device__ constexpr int lamport_step(bool two_shot, int world,
   return two_shot ? world * part : part;
 }
 
-// A RANGE: as many whole rows as a step holds, at least one (a row wider
-// than a step is several steps into the one stage), and no more than the
-// block's band. The stage holds a range: stage_rows(...) * size_n elements.
-__host__ __device__ constexpr int stage_rows(int step, int size_n,
+// A RANGE: as many whole rows as the stage (`stage_elems`) holds, at least
+// one, and no more than the block's band; one step or several.
+__host__ __device__ constexpr int stage_rows(int stage_elems, int size_n,
                                              int rows_a_block) {
-  const int rows = step / size_n > 1 ? step / size_n : 1;
+  const int rows = stage_elems / size_n > 1 ? stage_elems / size_n : 1;
   return rows < rows_a_block ? rows : (rows_a_block > 1 ? rows_a_block : 1);
-}
-
-// The stage's bytes, rounded to 16: what follows it in the dynamic shared
-// memory (an op's own, as AttnRes's logits) starts aligned.
-__host__ __device__ constexpr int stage_bytes(int rows, int size_n,
-                                              int elem_bytes) {
-  return (rows * size_n * elem_bytes + 15) / 16 * 16;
 }
 
 // THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the
