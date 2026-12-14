@@ -40,6 +40,112 @@ DINLINE void decode(
     __builtin_memcpy(values[0], unit, kPackBytes);
   }
 }
+// THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one load; INT4, its words there (TAIL: a word from `words_in` on is
+// past the row's end, and zero) and its scale from `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void load(U& unit, const void* at, const void* scale_at = nullptr,
+                  int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    const u32x4 packed = *(const global_u32x4*)(at);
+    const uint32_t scale_bits =
+        __builtin_bit_cast(uint16_t, *(const global_f16*)(scale_at));
+#pragma unroll
+    for (int word = 0; word < kInt4GroupPacks; ++word)
+      unit[word] = TAIL && word >= words_in ? kInt4ZeroWord : packed[word];
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(&unit, &raw, sizeof(U));
+  }
+}
+
+// THE STORE of a unit at `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one store; INT4, its words there (TAIL: the first `words_in` alone,
+// the rest past the row's end) and its scale at `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void store(const U& unit, void* at, void* scale_at = nullptr,
+                   int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    if (!TAIL || words_in >= kInt4GroupPacks) {
+      *(global_u32x4*)(at) = u32x4{unit[0], unit[1], unit[2], unit[3]};
+    } else {
+#pragma unroll
+      for (int word = 0; word < kInt4GroupPacks; ++word)
+        if (word < words_in)
+          *(global_u32*)(static_cast<char*>(at) + word * kInt4WordBytes) =
+              unit[word];
+    }
+    *(global_f16*)(scale_at) = __builtin_bit_cast(
+        __fp16, static_cast<uint16_t>(unit[kInt4GroupPacks]));
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    Raw raw;
+    __builtin_memcpy(&raw, &unit, sizeof(U));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
+}
+
+// THE POLLED LOAD, Lamport's load and its wait in one: this lane's packs at
+// `from` (pack p at lane + p * 64, those of the `packs` there are), loaded
+// again until no 2-byte half of any is the sentinel (0xffff): the data is the
+// signal. No limit and no abort, as AITER's. POLLS false (the wave of this
+// rank's own part) loads nothing.
+template <int PACKS, typename WORDS>
+DINLINE void polled_load(WORDS (&got)[PACKS], const WORDS* from, bool polls,
+                         int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (polls) {
+#pragma unroll
+      for (int p = 0; p < PACKS; ++p) {
+        const int col = lane + p * kWaveSize;
+        if (col < packs) {
+          got[p] = __builtin_nontemporal_load(from + col);
+#pragma unroll
+          for (int j = 0; j < kWords; ++j) {
+            const uint32_t w = got[p][j];
+            missing |= (w & 0xffffu) == 0xffffu;
+            missing |= (w >> 16) == 0xffffu;
+          }
+        }
+      }
+    }
+  } while (missing);
+}
+
+// THE RE-ARM, after a polled load: what it read is the sentinel again, so the
+// bank's next use waits for new data (Lamport's slot freed: no counters).
+template <int PACKS, typename WORDS>
+DINLINE void rearm(WORDS* from, bool polls, int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  WORDS sentinel;
+#pragma unroll
+  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  if (polls) {
+#pragma unroll
+    for (int p = 0; p < PACKS; ++p) {
+      const int col = lane + p * kWaveSize;
+      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
+    }
+  }
+}
+
+// THE UNALIGNED STORE, of a pack to the user's tensor: Lamport writes it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_store(const U& unit, void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  Bytes raw;
+  __builtin_memcpy(&raw, &unit, sizeof(U));
+  *reinterpret_cast<Unaligned*>(at) = raw;
+}
+
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -298,20 +404,13 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
           asm volatile("" : "+v"(scale_at));
           const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                 1 - group_at * kInt4GroupPacks;
-          const u32x4 packed =
-              *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                         group_region) +
-                                     group_row / 2 + value_at);
-          const uint32_t scale_bits = __builtin_bit_cast(
-              uint16_t,
-              *(const global_f16*)(group_region + scales_offset +
-                                   group_row / kInt4Group * kInt4ScaleBytes +
-                                   scale_at));
-#pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word)
-            words[j][word] =
-                TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-          words[j][kInt4GroupPacks] = scale_bits;
+          load<QUANTIZE_INT4, TAIL>(
+              words[j],
+              reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                  value_at,
+              group_region + scales_offset +
+                  group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+              last_word + 1);
         }
       }
 #pragma unroll
@@ -357,9 +456,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                        (e - r * size_n) * output_stride_n;
                 }
               }
-              u32x4 raw;
-              __builtin_memcpy(&raw, out[0][p], sizeof(raw));
-              *(global_u32x4*)(at) = raw;
+              store(out[0][p], at);
             }
           }
         }
@@ -379,10 +476,8 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
         const int col = n < read_w / kPackElems ? n : read_w / kPackElems - 1;
         uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(offset));
-        const W raw = *(
-            const __attribute__((address_space(1)))
-            W*)(reinterpret_cast<const char*>(from + slot * stride_n) + offset);
-        __builtin_memcpy(got[p], &raw, sizeof(V));
+        load(got[p],
+             reinterpret_cast<const char*>(from + slot * stride_n) + offset);
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
@@ -416,9 +511,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                    (e - r * size_n) * output_stride_n;
             }
           }
-          W raw;
-          __builtin_memcpy(&raw, out[p][0], sizeof(V));
-          *(__attribute__((address_space(1))) W*)(at) = raw;
+          store(out[p][0], at);
         }
       }
     }
@@ -570,20 +663,13 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
           asm volatile("" : "+v"(scale_at));
           const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                 1 - group_at * kInt4GroupPacks;
-          const u32x4 packed =
-              *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                         group_region) +
-                                     group_row / 2 + value_at);
-          const uint32_t scale_bits = __builtin_bit_cast(
-              uint16_t,
-              *(const global_f16*)(group_region + scales_offset +
-                                   group_row / kInt4Group * kInt4ScaleBytes +
-                                   scale_at));
-#pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word)
-            words[j][word] =
-                TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-          words[j][kInt4GroupPacks] = scale_bits;
+          load<QUANTIZE_INT4, TAIL>(
+              words[j],
+              reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                  value_at,
+              group_region + scales_offset +
+                  group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+              last_word + 1);
         }
       }
 #pragma unroll
@@ -629,9 +715,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                        (e - r * size_n) * output_stride_n;
                 }
               }
-              u32x4 raw;
-              __builtin_memcpy(&raw, out[0][p], sizeof(raw));
-              *(global_u32x4*)(at) = raw;
+              store(out[0][p], at);
             }
           }
         }
@@ -651,10 +735,8 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
         const int col = n < read_w / kPackElems ? n : read_w / kPackElems - 1;
         uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(offset));
-        const W raw = *(
-            const __attribute__((address_space(1)))
-            W*)(reinterpret_cast<const char*>(from + slot * stride_n) + offset);
-        __builtin_memcpy(got[p], &raw, sizeof(V));
+        load(got[p],
+             reinterpret_cast<const char*>(from + slot * stride_n) + offset);
       }
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
@@ -688,9 +770,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                    (e - r * size_n) * output_stride_n;
             }
           }
-          W raw;
-          __builtin_memcpy(&raw, out[p][0], sizeof(V));
-          *(__attribute__((address_space(1))) W*)(at) = raw;
+          store(out[p][0], at);
         }
       }
     }
@@ -720,7 +800,6 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   constexpr int kWords = 4;
   using Words =
       __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
-  using Unaligned = Words __attribute__((aligned(2)));
   (void)size_m;
   // THE RANGE'S PARTS: WORLD equal parts of whole packs; part w is peer w's,
   // `slice` long, the last cut at the range's end. A wave moves a part's first
@@ -778,41 +857,10 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   for (int p = 0; p < kPacks; ++p)
 #pragma unroll
     for (int j = 0; j < kWords; ++j) got[p][j] = 0;
-  bool missing;
-  do {
-    asm volatile("" ::: "memory");
-    missing = false;
-    if (peer != self) {
-      const Words* const from = reinterpret_cast<const Words*>(
-          protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int col = lane + p * kWaveSize;
-        if (col < packs) {
-          got[p] = __builtin_nontemporal_load(from + col);
-#pragma unroll
-          for (int j = 0; j < kWords; ++j) {
-            const uint32_t w = got[p][j];
-            missing |= (w & 0xffffu) == 0xffffu;
-            missing |= (w >> 16) == 0xffffu;
-          }
-        }
-      }
-    }
-  } while (missing);
-  // Re-armed: what was read is the sentinel again for the bank's next use.
-  Words sentinel;
-#pragma unroll
-  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
-  if (peer != self) {
-    Words* const from = reinterpret_cast<Words*>(
-        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
-    }
-  }
+  Words* const from = reinterpret_cast<Words*>(
+      protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
+  polled_load(got, from, peer != self, packs, lane);
+  rearm<kPacks>(from, peer != self, packs, lane);
 
   // Peer w's sum is part w of the range, written where it lies in the tensor.
   if (peer != self) {
@@ -829,7 +877,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
             to = output_ptr + row * output_stride_m +
                  (e - row * size_n) * output_stride_n;
           }
-          *reinterpret_cast<Unaligned*>(to) = got[p];
+          unaligned_store(got[p], to);
         }
       }
     }

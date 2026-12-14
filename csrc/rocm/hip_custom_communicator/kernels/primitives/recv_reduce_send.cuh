@@ -44,7 +44,9 @@ DINLINE void decode(
 // A unit's words from its values (T: the input's DTYPE, or a sum in float):
 // INT4 scaled by the group's largest magnitude and rounded to 4 bits; exact
 // rounded to DTYPE.
-template <typename DTYPE, bool QUANTIZE_INT4, typename T>
+// Lamport's format reserves the 2-byte 0xffff (the sentinel): with SENTINEL,
+// a half that is 0xffff goes as 0x7fff, both NaN.
+template <typename DTYPE, bool QUANTIZE_INT4, bool SENTINEL = false, typename T>
 DINLINE void encode(
     const T (&values)[kUnitPacks<QUANTIZE_INT4>][traits<DTYPE, kPackBytes>::N],
     uint32_t (&unit)[kUnitWords<QUANTIZE_INT4>]) {
@@ -64,6 +66,16 @@ DINLINE void encode(
     for (int e = 0; e < traits<DTYPE, kPackBytes>::N; ++e)
       rounded[e] = static_cast<DTYPE>(values[0][e]);
     __builtin_memcpy(unit, rounded, kPackBytes);
+    if constexpr (SENTINEL) {
+      static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+#pragma unroll
+      for (int w = 0; w < kUnitWords<QUANTIZE_INT4>; ++w) {
+        uint32_t m = 0;
+        if ((unit[w] & 0xffffu) == 0xffffu) m |= 0x8000u;
+        if ((unit[w] >> 16) == 0xffffu) m |= 0x80000000u;
+        unit[w] ^= m;
+      }
+    }
   }
 }
 
@@ -85,6 +97,122 @@ DINLINE void reduce(const DTYPE (&values)[WORLD][UNITS][PACKS][ELEMS],
           acc += static_cast<float>(values[w][u][p][j]);
         sum[u][p][j] = static_cast<T>(acc);
       }
+}
+
+// THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one load; INT4, its words there (TAIL: a word from `words_in` on is
+// past the row's end, and zero) and its scale from `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void load(U& unit, const void* at, const void* scale_at = nullptr,
+                  int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    const u32x4 packed = *(const global_u32x4*)(at);
+    const uint32_t scale_bits =
+        __builtin_bit_cast(uint16_t, *(const global_f16*)(scale_at));
+#pragma unroll
+    for (int word = 0; word < kInt4GroupPacks; ++word)
+      unit[word] = TAIL && word >= words_in ? kInt4ZeroWord : packed[word];
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(&unit, &raw, sizeof(U));
+  }
+}
+
+// THE STORE of a unit at `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one store; INT4, its words there (TAIL: the first `words_in` alone,
+// the rest past the row's end) and its scale at `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void store(const U& unit, void* at, void* scale_at = nullptr,
+                   int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    if (!TAIL || words_in >= kInt4GroupPacks) {
+      *(global_u32x4*)(at) = u32x4{unit[0], unit[1], unit[2], unit[3]};
+    } else {
+#pragma unroll
+      for (int word = 0; word < kInt4GroupPacks; ++word)
+        if (word < words_in)
+          *(global_u32*)(static_cast<char*>(at) + word * kInt4WordBytes) =
+              unit[word];
+    }
+    *(global_f16*)(scale_at) = __builtin_bit_cast(
+        __fp16, static_cast<uint16_t>(unit[kInt4GroupPacks]));
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    Raw raw;
+    __builtin_memcpy(&raw, &unit, sizeof(U));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
+}
+
+// THE POLLED LOAD, Lamport's load and its wait in one: this lane's packs at
+// `from` (pack p at lane + p * 64, those of the `packs` there are), loaded
+// again until no 2-byte half of any is the sentinel (0xffff): the data is the
+// signal. No limit and no abort, as AITER's. POLLS false (the wave of this
+// rank's own part) loads nothing.
+template <int PACKS, typename WORDS>
+DINLINE void polled_load(WORDS (&got)[PACKS], const WORDS* from, bool polls,
+                         int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (polls) {
+#pragma unroll
+      for (int p = 0; p < PACKS; ++p) {
+        const int col = lane + p * kWaveSize;
+        if (col < packs) {
+          got[p] = __builtin_nontemporal_load(from + col);
+#pragma unroll
+          for (int j = 0; j < kWords; ++j) {
+            const uint32_t w = got[p][j];
+            missing |= (w & 0xffffu) == 0xffffu;
+            missing |= (w >> 16) == 0xffffu;
+          }
+        }
+      }
+    }
+  } while (missing);
+}
+
+// THE RE-ARM, after a polled load: what it read is the sentinel again, so the
+// bank's next use waits for new data (Lamport's slot freed: no counters).
+template <int PACKS, typename WORDS>
+DINLINE void rearm(WORDS* from, bool polls, int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  WORDS sentinel;
+#pragma unroll
+  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  if (polls) {
+#pragma unroll
+    for (int p = 0; p < PACKS; ++p) {
+      const int col = lane + p * kWaveSize;
+      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
+    }
+  }
+}
+
+// THE UNALIGNED LOAD, of a pack from the user's tensor: Lamport reads it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_load(U& unit, const void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  const Bytes raw = *reinterpret_cast<const Unaligned*>(at);
+  __builtin_memcpy(&unit, &raw, sizeof(U));
+}
+
+// THE UNALIGNED STORE, of a pack to the user's tensor: Lamport writes it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_store(const U& unit, void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  Bytes raw;
+  __builtin_memcpy(&raw, &unit, sizeof(U));
+  *reinterpret_cast<Unaligned*>(at) = raw;
 }
 
 // The phase's wait: every peer's post of the phase before (its tail from
@@ -471,20 +599,13 @@ DINLINE void simple_push(int size_m, int size_n,
           asm volatile("" : "+v"(scale_at));
           const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                 1 - group_at * kInt4GroupPacks;
-          const u32x4 packed =
-              *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                         group_region) +
-                                     group_row / 2 + value_at);
-          const uint32_t scale_bits = __builtin_bit_cast(
-              uint16_t,
-              *(const global_f16*)(group_region + scales_offset +
-                                   group_row / kInt4Group * kInt4ScaleBytes +
-                                   scale_at));
-#pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word)
-            got[j][i][word] =
-                TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-          got[j][i][kInt4GroupPacks] = scale_bits;
+          load<QUANTIZE_INT4, TAIL>(
+              got[j][i],
+              reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                  value_at,
+              group_region + scales_offset +
+                  group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+              last_word + 1);
         }
       }
 #pragma unroll
@@ -521,21 +642,11 @@ DINLINE void simple_push(int size_m, int size_n,
             asm volatile("" : "+v"(scale_at));
             const int words_in = group_cols / (kInt4Group / kInt4GroupPacks) -
                                  group_at * kInt4GroupPacks;
-            if (!TAIL || words_in >= kInt4GroupPacks) {
-              *(global_u32x4*)(group_values + value_at) =
-                  u32x4{payload[0], payload[1], payload[2], payload[3]};
-            } else {
-#pragma unroll
-              for (int word = 0; word < kInt4GroupPacks; ++word)
-                if (word < words_in)
-                  *(global_u32*)(group_values + value_at +
-                                 word * kInt4WordBytes) = payload[word];
-            }
-            *(global_f16*)(group_region + scales_offset +
-                           group_row / kInt4Group * kInt4ScaleBytes +
-                           scale_at) =
-                __builtin_bit_cast(
-                    __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
+            store<QUANTIZE_INT4, TAIL>(
+                payload, group_values + value_at,
+                group_region + scales_offset +
+                    group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                words_in);
           }
         }
       }
@@ -573,20 +684,13 @@ DINLINE void simple_push(int size_m, int size_n,
             asm volatile("" : "+v"(scale_at));
             const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                   1 - group_at * kInt4GroupPacks;
-            const u32x4 packed =
-                *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                           group_region) +
-                                       group_row / 2 + value_at);
-            const uint32_t scale_bits = __builtin_bit_cast(
-                uint16_t,
-                *(const global_f16*)(group_region + scales_offset +
-                                     group_row / kInt4Group * kInt4ScaleBytes +
-                                     scale_at));
-#pragma unroll
-            for (int word = 0; word < kInt4GroupPacks; ++word)
-              got[j][word] =
-                  TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            got[j][kInt4GroupPacks] = scale_bits;
+            load<QUANTIZE_INT4, TAIL>(
+                got[j],
+                reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                    value_at,
+                group_region + scales_offset +
+                    group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                last_word + 1);
           }
         }
 #pragma unroll
@@ -639,21 +743,11 @@ DINLINE void simple_push(int size_m, int size_n,
               asm volatile("" : "+v"(scale_at));
               const int words_in = group_cols / (kInt4Group / kInt4GroupPacks) -
                                    group_at * kInt4GroupPacks;
-              if (!TAIL || words_in >= kInt4GroupPacks) {
-                *(global_u32x4*)(group_values + value_at) =
-                    u32x4{payload[0], payload[1], payload[2], payload[3]};
-              } else {
-#pragma unroll
-                for (int word = 0; word < kInt4GroupPacks; ++word)
-                  if (word < words_in)
-                    *(global_u32*)(group_values + value_at +
-                                   word * kInt4WordBytes) = payload[word];
-              }
-              *(global_f16*)(group_region + scales_offset +
-                             group_row / kInt4Group * kInt4ScaleBytes +
-                             scale_at) =
-                  __builtin_bit_cast(
-                      __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
+              store<QUANTIZE_INT4, TAIL>(
+                  payload, group_values + value_at,
+                  group_region + scales_offset +
+                      group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                  words_in);
             }
           }
         }
@@ -691,8 +785,7 @@ DINLINE void simple_push(int size_m, int size_n,
                    (e - row * zero_copy_inputs.size_n) *
                        zero_copy_inputs.stride_n;
             }
-            const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(got[p], &raw, sizeof(V));
+            load(got[p], at);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -707,11 +800,9 @@ DINLINE void simple_push(int size_m, int size_n,
                 n < read_me / kPackElems ? n : read_me / kPackElems - 1;
             uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
             asm volatile("" : "+v"(offset));
-            const W raw = *(
-                const __attribute__((address_space(1)))
-                W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                    offset);
-            __builtin_memcpy(got[p], &raw, sizeof(V));
+            load(got[p],
+                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                     offset);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -757,11 +848,8 @@ DINLINE void simple_push(int size_m, int size_n,
           asm volatile("" : "+v"(offset));
           uint32_t unit[kUnitWords<QUANTIZE_INT4>];
           encode<DTYPE, QUANTIZE_INT4>(sum[p], unit);
-          W raw;
-          __builtin_memcpy(&raw, unit, sizeof(V));
-          *(__attribute__((address_space(1)))
-            W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
-              raw;
+          store(unit,
+                reinterpret_cast<char*>(to + to_slot * stride_n) + offset);
         }
       }
     }
@@ -987,20 +1075,13 @@ DINLINE void simple_pull(int size_m, int size_n,
           asm volatile("" : "+v"(scale_at));
           const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                 1 - group_at * kInt4GroupPacks;
-          const u32x4 packed =
-              *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                         group_region) +
-                                     group_row / 2 + value_at);
-          const uint32_t scale_bits = __builtin_bit_cast(
-              uint16_t,
-              *(const global_f16*)(group_region + scales_offset +
-                                   group_row / kInt4Group * kInt4ScaleBytes +
-                                   scale_at));
-#pragma unroll
-          for (int word = 0; word < kInt4GroupPacks; ++word)
-            got[j][i][word] =
-                TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-          got[j][i][kInt4GroupPacks] = scale_bits;
+          load<QUANTIZE_INT4, TAIL>(
+              got[j][i],
+              reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                  value_at,
+              group_region + scales_offset +
+                  group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+              last_word + 1);
         }
       }
 #pragma unroll
@@ -1034,21 +1115,11 @@ DINLINE void simple_pull(int size_m, int size_n,
             asm volatile("" : "+v"(scale_at));
             const int words_in = group_cols / (kInt4Group / kInt4GroupPacks) -
                                  group_at * kInt4GroupPacks;
-            if (!TAIL || words_in >= kInt4GroupPacks) {
-              *(global_u32x4*)(group_values + value_at) =
-                  u32x4{payload[0], payload[1], payload[2], payload[3]};
-            } else {
-#pragma unroll
-              for (int word = 0; word < kInt4GroupPacks; ++word)
-                if (word < words_in)
-                  *(global_u32*)(group_values + value_at +
-                                 word * kInt4WordBytes) = payload[word];
-            }
-            *(global_f16*)(group_region + scales_offset +
-                           group_row / kInt4Group * kInt4ScaleBytes +
-                           scale_at) =
-                __builtin_bit_cast(
-                    __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
+            store<QUANTIZE_INT4, TAIL>(
+                payload, group_values + value_at,
+                group_region + scales_offset +
+                    group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                words_in);
           }
         }
       }
@@ -1086,20 +1157,13 @@ DINLINE void simple_pull(int size_m, int size_n,
             asm volatile("" : "+v"(scale_at));
             const int last_word = group_cols / (kInt4Group / kInt4GroupPacks) -
                                   1 - group_at * kInt4GroupPacks;
-            const u32x4 packed =
-                *(const global_u32x4*)(reinterpret_cast<const uint8_t*>(
-                                           group_region) +
-                                       group_row / 2 + value_at);
-            const uint32_t scale_bits = __builtin_bit_cast(
-                uint16_t,
-                *(const global_f16*)(group_region + scales_offset +
-                                     group_row / kInt4Group * kInt4ScaleBytes +
-                                     scale_at));
-#pragma unroll
-            for (int word = 0; word < kInt4GroupPacks; ++word)
-              got[j][word] =
-                  TAIL && word > last_word ? kInt4ZeroWord : packed[word];
-            got[j][kInt4GroupPacks] = scale_bits;
+            load<QUANTIZE_INT4, TAIL>(
+                got[j],
+                reinterpret_cast<const uint8_t*>(group_region) + group_row / 2 +
+                    value_at,
+                group_region + scales_offset +
+                    group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                last_word + 1);
           }
         }
 #pragma unroll
@@ -1153,21 +1217,11 @@ DINLINE void simple_pull(int size_m, int size_n,
               asm volatile("" : "+v"(scale_at));
               const int words_in = group_cols / (kInt4Group / kInt4GroupPacks) -
                                    group_at * kInt4GroupPacks;
-              if (!TAIL || words_in >= kInt4GroupPacks) {
-                *(global_u32x4*)(group_values + value_at) =
-                    u32x4{payload[0], payload[1], payload[2], payload[3]};
-              } else {
-#pragma unroll
-                for (int word = 0; word < kInt4GroupPacks; ++word)
-                  if (word < words_in)
-                    *(global_u32*)(group_values + value_at +
-                                   word * kInt4WordBytes) = payload[word];
-              }
-              *(global_f16*)(group_region + scales_offset +
-                             group_row / kInt4Group * kInt4ScaleBytes +
-                             scale_at) =
-                  __builtin_bit_cast(
-                      __fp16, static_cast<uint16_t>(payload[kInt4GroupPacks]));
+              store<QUANTIZE_INT4, TAIL>(
+                  payload, group_values + value_at,
+                  group_region + scales_offset +
+                      group_row / kInt4Group * kInt4ScaleBytes + scale_at,
+                  words_in);
             }
           }
         }
@@ -1205,8 +1259,7 @@ DINLINE void simple_pull(int size_m, int size_n,
                    (e - row * zero_copy_inputs.size_n) *
                        zero_copy_inputs.stride_n;
             }
-            const W raw = *(const __attribute__((address_space(1))) W*)(at);
-            __builtin_memcpy(got[p], &raw, sizeof(V));
+            load(got[p], at);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -1221,11 +1274,9 @@ DINLINE void simple_pull(int size_m, int size_n,
                 n < read_me / kPackElems ? n : read_me / kPackElems - 1;
             uint32_t offset = static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
             asm volatile("" : "+v"(offset));
-            const W raw = *(
-                const __attribute__((address_space(1)))
-                W*)(reinterpret_cast<const char*>(from + from_slot * stride_n) +
-                    offset);
-            __builtin_memcpy(got[p], &raw, sizeof(V));
+            load(got[p],
+                 reinterpret_cast<const char*>(from + from_slot * stride_n) +
+                     offset);
           }
           asm volatile("" ::: "memory");
           __builtin_amdgcn_sched_barrier(0);
@@ -1271,11 +1322,8 @@ DINLINE void simple_pull(int size_m, int size_n,
           asm volatile("" : "+v"(offset));
           uint32_t unit[kUnitWords<QUANTIZE_INT4>];
           encode<DTYPE, QUANTIZE_INT4>(sum[p], unit);
-          W raw;
-          __builtin_memcpy(&raw, unit, sizeof(V));
-          *(__attribute__((address_space(1)))
-            W*)(reinterpret_cast<char*>(to + to_slot * stride_n) + offset) =
-              raw;
+          store(unit,
+                reinterpret_cast<char*>(to + to_slot * stride_n) + offset);
         }
       }
     }
@@ -1316,7 +1364,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kWords = 4;
   using Words =
       __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
-  using Unaligned = Words __attribute__((aligned(2)));
   (void)size_m;
   // THE RANGE'S PARTS: WORLD equal parts of whole packs; part w is peer w's,
   // `slice` long, the last cut at the range's end. A wave moves a part's first
@@ -1385,19 +1432,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           at = input_ptr + row * input_stride_m +
                (e - row * size_n) * input_stride_n;
         }
-        Words own = *reinterpret_cast<const Unaligned*>(at);
-        // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both
-        // NaN; this rank's own copy is made the same, so every rank sums the
-        // same bits.
-#pragma unroll
-        for (int j = 0; j < kWords; ++j) {
-          const uint32_t w = own[j];
-          uint32_t m = 0;
-          if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
-          if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-          own[j] = w ^ m;
-        }
-        got[p] = own;
+        // This rank's own copy, encoded as a sent pack is (no sentinel), so
+        // every rank sums the same bits.
+        DTYPE own[1][kPackElems];
+        unaligned_load(own, at);
+        uint32_t unit[kUnitWords<false>];
+        encode<DTYPE, false, true>(own, unit);
+        __builtin_memcpy(&got[p], unit, sizeof(unit));
       }
     }
   }
@@ -1407,41 +1448,10 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // three blocks each gated on the peer: as one if/else around the poll and
   // its re-arm the compiler scheduled the spin loop differently, 0.17 to
   // 0.22 us a call slower at 8 to 30 tokens.)
-  bool missing;
-  do {
-    asm volatile("" ::: "memory");
-    missing = false;
-    if (peer != self) {
-      const Words* const from = reinterpret_cast<const Words*>(
-          protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int col = lane + p * kWaveSize;
-        if (col < packs) {
-          got[p] = __builtin_nontemporal_load(from + col);
-#pragma unroll
-          for (int j = 0; j < kWords; ++j) {
-            const uint32_t w = got[p][j];
-            missing |= (w & 0xffffu) == 0xffffu;
-            missing |= (w >> 16) == 0xffffu;
-          }
-        }
-      }
-    }
-  } while (missing);
-  // Re-armed: what was read is the sentinel again for the bank's next use.
-  Words sentinel;
-#pragma unroll
-  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
-  if (peer != self) {
-    Words* const from = reinterpret_cast<Words*>(
-        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
-    }
-  }
+  Words* const from = reinterpret_cast<Words*>(
+      protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
+  polled_load(got, from, peer != self, packs, lane);
+  rearm<kPacks>(from, peer != self, packs, lane);
 
   // Every copy in every thread: through shared memory, a place a peer, thread
   // and pack.
@@ -1477,19 +1487,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
     DTYPE summed[1][1][kPackElems];
     reduce<DTYPE, WORLD>(values, summed);
     uint32_t unit[kUnitWords<false>];
-    encode<DTYPE, false>(summed[0], unit);
-    Words total;
-    __builtin_memcpy(&total, unit, sizeof(total));
-    // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both NaN.
-#pragma unroll
-    for (int j = 0; j < kWords; ++j) {
-      const uint32_t w = total[j];
-      uint32_t m = 0;
-      if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
-      if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-      total[j] = w ^ m;
-    }
-    sum[p] = total;
+    encode<DTYPE, false, true>(summed[0], unit);
+    __builtin_memcpy(&sum[p], unit, sizeof(unit));
   }
 
   // The sum to the peer, at this rank's slot of its inbox, in the next step's
@@ -1508,7 +1507,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
             to = output_ptr + row * output_stride_m +
                  (e - row * size_n) * output_stride_n;
           }
-          *reinterpret_cast<Unaligned*>(to) = sum[p];
+          unaligned_store(sum[p], to);
         }
       }
     }
@@ -1525,8 +1524,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int col = lane + p * kWaveSize;
-    if (col < packs)
-      *(__attribute__((address_space(1))) Words*)(to + col) = sum[p];
+    if (col < packs) store(sum[p], to + col);
   }
 }
 
