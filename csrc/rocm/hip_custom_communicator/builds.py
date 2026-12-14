@@ -251,29 +251,54 @@ class AllReduceSimplePullInstance:
 
 # LL'S GROUPS: a block is world / peers_per_group groups (rows) of threads,
 # each group peers_per_group peers', each whole waves moving whole 2-byte
-# elements. A build is built at the worlds its groups fit.
+# elements, its pass fitting an LL row: LL_ROW_BYTES (open.cuh's slot_bytes)
+# of data in lines of LINE_PAYLOAD_BYTES, an INT4 group INT4_GROUP_LINES
+# lines (kernels/primitives/constants.cuh; the host's layout_ll_buffers,
+# common.h). A build is built at the worlds its groups fit.
+LL_ROW_BYTES = 2048
+LINE_PAYLOAD_BYTES = 8
+INT4_GROUP = 32
+INT4_GROUP_LINES = 4
+
+
 def ll_groups_fit(
-    world: int, peers_per_group: int, threads_per_block: int, bytes_per_thread: int
+    world: int,
+    peers_per_group: int,
+    threads_per_block: int,
+    bytes_per_thread: int,
+    int4: bool,
 ) -> bool:
     if world % peers_per_group:
         return False
     groups_per_block = world // peers_per_group
+    if threads_per_block % groups_per_block:
+        return False
     threads_per_group = threads_per_block // groups_per_block
+    elems_per_group = threads_per_group * bytes_per_thread // 2
+    lines = (
+        -(-elems_per_group // INT4_GROUP) * INT4_GROUP_LINES
+        if int4
+        else -(-elems_per_group * 2 // LINE_PAYLOAD_BYTES)
+    )
     return (
-        threads_per_block % groups_per_block == 0
-        and threads_per_group % WAVE_SIZE == 0
+        threads_per_group % WAVE_SIZE == 0
         and threads_per_group * bytes_per_thread % 2 == 0
+        and lines <= LL_ROW_BYTES // LINE_PAYLOAD_BYTES
     )
 
 
 def ll_groups_error(
-    at: "ConfigAt", peers_per_group: int, threads_per_block: int, bytes_per_thread: int
+    at: "ConfigAt",
+    peers_per_group: int,
+    threads_per_block: int,
+    bytes_per_thread: int,
+    int4: bool,
 ) -> "BuildsError | None":
     """None if the groups fit at some world; else what is wrong with them at
     the least world peers_per_group divides."""
     worlds = [w for w in WORLDS if w % peers_per_group == 0]
     if any(
-        ll_groups_fit(w, peers_per_group, threads_per_block, bytes_per_thread)
+        ll_groups_fit(w, peers_per_group, threads_per_block, bytes_per_thread, int4)
         for w in worlds
     ):
         return None
@@ -283,7 +308,9 @@ def ll_groups_error(
     threads_per_group = threads_per_block // groups_per_block
     if threads_per_group % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_group)
-    return TileNotWholeElementsError(at, threads_per_group, bytes_per_thread)
+    if threads_per_group * bytes_per_thread % 2:
+        return TileNotWholeElementsError(at, threads_per_group, bytes_per_thread)
+    return GroupPastLlRowError(at, threads_per_group * bytes_per_thread)
 
 
 # The all-reduce on LL: the one-shot, exact or INT4. A block is groups of
@@ -317,6 +344,7 @@ class AllReduceLlBuild:
                 self.peers_per_group,
                 self.threads_per_block,
                 self.bytes_per_thread,
+                self.quantization == "int4",
             )
         ]
 
@@ -850,6 +878,7 @@ class AllReduceAddRmsNormLlBuild:
                 self.peers_per_group,
                 self.threads_per_block,
                 self.bytes_per_thread,
+                self.quantization == "int4",
             )
             for weight_dtype in (dtype, WEIGHT_DTYPE)
             for chunked in (True, False)
@@ -1311,6 +1340,7 @@ class AllReduceAddAttnResRmsNormLlBuild:
                 self.peers_per_group,
                 self.threads_per_block,
                 self.bytes_per_thread,
+                self.quantization == "int4",
             )
             for chunked in (True, False)
         ]
@@ -1514,6 +1544,14 @@ class TileNotWholeElementsError:
 
 
 @dataclass(frozen=True)
+class GroupPastLlRowError:
+    """An LL group's pass fits an LL row (LL'S GROUPS) at some world."""
+
+    at: ConfigAt
+    bytes_per_group: int
+
+
+@dataclass(frozen=True)
 class GroupsNotSharedError:
     """LL's groups (world / peers_per_group) divide its block's threads."""
 
@@ -1541,6 +1579,7 @@ BuildsError = (
     | BlockNotWholeWavesError
     | TileNotWholeElementsError
     | GroupsNotSharedError
+    | GroupPastLlRowError
     | LamportInt4NotBuiltError
 )
 
@@ -1816,7 +1855,11 @@ def decode_all_reduce_ll(
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
     if error := ll_groups_error(
-        at, peers_per_group, threads_per_block, bytes_per_thread
+        at,
+        peers_per_group,
+        threads_per_block,
+        bytes_per_thread,
+        quantization == "int4",
     ):
         return error
     return AllReduceLlBuild(
@@ -2257,7 +2300,11 @@ def decode_all_reduce_add_rms_norm_ll(
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
     if error := ll_groups_error(
-        at, peers_per_group, threads_per_block, bytes_per_thread
+        at,
+        peers_per_group,
+        threads_per_block,
+        bytes_per_thread,
+        quantization == "int4",
     ):
         return error
     return AllReduceAddRmsNormLlBuild(
@@ -2391,7 +2438,11 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
     if error := ll_groups_error(
-        at, peers_per_group, threads_per_block, bytes_per_thread
+        at,
+        peers_per_group,
+        threads_per_block,
+        bytes_per_thread,
+        quantization == "int4",
     ):
         return error
     return AllReduceAddAttnResRmsNormLlBuild(
@@ -2708,6 +2759,11 @@ def encode_builds_error(error: BuildsError) -> str:
             return (
                 f"{format_where(at)}: {groups} groups of threads do not divide "
                 f"{threads}"
+            )
+        case GroupPastLlRowError(at, bytes_per_group):
+            return (
+                f"{format_where(at)}: a group's pass of {bytes_per_group} bytes "
+                "passes an LL row at every world"
             )
         case LamportInt4NotBuiltError(at):
             return f"{format_where(at)}: Lamport has no INT4 build yet"

@@ -109,6 +109,38 @@ _INT4_SCALES_ALIGN = 256
 _INT4_GROUP = 32
 _INT4_SCALE_BYTES = 2
 
+# AN LL ROW: a block's in each bank, slot_bytes (open.cuh) of data a writer, in
+# lines of kLinePayloadBytes; an INT4 group takes kInt4GroupPacks lines
+# (kernels/primitives/constants.cuh).
+_LL_ROW_BYTES = 2048
+_LINE_PAYLOAD_BYTES = 8
+_INT4_GROUP_LINES = 4
+
+
+def _ll_groups_fit(
+    world: int,
+    peers_per_group: int,
+    threads_per_block: int,
+    bytes_per_thread: int,
+    int4: bool,
+) -> bool:
+    """LL's groups at `world`: peers_per_group divides the world, its
+    world / peers_per_group groups divide the block's threads, and a group's
+    pass fits an LL row (the host's layout_ll_buffers, common.h; 2-byte
+    elements)."""
+    if world % peers_per_group:
+        return False
+    groups_per_block = world // peers_per_group
+    if threads_per_block % groups_per_block:
+        return False
+    elems_per_group = threads_per_block // groups_per_block * bytes_per_thread // 2
+    lines = (
+        -(-elems_per_group // _INT4_GROUP) * _INT4_GROUP_LINES
+        if int4
+        else -(-elems_per_group * 2 // _LINE_PAYLOAD_BYTES)
+    )
+    return lines <= _LL_ROW_BYTES // _LINE_PAYLOAD_BYTES
+
 
 TORCH_COLLECTIVE_TIMEOUT_SECONDS = 600.0
 
@@ -323,12 +355,13 @@ class AllReduceAddRmsNormLLConfig:
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its groups share the world's peers and its block's threads evenly:
-        built and launched at the worlds where peers_per_group divides the
-        world and its world / peers_per_group groups divide its threads."""
-        return (
-            world % self.peers_per_group == 0
-            and self.threads_per_block % (world // self.peers_per_group) == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
         )
 
 
@@ -360,12 +393,13 @@ class AllReduceAddAttnResRmsNormLLConfig:
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its groups share the world's peers and its block's threads evenly:
-        built and launched at the worlds where peers_per_group divides the
-        world and its world / peers_per_group groups divide its threads."""
-        return (
-            world % self.peers_per_group == 0
-            and self.threads_per_block % (world // self.peers_per_group) == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
         )
 
 
@@ -401,12 +435,13 @@ class AllReduceLLConfig:
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its groups share the world's peers and its block's threads evenly:
-        built and launched at the worlds where peers_per_group divides the
-        world and its world / peers_per_group groups divide its threads."""
-        return (
-            world % self.peers_per_group == 0
-            and self.threads_per_block % (world // self.peers_per_group) == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
         )
 
 
