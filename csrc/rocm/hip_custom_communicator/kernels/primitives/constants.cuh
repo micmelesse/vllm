@@ -4,7 +4,7 @@
 // word copied, no arithmetic; ABLATE_MEETING, recv_reduce_send's INT4 two-shot
 // takes its own part for every writer's, no shared memory, no barrier.
 #ifndef HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC
-  #define HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC 0
+  #define HIP_CUSTOM_COMMUNICATOR_ABLATE_CODEC 1
 #endif
 #ifndef HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING
   #define HIP_CUSTOM_COMMUNICATOR_ABLATE_MEETING 1
