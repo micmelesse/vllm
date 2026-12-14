@@ -310,6 +310,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
                                          quantization == Quantization::int4,
                                          chunk_size);
   if (!buffers) return common::error_code(Error::inbox_too_small);
+  // The two-shot's part is whole rows (the kernel's): a part's chunk, its
+  // rows of row_elems, holds one.
+  if (simple_two_shot && buffers->inbox.size_m * row_elems < n)
+    return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
@@ -644,6 +648,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
                                          quantization == Quantization::int4,
                                          chunk_size);
   if (!buffers) return common::error_code(Error::inbox_too_small);
+  // The two-shot's part is whole rows (the kernel's): a part's chunk, its
+  // rows of row_elems, holds one.
+  if (simple_two_shot && buffers->inbox.size_m * row_elems < n)
+    return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {

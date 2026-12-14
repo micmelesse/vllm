@@ -12,6 +12,7 @@
 #include "primitives/common.cuh"
 #include "primitives/constants.cuh"
 #include "primitives/types.cuh"
+#include "primitives/recv.cuh"
 #include "primitives/recv_copy.cuh"
 #include "primitives/recv_reduce_copy.cuh"
 #include "primitives/recv_reduce_send.cuh"
@@ -27,6 +28,7 @@ namespace hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm;
+namespace recv = primitives::recv;
 namespace recv_copy = primitives::recv_copy;
 namespace recv_reduce_copy = primitives::recv_reduce_copy;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -105,51 +107,57 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.
+      const primitives::common::TensorRows<DTYPE> sum_rows{output_ptr,
+                                                           output_stride_m};
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
-          blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
-          qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
-          prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
-          block_output_stride_m, m, n, num_blocks, eps, output_eps);
+          offset / n, (offset + count) / n, sum_rows, prefix_ptr,
+          prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
+          norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+          prefix_output_ptr, prefix_output_stride_m, output_ptr,
+          output_stride_m, block_output_ptr, block_output_stride_m, m, n,
+          num_blocks, eps, output_eps);
     }
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
-    // A part is a rank's share of a row's tile; a step is one part a peer,
-    // up to chunk_size_m of the slot's rows: whole rows a range where a row's
-    // parts fit a step, else a piece of a row. Each: every rank its part
-    // (send), the parts that came summed and the sum to every rank
-    // (recv_reduce_send), the sums stored (recv_copy), the op on the rows
-    // that end in it.
+    // A part is whole rows (the primitives' `unit` a row): of a range's rows,
+    // owner w sums rows [w * a, (w + 1) * a), a = ceil(rows / WORLD), the last
+    // parts short or empty (a range of fewer rows than WORLD, or not a
+    // multiple of it: the band's last, or m < WORLD). So a row's sum lies
+    // whole in its owner's slot, row-major, and the op loads it there (recv's
+    // row source): no copy to the output and no load of it back. A range is
+    // WORLD parts of as many whole rows as a part's chunk holds (chunk_size_m
+    // pieces of kPartN; the host refuses a row longer than that). Each: every
+    // rank its part (send), the parts that came summed and the sum to every
+    // rank (recv_reduce_send), the sums' place (recv), the op on the range's
+    // rows.
     constexpr int kPartN =
         kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
-    const int step = WORLD * chunk_size_m * kPartN;
-    const int range = step >= n ? step / n * n : step;
+    const int range = WORLD * (chunk_size_m * kPartN / n) * n;
     for (int offset = row0 * n; offset < row1 * n; offset += range) {
       const int count = min(range, row1 * n - offset);
       send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
+          count, n);
       recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count,
-          kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
-      recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                             false, TAIL, QUANTIZE_INT4>(
-          output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
-          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
-      // THE OP, on the rows whose last element this range held.
+          m, n, buffers, zero_copy_inputs, offset, count, n);
+      const auto sum_rows =
+          recv::simple_push<DTYPE, WORLD, THREADS_PER_BLOCK, TAIL,
+                            QUANTIZE_INT4>(n, buffers, offset, count, n);
+      // THE OP, on the range's rows.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
-          blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
-          qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
-          prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
-          block_output_stride_m, m, n, num_blocks, eps, output_eps);
+          offset / n, (offset + count) / n, sum_rows, prefix_ptr,
+          prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
+          norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+          prefix_output_ptr, prefix_output_stride_m, output_ptr,
+          output_stride_m, block_output_ptr, block_output_stride_m, m, n,
+          num_blocks, eps, output_eps);
     }
   }
 }
@@ -222,52 +230,58 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
           count);
       // THE OP, on the rows whose last element this range held.
+      const primitives::common::TensorRows<DTYPE> sum_rows{output_ptr,
+                                                           output_stride_m};
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
-          blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
-          qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
-          prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
-          block_output_stride_m, m, n, num_blocks, eps, output_eps);
+          offset / n, (offset + count) / n, sum_rows, prefix_ptr,
+          prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
+          norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+          prefix_output_ptr, prefix_output_stride_m, output_ptr,
+          output_stride_m, block_output_ptr, block_output_stride_m, m, n,
+          num_blocks, eps, output_eps);
     }
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
-    // A part is a rank's share of a row's tile; a step is one part a peer,
-    // up to chunk_size_m of the slot's rows: whole rows a range where a row's
-    // parts fit a step, else a piece of a row. Each: every rank its part
-    // (send), the parts that came summed and the sum to every rank
-    // (recv_reduce_send), the sums stored (recv_copy), the op on the rows
-    // that end in it. ZERO_COPY: the parts are read from
-    // each rank's registered input where they lie.
+    // A part is whole rows (the primitives' `unit` a row): of a range's rows,
+    // owner w sums rows [w * a, (w + 1) * a), a = ceil(rows / WORLD), the last
+    // parts short or empty (a range of fewer rows than WORLD, or not a
+    // multiple of it: the band's last, or m < WORLD). So a row's sum lies
+    // whole in its owner's slot, row-major, and the op loads it there (recv's
+    // row source): no copy to the output and no load of it back. A range is
+    // WORLD parts of as many whole rows as a part's chunk holds (chunk_size_m
+    // pieces of kPartN; the host refuses a row longer than that). Each: every
+    // rank its part (send), the parts that came summed and the sum to every
+    // rank (recv_reduce_send), the sums' place (recv), the op on the range's
+    // rows. ZERO_COPY: the parts are
+    // read from each rank's registered input where they lie.
     constexpr int kPartN =
         kSimplePartN<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK>;
-    const int step = WORLD * chunk_size_m * kPartN;
-    const int range = step >= n ? step / n * n : step;
+    const int range = WORLD * (chunk_size_m * kPartN / n) * n;
     for (int offset = row0 * n; offset < row1 * n; offset += range) {
       const int count = min(range, row1 * n - offset);
       send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
+          count, n);
       recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
                                     THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
                                     QUANTIZE_INT4>(
-          m, n, buffers, zero_copy_inputs, offset, count,
-          kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
-      recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                             false, TAIL, QUANTIZE_INT4>(
-          output_ptr, output_stride_m, output_stride_n, m, n, buffers, offset,
-          count, kSimpleUnitN<DTYPE, QUANTIZE_INT4>);
-      // THE OP, on the rows whose last element this range held.
+          m, n, buffers, zero_copy_inputs, offset, count, n);
+      const auto sum_rows =
+          recv::simple_pull<DTYPE, WORLD, THREADS_PER_BLOCK, TAIL,
+                            QUANTIZE_INT4>(n, buffers, offset, count, n);
+      // THE OP, on the range's rows.
       add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                             kBlockX, 1, kWaveSize, kPackBytes>(
-          offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
-          blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
-          qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
-          prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
-          block_output_stride_m, m, n, num_blocks, eps, output_eps);
+          offset / n, (offset + count) / n, sum_rows, prefix_ptr,
+          prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
+          norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+          prefix_output_ptr, prefix_output_stride_m, output_ptr,
+          output_stride_m, block_output_ptr, block_output_stride_m, m, n,
+          num_blocks, eps, output_eps);
     }
   }
 }
@@ -338,9 +352,11 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                                                 output_stride_n, m, n, buffers,
                                                 offset, count);
     // THE OP, on the rows whose last element this range held.
+    const primitives::common::TensorRows<DTYPE> sum_rows{output_ptr,
+                                                         output_stride_m};
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
                           kBlockX, kBlockY, kWaveSize, kPackBytes>(
-        offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
+        offset / n, (offset + count) / n, sum_rows, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
         prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
@@ -425,9 +441,11 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
           last_step, offset, count);
     }
     // THE OP, on the rows whose last element this range held.
+    const primitives::common::TensorRows<DTYPE> sum_rows{output_ptr,
+                                                         output_stride_m};
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kOpTileN,
                           kWaveSize, WORLD, kWaveSize, kPackBytes>(
-        offset / n, (offset + count) / n, prefix_ptr, prefix_stride_m,
+        offset / n, (offset + count) / n, sum_rows, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
         prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
