@@ -7,6 +7,7 @@
 // the block's stage in shared memory, row r at shared_stage + (r - row0) *
 // size_n. Nothing here knows a protocol or an inbox.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -80,8 +81,9 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
   asm volatile("" : "+v"(thread));
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
-  constexpr int kSpan = K * P * kThreads;
+  // The op's span (common.cuh): K packs a thread, the block's threads.
+  constexpr int kElemsPerSpan = common::elems_per_span(TILE_N, kThreads, P);
+  constexpr int K = kElemsPerSpan / (P * kThreads);
   constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
   __shared__ float shared_partial[kSumWaves];
   const int lane = thread;
@@ -95,7 +97,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
 
     // PASS 1: the row's sum of squares, this thread's part of it.
     float total = 0.0f;
-    for (int c = 0; c < spans_end; c += kSpan) {
+    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
       // This thread's packs of the span, from the stage...
       {
         using Pack = vec<DTYPE, P>;
@@ -166,7 +168,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
     // and the output written.
     const float scale =
         rsqrtf(total * (1.0f / static_cast<float>(size_n)) + eps);
-    for (int c = 0; c < spans_end; c += kSpan) {
+    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
       if constexpr (CHUNKED) {
         // This thread's packs of the span again, from the stage...
         {

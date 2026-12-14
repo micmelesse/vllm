@@ -40,8 +40,8 @@ enum class Algorithm { one_shot, two_shot };
 // exact or INT4.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU,
-          int CHUNK_SIZE, int WORLD, typename DTYPE, bool CHUNKED, bool TAIL,
-          bool ZERO_COPY>
+          int BYTES_PER_STEP, int WORLD, typename DTYPE, bool CHUNKED,
+          bool TAIL, bool ZERO_COPY>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_simple_push(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -66,25 +66,26 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         ZeroCopyInputs zero_copy_inputs, int num_blocks, float eps,
         float output_eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
-  constexpr int kTileN =
-      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  // A step's rows: a tile each, enough to cover the stage (common.cuh, THE
-  // STAGE); the inbox's chunk holds them (REGIONS).
-  constexpr int kChunkM =
-      static_cast<int>(primitives::common::simple_chunk_rows(
-          ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
-          BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
+  constexpr int kElemsPerBlock = static_cast<int>(
+      primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
+      sizeof(DTYPE));
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
   const int grid = static_cast<int>(gridDim.x);
-  const int rows_a_block = (m + grid - 1) / grid;
-  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
-  const int row1 = min(m, row0 + rows_a_block);
-  // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
-  static_assert(kStageN > 0, "a chunk holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
+  const int rows_per_band = (m + grid - 1) / grid;
+  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
+  const int row1 = min(m, row0 + rows_per_band);
+  // THE STAGE (common.cuh): one step's sums, as many whole rows of the
+  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
+  // a step: row_past_step).
+  constexpr int kElemsPerStep =
+      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerStep > 0, "a step holds an element");
+  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
+  const int rows_per_step = min(
+      rows_per_band, primitives::common::rows_per_step(
+                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
   // A wide row's logits: the launch's dynamic shared memory, sized by the
   // launch's blocks.
   extern __shared__ float shared_logits[];
@@ -98,29 +99,22 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !TAIL && !ZERO_COPY,
                   "the one-shot is exact, its input copied");
-    // A step is a whole row where the block's registers hold one
-    // (!CHUNKED), else kChunkM tiles; a range, whole rows (common.cuh).
-    // Each step: to every rank (send_all), every rank's copy summed into the
-    // stage (recv_reduce); then the op on the range's rows.
-    const int step = primitives::common::simple_step(
-        false, CHUNKED, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD,
-        static_cast<int>(sizeof(DTYPE)), kChunkM, n);
-    const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-    for (int r0 = row0; r0 < row1; r0 += rows) {
-      const int r1 = min(row1, r0 + rows);
-      for (int offset = r0 * n; offset < r1 * n; offset += step) {
-        const int count = min(step, r1 * n - offset);
-        send_all::simple_push<false, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                              kWaveSize, kPackBytes>(input_ptr, input_stride_m,
-                                                     input_stride_n, m, n,
-                                                     buffers, offset, count);
-        recv_reduce::simple_push<false, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                                 kWaveSize, kPackBytes>(
-            shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
-      }
-      // THE OP, on the range's rows, their sums in the stage.
-      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
-                            kBlockX, 1, kWaveSize, kPackBytes>(
+    // A step: to every rank (send_all), every rank's copy summed into the
+    // stage (recv_reduce), one sync round over the step's rows; then the op
+    // on them.
+    for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+      const int r1 = min(row1, r0 + rows_per_step);
+      const int offset = r0 * n, count = (r1 - r0) * n;
+      send_all::simple_push<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX, 1,
+                            kWaveSize, kPackBytes>(input_ptr, input_stride_m,
+                                                   input_stride_n, m, n,
+                                                   buffers, offset, count);
+      recv_reduce::simple_push<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX,
+                               1, kWaveSize, kPackBytes>(
+          shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
+      // THE OP, on the step's rows, their sums in the stage.
+      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                            kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
           r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
           blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
           qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -131,34 +125,27 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
-    // A part is a rank's share of a row's tile; a step is one part a peer,
-    // up to kChunkM of the slot's rows; a range, whole rows
-    // (common.cuh). Each step: every rank its part (send), the parts that came
-    // summed and the sum to every rank (recv_reduce_send), the sums into the
-    // stage (recv); then the op on the range's rows.
-    const int step = primitives::common::simple_step(
-        true, CHUNKED, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD,
-        static_cast<int>(sizeof(DTYPE)), kChunkM, n);
-    const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-    for (int r0 = row0; r0 < row1; r0 += rows) {
-      const int r1 = min(row1, r0 + rows);
-      for (int offset = r0 * n; offset < r1 * n; offset += step) {
-        const int count = min(step, r1 * n - offset);
-        send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                          false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-            input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-            count);
-        recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
-                                      THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                      QUANTIZE_INT4>(
-            m, n, buffers, zero_copy_inputs, offset, count);
-        recv::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                          TAIL, QUANTIZE_INT4>(shared_stage, int64_t{r0} * n,
-                                               buffers, offset, count);
-      }
-      // THE OP, on the range's rows, their sums in the stage.
-      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
-                            kBlockX, 1, kWaveSize, kPackBytes>(
+    // A step: the step's rows in WORLD parts, every rank its part (send),
+    // the parts that came summed and the sum to every rank
+    // (recv_reduce_send), the sums into the stage (recv), one sync round;
+    // then the op on them.
+    for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+      const int r1 = min(row1, r0 + rows_per_step);
+      const int offset = r0 * n, count = (r1 - r0) * n;
+      send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                        false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+          input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
+          count);
+      recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
+                                    QUANTIZE_INT4>(
+          m, n, buffers, zero_copy_inputs, offset, count);
+      recv::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
+                        QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
+                                       offset, count);
+      // THE OP, on the step's rows, their sums in the stage.
+      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                            kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
           r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
           blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
           qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -171,8 +158,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 // SIMPLE_PULL: simple_push's, the peers' data read from them.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU,
-          int CHUNK_SIZE, int WORLD, typename DTYPE, bool CHUNKED, bool TAIL,
-          bool ZERO_COPY>
+          int BYTES_PER_STEP, int WORLD, typename DTYPE, bool CHUNKED,
+          bool TAIL, bool ZERO_COPY>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_simple_pull(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -197,25 +184,26 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         ZeroCopyInputs zero_copy_inputs, int num_blocks, float eps,
         float output_eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK;
-  constexpr int kTileN =
-      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  // A step's rows: a tile each, enough to cover the stage (common.cuh, THE
-  // STAGE); the inbox's chunk holds them (REGIONS).
-  constexpr int kChunkM =
-      static_cast<int>(primitives::common::simple_chunk_rows(
-          ALGORITHM == Algorithm::two_shot, WORLD, THREADS_PER_BLOCK,
-          BYTES_PER_THREAD, sizeof(DTYPE), CHUNK_SIZE));
+  constexpr int kElemsPerBlock = static_cast<int>(
+      primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
+      sizeof(DTYPE));
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
   const int grid = static_cast<int>(gridDim.x);
-  const int rows_a_block = (m + grid - 1) / grid;
-  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
-  const int row1 = min(m, row0 + rows_a_block);
-  // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
-  static_assert(kStageN > 0, "a chunk holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
+  const int rows_per_band = (m + grid - 1) / grid;
+  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
+  const int row1 = min(m, row0 + rows_per_band);
+  // THE STAGE (common.cuh): one step's sums, as many whole rows of the
+  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
+  // a step: row_past_step).
+  constexpr int kElemsPerStep =
+      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerStep > 0, "a step holds an element");
+  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
+  const int rows_per_step = min(
+      rows_per_band, primitives::common::rows_per_step(
+                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
   // A wide row's logits: the launch's dynamic shared memory, sized by the
   // launch's blocks.
   extern __shared__ float shared_logits[];
@@ -229,29 +217,22 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !TAIL && !ZERO_COPY,
                   "the one-shot is exact, its input copied");
-    // A step is a whole row where the block's registers hold one
-    // (!CHUNKED), else kChunkM tiles; a range, whole rows (common.cuh).
-    // Each step: to every rank (send_all), every rank's copy summed into the
-    // stage (recv_reduce); then the op on the range's rows.
-    const int step = primitives::common::simple_step(
-        false, CHUNKED, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD,
-        static_cast<int>(sizeof(DTYPE)), kChunkM, n);
-    const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-    for (int r0 = row0; r0 < row1; r0 += rows) {
-      const int r1 = min(row1, r0 + rows);
-      for (int offset = r0 * n; offset < r1 * n; offset += step) {
-        const int count = min(step, r1 * n - offset);
-        send_all::simple_pull<false, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                              kWaveSize, kPackBytes>(input_ptr, input_stride_m,
-                                                     input_stride_n, m, n,
-                                                     buffers, offset, count);
-        recv_reduce::simple_pull<false, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                                 kWaveSize, kPackBytes>(
-            shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
-      }
-      // THE OP, on the range's rows, their sums in the stage.
-      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
-                            kBlockX, 1, kWaveSize, kPackBytes>(
+    // A step: to every rank (send_all), every rank's copy summed into the
+    // stage (recv_reduce), one sync round over the step's rows; then the op
+    // on them.
+    for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+      const int r1 = min(row1, r0 + rows_per_step);
+      const int offset = r0 * n, count = (r1 - r0) * n;
+      send_all::simple_pull<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX, 1,
+                            kWaveSize, kPackBytes>(input_ptr, input_stride_m,
+                                                   input_stride_n, m, n,
+                                                   buffers, offset, count);
+      recv_reduce::simple_pull<false, DTYPE, WORLD, 1, kElemsPerBlock, kBlockX,
+                               1, kWaveSize, kPackBytes>(
+          shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
+      // THE OP, on the step's rows, their sums in the stage.
+      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                            kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
           r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
           blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
           qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -262,35 +243,27 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                   "an INT4 part is quantized on the send, so it is not the "
                   "source");
-    // A part is a rank's share of a row's tile; a step is one part a peer,
-    // up to kChunkM of the slot's rows; a range, whole rows
-    // (common.cuh). Each step: every rank its part (send), the parts that came
-    // summed and the sum to every rank (recv_reduce_send), the sums into the
-    // stage (recv); then the op on the range's rows. ZERO_COPY: the parts are
-    // read from each rank's registered input where they lie.
-    const int step = primitives::common::simple_step(
-        true, CHUNKED, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD,
-        static_cast<int>(sizeof(DTYPE)), kChunkM, n);
-    const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-    for (int r0 = row0; r0 < row1; r0 += rows) {
-      const int r1 = min(row1, r0 + rows);
-      for (int offset = r0 * n; offset < r1 * n; offset += step) {
-        const int count = min(step, r1 * n - offset);
-        send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                          false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
-            input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
-            count);
-        recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
-                                      THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
-                                      QUANTIZE_INT4>(
-            m, n, buffers, zero_copy_inputs, offset, count);
-        recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                          TAIL, QUANTIZE_INT4>(shared_stage, int64_t{r0} * n,
-                                               buffers, offset, count);
-      }
-      // THE OP, on the range's rows, their sums in the stage.
-      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
-                            kBlockX, 1, kWaveSize, kPackBytes>(
+    // A step: the step's rows in WORLD parts, every rank its part (send),
+    // the parts that came summed and the sum to every rank
+    // (recv_reduce_send), the sums into the stage (recv), one sync round;
+    // then the op on them.
+    for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+      const int r1 = min(row1, r0 + rows_per_step);
+      const int offset = r0 * n, count = (r1 - r0) * n;
+      send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                        false, TAIL, ZERO_COPY, QUANTIZE_INT4>(
+          input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset,
+          count);
+      recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, false, TAIL, ZERO_COPY,
+                                    QUANTIZE_INT4>(
+          m, n, buffers, zero_copy_inputs, offset, count);
+      recv::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK, TAIL,
+                        QUANTIZE_INT4>(shared_stage, int64_t{r0} * n, buffers,
+                                       offset, count);
+      // THE OP, on the step's rows, their sums in the stage.
+      add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                            kElemsPerBlock, kBlockX, 1, kWaveSize, kPackBytes>(
           r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
           blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
           qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -306,7 +279,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 // so a pack is no wider than a line's payload. The op's step takes the
 // block's threads flat.
 template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int ROWS_PER_BLOCK,
-          int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int CHUNK_SIZE,
+          int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int BYTES_PER_STEP,
           int WORLD, typename DTYPE, bool CHUNKED>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_ll(
@@ -332,19 +305,25 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
         float output_eps) {
   constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
   constexpr int kBlockY = ROWS_PER_BLOCK;
-  constexpr int kTileN =
+  constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
   const int grid = static_cast<int>(gridDim.x);
-  const int rows_a_block = (m + grid - 1) / grid;
-  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
-  const int row1 = min(m, row0 + rows_a_block);
-  // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
-  static_assert(kStageN > 0, "a chunk holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
+  const int rows_per_band = (m + grid - 1) / grid;
+  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
+  const int row1 = min(m, row0 + rows_per_band);
+  // THE STAGE (common.cuh): one step's sums, as many whole rows of the
+  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
+  // a step: row_past_step).
+  constexpr int kElemsPerStep =
+      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerStep > 0, "a step holds an element");
+  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
+  const int rows_per_step = min(
+      rows_per_band, primitives::common::rows_per_step(
+                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
   // A wide row's logits: the launch's dynamic shared memory, sized by the
   // launch's blocks.
   extern __shared__ float shared_logits[];
@@ -355,26 +334,26 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
-  // A step is a whole row where the block's registers hold one (!CHUNKED),
-  // else a tile: LL's inbox holds a row a block. A range, whole rows
-  // (common.cuh).
-  const int step = primitives::common::ll_step(
-      CHUNKED, kBlockX, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)), n);
-  const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-  for (int r0 = row0; r0 < row1; r0 += rows) {
-    const int r1 = min(row1, r0 + rows);
-    for (int offset = r0 * n; offset < r1 * n; offset += step) {
-      const int count = min(step, r1 * n - offset);
-      send_all::ll<false, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY, kWaveSize,
-                   kPackBytes>(input_ptr, input_stride_m, input_stride_n, m, n,
-                               buffers, offset, count);
-      recv_reduce::ll<false, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY,
+  // A step: as many of LL's exchanges (a group's pass: LL's inbox holds a
+  // row a block) as cover the step's rows, then the op on them.
+  constexpr int kElemsPerExchange = primitives::common::ll_elems_per_exchange(
+      kBlockX, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
+  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+    const int r1 = min(row1, r0 + rows_per_step);
+    for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
+      const int count = min(kElemsPerExchange, r1 * n - offset);
+      send_all::ll<false, DTYPE, WORLD, 1, kElemsPerGroup, kBlockX, kBlockY,
+                   kWaveSize, kPackBytes>(input_ptr, input_stride_m,
+                                          input_stride_n, m, n, buffers, offset,
+                                          count);
+      recv_reduce::ll<false, DTYPE, WORLD, 1, kElemsPerGroup, kBlockX, kBlockY,
                       kWaveSize, kPackBytes>(shared_stage, int64_t{r0} * n, m,
                                              n, buffers, offset, count);
     }
-    // THE OP, on the range's rows, their sums in the stage.
-    add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kTileN,
-                          kBlockX, kBlockY, kWaveSize, kPackBytes>(
+    // THE OP, on the step's rows, their sums in the stage.
+    add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
+                          kElemsPerGroup, kBlockX, kBlockY, kWaveSize,
+                          kPackBytes>(
         r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -389,7 +368,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 // (two-shot); a range, whole rows (common.cuh). The op's step takes the block's
 // threads flat, a tile of 64 by WORLD threads by bytes_per_thread.
 template <Algorithm ALGORITHM, int BYTES_PER_THREAD,
-          int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int CHUNK_SIZE,
+          int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int BYTES_PER_STEP,
           int WORLD, typename DTYPE, bool CHUNKED>
 __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_lamport(
@@ -422,13 +401,19 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
   const int grid = static_cast<int>(gridDim.x);
-  const int rows_a_block = (m + grid - 1) / grid;
-  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_a_block);
-  const int row1 = min(m, row0 + rows_a_block);
-  // THE STAGE (common.cuh): one chunk, a range's sums.
-  constexpr int kStageN = CHUNK_SIZE / static_cast<int>(sizeof(DTYPE));
-  static_assert(kStageN > 0, "a chunk holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kStageN];
+  const int rows_per_band = (m + grid - 1) / grid;
+  const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
+  const int row1 = min(m, row0 + rows_per_band);
+  // THE STAGE (common.cuh): one step's sums, as many whole rows of the
+  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
+  // a step: row_past_step).
+  constexpr int kElemsPerStep =
+      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerStep > 0, "a step holds an element");
+  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
+  const int rows_per_step = min(
+      rows_per_band, primitives::common::rows_per_step(
+                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
   // A wide row's logits: the launch's dynamic shared memory, sized by the
   // launch's blocks.
   extern __shared__ float shared_logits[];
@@ -439,16 +424,18 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
-  const int step = primitives::common::lamport_step(
-      ALGORITHM == Algorithm::two_shot, WORLD, BYTES_PER_THREAD,
-      static_cast<int>(sizeof(DTYPE)));
+  // A step: as many of Lamport's exchanges (a wave's part, one-shot; a part
+  // a peer, two-shot) as cover the step's rows, then the op on them.
+  constexpr int kElemsPerExchange =
+      primitives::common::lamport_elems_per_exchange(
+          ALGORITHM == Algorithm::two_shot, WORLD, BYTES_PER_THREAD,
+          static_cast<int>(sizeof(DTYPE)));
   // The block's last step: read by the first leaf, advanced by the recvs.
   uint32_t last_step = kStepNotRead;
-  const int rows = primitives::common::stage_rows(kStageN, n, rows_a_block);
-  for (int r0 = row0; r0 < row1; r0 += rows) {
-    const int r1 = min(row1, r0 + rows);
-    for (int offset = r0 * n; offset < r1 * n; offset += step) {
-      const int count = min(step, r1 * n - offset);
+  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
+    const int r1 = min(row1, r0 + rows_per_step);
+    for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
+      const int count = min(kElemsPerExchange, r1 * n - offset);
       if constexpr (ALGORITHM == Algorithm::one_shot) {
         send_all::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
             input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
@@ -469,7 +456,7 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
             own);
       }
     }
-    // THE OP, on the range's rows, their sums in the stage.
+    // THE OP, on the step's rows, their sums in the stage.
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kOpTileN,
                           kWaveSize, WORLD, kWaveSize, kPackBytes>(
         r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,

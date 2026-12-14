@@ -7,6 +7,7 @@
 // the block's stage in shared memory, row r at shared_stage + (r - row0) *
 // size_n. Nothing here knows a protocol or an inbox.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -1245,7 +1246,9 @@ DINLINE void add_attn_res_rms_norm(
   // block a wave a peer, an LL block rows_per_block rows.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
+  // The op's span (common.cuh): K packs a thread, the block's threads.
+  constexpr int kElemsPerSpan = common::elems_per_span(TILE_N, kThreads, P);
+  constexpr int K = kElemsPerSpan / (P * kThreads);
   // The rows' sums were stored into the stage by the block's threads: every
   // thread sees them.
   __syncthreads();

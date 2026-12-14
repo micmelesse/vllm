@@ -285,66 +285,43 @@ __host__ __device__ constexpr int64_t simple_rows_a_chunk(int64_t world,
   return rows;
 }
 
-// THE STAGE: a fused op's sums on chip, one chunk. A fused leaf's last step
-// (recv, the two-shot's; recv_reduce, the one-shot's) stores a range's sums
-// into the block's stage, and the op reads its rows there. A chunk is
-// chunk_size bytes of sums (a template argument of the leaf), the stage a
-// static array of it, every protocol's; a range is as many whole rows as the
-// stage holds (the host refuses a row longer than a chunk: row_past_chunk).
-// A Simple step is enough passes to cover the stage, whatever the world.
-__host__ __device__ constexpr int64_t simple_chunk_rows(
-    bool two_shot, int64_t world, int64_t threads, int64_t bytes_per_thread,
-    int64_t elem_bytes, int64_t chunk_bytes) {
-  const int64_t tile_bytes = bytes_per_block(threads, bytes_per_thread);
-  return (chunk_bytes + tile_bytes - 1) / tile_bytes;
+// THE STAGE: a fused op's sums on chip, one step. A fused leaf's last
+// primitive (recv, the two-shot's; recv_reduce, the one-shot's) stores a
+// step's sums into the block's stage, and the op reads its rows there. The
+// stage is a static array of bytes_per_step (a template argument of the
+// kernel), every protocol's; a step is as many whole rows of the block's
+// band as it holds (rows_per_step; the host refuses a row longer than a
+// step: row_past_step). Simple: a step is one sync round, its parts the
+// rows' (PART), the inbox's rows a whole step's passes. LL and Lamport: a
+// step is as many of their exchanges as cover its rows (their inboxes hold
+// one, the flag in the data).
+__host__ __device__ constexpr int rows_per_step(int bytes_per_step,
+                                                int bytes_per_row) {
+  return bytes_per_step / bytes_per_row;
 }
 
-// A PROTOCOL'S STEP, in elements: what a leaf's round of communication moves.
-// Simple one-shot: chunk_size_m tile rows where a row is more than the
-// block's registers hold (CHUNKED), else the row; Simple two-shot: a part a
-// peer a chunk row; LL: a tile row (CHUNKED), else the row; Lamport: a wave's
-// part (one-shot), a part a peer (two-shot).
-__host__ __device__ constexpr int simple_step(bool two_shot, bool chunked,
-                                              int world, int threads,
-                                              int bytes_per_thread,
-                                              int elem_bytes, int chunk_size_m,
-                                              int size_n) {
-  if (two_shot)
-    return world * chunk_size_m *
-           (threads / world * bytes_per_thread / elem_bytes);
-  const int pack = kPackBytes / elem_bytes;
-  const int tile =
-      (threads * bytes_per_thread / elem_bytes + pack - 1) / pack * pack;
-  return chunked ? chunk_size_m * tile : size_n;
-}
-__host__ __device__ constexpr int ll_step(bool chunked, int threads_a_row,
-                                          int bytes_per_thread, int elem_bytes,
-                                          int size_n) {
-  const int pack =
+// AN EXCHANGE, in elements: what LL's or Lamport's round moves. LL: a
+// group's pass, whole packs; Lamport: a wave's part (one-shot), a part a peer
+// (two-shot).
+__host__ __device__ constexpr int ll_elems_per_exchange(int threads_per_group,
+                                                        int bytes_per_thread,
+                                                        int elem_bytes) {
+  const int elems_per_pack =
       (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
       elem_bytes;
-  const int tile =
-      (threads_a_row * bytes_per_thread / elem_bytes + pack - 1) / pack * pack;
-  return chunked ? tile : size_n;
+  return (threads_per_group * bytes_per_thread / elem_bytes + elems_per_pack -
+          1) /
+         elems_per_pack * elems_per_pack;
 }
-__host__ __device__ constexpr int lamport_step(bool two_shot, int world,
-                                               int bytes_per_thread,
-                                               int elem_bytes) {
-  const int part = kWaveSize * bytes_per_thread / elem_bytes;
-  return two_shot ? world * part : part;
-}
-
-// A RANGE: as many whole rows as the stage (`stage_elems`) holds, at least
-// one, and no more than the block's band; one step or several.
-__host__ __device__ constexpr int stage_rows(int stage_elems, int size_n,
-                                             int rows_a_block) {
-  const int rows = stage_elems / size_n > 1 ? stage_elems / size_n : 1;
-  return rows < rows_a_block ? rows : (rows_a_block > 1 ? rows_a_block : 1);
+__host__ __device__ constexpr int lamport_elems_per_exchange(
+    bool two_shot, int world, int bytes_per_thread, int elem_bytes) {
+  const int elems_per_part = kWaveSize * bytes_per_thread / elem_bytes;
+  return two_shot ? world * elems_per_part : elems_per_part;
 }
 
 // THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the
 // tensor (flattened, row-major) is at shared_stage[e - stage_first],
-// stage_first the range's first row's first element.
+// stage_first the step's first row's first element.
 template <typename U>
 DINLINE void stage_store(const U& unit, void* at) {
   using Raw = raw_t<sizeof(U)>;

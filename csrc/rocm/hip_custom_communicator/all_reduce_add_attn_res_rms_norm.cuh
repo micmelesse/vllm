@@ -234,13 +234,16 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      n > tile_n || simple_two_shot
+      chunked || simple_two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
-
-  const bool chunked = n > tile_n;
 
   const bool tail = quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
@@ -288,21 +291,30 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
     return common::error_code(Error::scratch_too_large);
 
-  // THE STAGE (kernels/primitives/common.cuh): one chunk, the kernel's static
-  // shared memory; a row fits it. A step is enough chunk rows to cover it,
-  // the inbox's chunk what those rows take a peer.
-  const int64_t chunk_rows = kernels::primitives::common::simple_chunk_rows(
-      algorithm ==
-          kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
-      s.world, threads_per_block, bytes_per_thread, e, chunk_size);
-  if (n * e > chunk_size) return common::error_code(Error::row_past_chunk);
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it. The inbox's rows are a whole
+  // step's parts' passes (PART), its bytes what they take a peer.
+  if (kernels::primitives::common::rows_per_step(static_cast<int>(chunk_size),
+                                                 static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_chunk);
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(
+          0, static_cast<int>(chunk_size / e),
+          static_cast<int>(quantization == Quantization::int4 ? kInt4Group
+                                                              : kPackBytes / e),
+          algorithm ==
+                  kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+              ? s.world
+              : 1,
+          static_cast<int>(row_elems))
+          .passes_per_part;
   const std::optional<SimplePushBuffers> buffers =
       common::layout_simple_push_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
           kernels::primitives::common::inbox_bytes_per_peer(
-              s.world, chunk_rows, row_elems, e,
+              s.world, passes_per_part, row_elems, e,
               quantization == Quantization::int4));
-  if (!buffers || buffers->inbox.size_m != chunk_rows)
+  if (!buffers || buffers->inbox.size_m != passes_per_part)
     return common::error_code(Error::inbox_too_small);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;
@@ -577,13 +589,16 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      n > tile_n || simple_two_shot
+      chunked || simple_two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
-
-  const bool chunked = n > tile_n;
 
   const bool tail = quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
@@ -631,21 +646,30 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
     return common::error_code(Error::scratch_too_large);
 
-  // THE STAGE (kernels/primitives/common.cuh): one chunk, the kernel's static
-  // shared memory; a row fits it. A step is enough chunk rows to cover it,
-  // the inbox's chunk what those rows take a peer.
-  const int64_t chunk_rows = kernels::primitives::common::simple_chunk_rows(
-      algorithm ==
-          kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot,
-      s.world, threads_per_block, bytes_per_thread, e, chunk_size);
-  if (n * e > chunk_size) return common::error_code(Error::row_past_chunk);
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it. The inbox's rows are a whole
+  // step's parts' passes (PART), its bytes what they take a peer.
+  if (kernels::primitives::common::rows_per_step(static_cast<int>(chunk_size),
+                                                 static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_chunk);
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(
+          0, static_cast<int>(chunk_size / e),
+          static_cast<int>(quantization == Quantization::int4 ? kInt4Group
+                                                              : kPackBytes / e),
+          algorithm ==
+                  kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+              ? s.world
+              : 1,
+          static_cast<int>(row_elems))
+          .passes_per_part;
   const std::optional<SimplePullBuffers> buffers =
       common::layout_simple_pull_buffers(
           s, grid_x, row_elems, e, quantization == Quantization::int4,
           kernels::primitives::common::inbox_bytes_per_peer(
-              s.world, chunk_rows, row_elems, e,
+              s.world, passes_per_part, row_elems, e,
               quantization == Quantization::int4));
-  if (!buffers || buffers->inbox.size_m != chunk_rows)
+  if (!buffers || buffers->inbox.size_m != passes_per_part)
     return common::error_code(Error::inbox_too_small);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;
@@ -921,13 +945,16 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const bool two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads),
+              static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      n > tile_n || two_shot
+      chunked || two_shot
           ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
           : 0;
-
-  const bool chunked = n > tile_n;
 
   void* kernel = nullptr;
 
@@ -1221,12 +1248,14 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   if (block_output_ptr != nullptr && block_output_stride_m * e % pack != 0)
     return common::error_code(Error::row_stride_not_packs);
 
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      n > tile_n ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
-                 : 0;
-
-  const bool chunked = n > tile_n;
+      chunked ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float)) : 0;
 
   void* kernel = nullptr;
 
