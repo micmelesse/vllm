@@ -638,15 +638,16 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
         }
       }
   if constexpr (BLOCK_Y > 1) {
-    __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
+    __shared__ DTYPE
+        shared_exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
+      __builtin_memcpy(shared_exchanged[y * kRanks + c][tid], into[c],
                        sizeof(into[c]));
     __syncthreads();
 #pragma unroll
     for (int c = 0; c < WORLD; ++c)
-      __builtin_memcpy(copies[c], exchanged[c][tid], sizeof(copies[c]));
+      __builtin_memcpy(copies[c], shared_exchanged[c][tid], sizeof(copies[c]));
     // Read before any row writes the next phase's.
     __syncthreads();
   }
@@ -737,13 +738,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in
@@ -801,14 +802,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // thread and pack.
   Words copies[WORLD][kPacks];
   {
-    __shared__ Words met[WORLD][kWaveSize][kPacks];
+    __shared__ Words shared_met[WORLD][kWaveSize][kPacks];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) met[peer][lane][p] = got[p];
+    for (int p = 0; p < kPacks; ++p) shared_met[peer][lane][p] = got[p];
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < WORLD; ++w)
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) copies[w][p] = met[w][lane][p];
+      for (int p = 0; p < kPacks; ++p) copies[w][p] = shared_met[w][lane][p];
     // Read before any wave writes the next range's.
     __syncthreads();
   }

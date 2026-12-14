@@ -256,7 +256,7 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // w.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool TAIL, bool QUANTIZE_INT4>
-DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first,
+DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first,
                          SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
@@ -404,7 +404,7 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first,
                 continue;
               const int64_t e =
                   first + int64_t{g} * kInt4Group + int64_t{p} * kPackElems;
-              stage_store(out[0][p], stage_ptr + (e - stage_first));
+              stage_store(out[0][p], shared_stage + (e - stage_first));
             }
           }
         }
@@ -441,7 +441,7 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first,
           const int c = lo / kPackElems + tid % kLanes + p * kLanes;
           if (c >= end_w / kPackElems) continue;
           const int64_t e = first + int64_t{c} * kPackElems;
-          stage_store(out[p][0], stage_ptr + (e - stage_first));
+          stage_store(out[p][0], shared_stage + (e - stage_first));
         }
       }
     }
@@ -455,7 +455,7 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first,
 // the stage at slice w's place. A lane group a writer, w.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, bool TAIL, bool QUANTIZE_INT4>
-DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first,
+DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first,
                          SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
   // THE RANGE'S PARTS: WORLD equal parts of whole units (a pack; an INT4
@@ -625,7 +625,7 @@ DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first,
                 continue;
               const int64_t e =
                   first + int64_t{g} * kInt4Group + int64_t{p} * kPackElems;
-              stage_store(out[0][p], stage_ptr + (e - stage_first));
+              stage_store(out[0][p], shared_stage + (e - stage_first));
             }
           }
         }
@@ -662,7 +662,7 @@ DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first,
           const int c = lo / kPackElems + tid % kLanes + p * kLanes;
           if (c >= end_w / kPackElems) continue;
           const int64_t e = first + int64_t{c} * kPackElems;
-          stage_store(out[p][0], stage_ptr + (e - stage_first));
+          stage_store(out[p][0], shared_stage + (e - stage_first));
         }
       }
     }
@@ -677,7 +677,7 @@ DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first,
 // part w. Wave `rank` polls nothing: its part is this rank's own sum, `own`,
 // recv_reduce_send's.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
-DINLINE void lamport(DTYPE* stage_ptr, int64_t stage_first,
+DINLINE void lamport(DTYPE* shared_stage, int64_t stage_first,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count,
                      const u32x4 (&own)[BYTES_PER_THREAD / 16]) {
@@ -717,13 +717,13 @@ DINLINE void lamport(DTYPE* stage_ptr, int64_t stage_first,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in
@@ -766,7 +766,7 @@ DINLINE void lamport(DTYPE* stage_ptr, int64_t stage_first,
         const int n = peer * (slice / kPackElems) + col;
         if (n < count / kPackElems) {
           const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-          stage_store(got[p], stage_ptr + (e - stage_first));
+          stage_store(got[p], shared_stage + (e - stage_first));
         }
       }
     }

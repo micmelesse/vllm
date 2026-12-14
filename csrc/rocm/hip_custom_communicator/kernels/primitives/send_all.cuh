@@ -412,13 +412,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in

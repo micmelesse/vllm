@@ -701,12 +701,12 @@ DINLINE void simple_push(int size_m, int size_n,
           {
             // Every writer's part of this lane, through the block's shared
             // memory (a writer a lane group): every thread gets them all.
-            __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+            __shared__ V shared_across[WORLD][kInt4GroupPacks][kLanes];
 #pragma unroll
             for (int u = 0; u < 1; ++u)
 #pragma unroll
               for (int p = 0; p < kInt4GroupPacks; ++p)
-                __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                __builtin_memcpy(&shared_across[tid / kLanes][p][tid % kLanes],
                                  parts[u][p], sizeof(V));
             __syncthreads();
             DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -716,7 +716,8 @@ DINLINE void simple_push(int size_m, int size_n,
               for (int u = 0; u < 1; ++u)
 #pragma unroll
                 for (int p = 0; p < kInt4GroupPacks; ++p)
-                  __builtin_memcpy(values[w][u][p], &across[w][p][tid % kLanes],
+                  __builtin_memcpy(values[w][u][p],
+                                   &shared_across[w][p][tid % kLanes],
                                    sizeof(V));
             // Read before the next tile's parts are written.
             __syncthreads();
@@ -815,12 +816,12 @@ DINLINE void simple_push(int size_m, int size_n,
         {
           // Every writer's part of this lane, through the block's shared memory
           // (a writer a lane group): every thread gets them all.
-          __shared__ V across[WORLD][kPacks][kLanes];
+          __shared__ V shared_across[WORLD][kPacks][kLanes];
 #pragma unroll
           for (int u = 0; u < kPacks; ++u)
 #pragma unroll
             for (int p = 0; p < 1; ++p)
-              __builtin_memcpy(&across[tid / kLanes][u][tid % kLanes],
+              __builtin_memcpy(&shared_across[tid / kLanes][u][tid % kLanes],
                                parts[u][p], sizeof(V));
           __syncthreads();
           DTYPE values[WORLD][kPacks][1][kPackElems];
@@ -830,8 +831,8 @@ DINLINE void simple_push(int size_m, int size_n,
             for (int u = 0; u < kPacks; ++u)
 #pragma unroll
               for (int p = 0; p < 1; ++p)
-                __builtin_memcpy(values[w][u][p], &across[w][u][tid % kLanes],
-                                 sizeof(V));
+                __builtin_memcpy(values[w][u][p],
+                                 &shared_across[w][u][tid % kLanes], sizeof(V));
           // Read before the next tile's parts are written.
           __syncthreads();
           reduce<DTYPE, WORLD>(values, sum);
@@ -1174,12 +1175,12 @@ DINLINE void simple_pull(int size_m, int size_n,
           {
             // Every writer's part of this lane, through the block's shared
             // memory (a writer a lane group): every thread gets them all.
-            __shared__ V across[WORLD][kInt4GroupPacks][kLanes];
+            __shared__ V shared_across[WORLD][kInt4GroupPacks][kLanes];
 #pragma unroll
             for (int u = 0; u < 1; ++u)
 #pragma unroll
               for (int p = 0; p < kInt4GroupPacks; ++p)
-                __builtin_memcpy(&across[tid / kLanes][p][tid % kLanes],
+                __builtin_memcpy(&shared_across[tid / kLanes][p][tid % kLanes],
                                  parts[u][p], sizeof(V));
             __syncthreads();
             DTYPE values[WORLD][1][kInt4GroupPacks][kPackElems];
@@ -1189,7 +1190,8 @@ DINLINE void simple_pull(int size_m, int size_n,
               for (int u = 0; u < 1; ++u)
 #pragma unroll
                 for (int p = 0; p < kInt4GroupPacks; ++p)
-                  __builtin_memcpy(values[w][u][p], &across[w][p][tid % kLanes],
+                  __builtin_memcpy(values[w][u][p],
+                                   &shared_across[w][p][tid % kLanes],
                                    sizeof(V));
             // Read before the next tile's parts are written.
             __syncthreads();
@@ -1289,12 +1291,12 @@ DINLINE void simple_pull(int size_m, int size_n,
         {
           // Every writer's part of this lane, through the block's shared memory
           // (a writer a lane group): every thread gets them all.
-          __shared__ V across[WORLD][kPacks][kLanes];
+          __shared__ V shared_across[WORLD][kPacks][kLanes];
 #pragma unroll
           for (int u = 0; u < kPacks; ++u)
 #pragma unroll
             for (int p = 0; p < 1; ++p)
-              __builtin_memcpy(&across[tid / kLanes][u][tid % kLanes],
+              __builtin_memcpy(&shared_across[tid / kLanes][u][tid % kLanes],
                                parts[u][p], sizeof(V));
           __syncthreads();
           DTYPE values[WORLD][kPacks][1][kPackElems];
@@ -1304,8 +1306,8 @@ DINLINE void simple_pull(int size_m, int size_n,
             for (int u = 0; u < kPacks; ++u)
 #pragma unroll
               for (int p = 0; p < 1; ++p)
-                __builtin_memcpy(values[w][u][p], &across[w][u][tid % kLanes],
-                                 sizeof(V));
+                __builtin_memcpy(values[w][u][p],
+                                 &shared_across[w][u][tid % kLanes], sizeof(V));
           // Read before the next tile's parts are written.
           __syncthreads();
           reduce<DTYPE, WORLD>(values, sum);
@@ -1389,13 +1391,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in
@@ -1456,14 +1458,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // and pack.
   Words copies[WORLD][kPacks];
   {
-    __shared__ Words met[WORLD][kWaveSize][kPacks];
+    __shared__ Words shared_met[WORLD][kWaveSize][kPacks];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) met[peer][lane][p] = got[p];
+    for (int p = 0; p < kPacks; ++p) shared_met[peer][lane][p] = got[p];
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < WORLD; ++w)
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) copies[w][p] = met[w][lane][p];
+      for (int p = 0; p < kPacks; ++p) copies[w][p] = shared_met[w][lane][p];
     // Read before any wave writes the next range's.
     __syncthreads();
   }

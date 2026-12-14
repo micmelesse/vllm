@@ -443,8 +443,9 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // and stored into the stage.
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void ll(DTYPE* stage_ptr, int64_t stage_first, int size_m, int size_n,
-                LlBuffers& protocol_buffers, int offset, int count) {
+DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
+                int size_n, LlBuffers& protocol_buffers, int offset,
+                int count) {
   static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
@@ -602,15 +603,16 @@ DINLINE void ll(DTYPE* stage_ptr, int64_t stage_first, int size_m, int size_n,
         }
       }
   if constexpr (BLOCK_Y > 1) {
-    __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
+    __shared__ DTYPE
+        shared_exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
+      __builtin_memcpy(shared_exchanged[y * kRanks + c][tid], into[c],
                        sizeof(into[c]));
     __syncthreads();
 #pragma unroll
     for (int c = 0; c < WORLD; ++c)
-      __builtin_memcpy(copies[c], exchanged[c][tid], sizeof(copies[c]));
+      __builtin_memcpy(copies[c], shared_exchanged[c][tid], sizeof(copies[c]));
     // Read before any row writes the next phase's.
     __syncthreads();
   }
@@ -641,7 +643,7 @@ DINLINE void ll(DTYPE* stage_ptr, int64_t stage_first, int size_m, int size_n,
         0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
     if (n >= count / kPackElems) continue;
     const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-    stage_store(sum[0][p], stage_ptr + (e - stage_first));
+    stage_store(sum[0][p], shared_stage + (e - stage_first));
   }
 }
 
@@ -655,7 +657,7 @@ DINLINE void ll(DTYPE* stage_ptr, int64_t stage_first, int size_m, int size_n,
 // data is the signal: there is no separate wait.
 template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
-                     int64_t input_stride_n, DTYPE* stage_ptr,
+                     int64_t input_stride_n, DTYPE* shared_stage,
                      int64_t stage_first, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
@@ -694,13 +696,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in
@@ -758,14 +760,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // thread and pack.
   Words copies[WORLD][kPacks];
   {
-    __shared__ Words met[WORLD][kWaveSize][kPacks];
+    __shared__ Words shared_met[WORLD][kWaveSize][kPacks];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) met[peer][lane][p] = got[p];
+    for (int p = 0; p < kPacks; ++p) shared_met[peer][lane][p] = got[p];
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < WORLD; ++w)
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) copies[w][p] = met[w][lane][p];
+      for (int p = 0; p < kPacks; ++p) copies[w][p] = shared_met[w][lane][p];
     // Read before any wave writes the next range's.
     __syncthreads();
   }
@@ -788,7 +790,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       const int col = lane + p * kWaveSize;
       if (col < packs) {
         const int64_t e = int64_t{offset} + int64_t{col} * kPackElems;
-        stage_store(rounded, stage_ptr + (e - stage_first));
+        stage_store(rounded, shared_stage + (e - stage_first));
       }
     }
   }
@@ -808,7 +810,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first, int size_m,
+DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
                          int size_n, SimplePushBuffers& protocol_buffers,
                          int offset, int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
@@ -897,7 +899,7 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first, int size_m,
       if (col >= cols / kPackElems) continue;
       const int n = tile * kTileN / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-      stage_store(sum[0][p], stage_ptr + (e - stage_first));
+      stage_store(sum[0][p], shared_stage + (e - stage_first));
     }
   }
 }
@@ -909,7 +911,7 @@ DINLINE void simple_push(DTYPE* stage_ptr, int64_t stage_first, int size_m,
 // stage. Nothing is posted (the next phase's send_all posts).
 template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first, int size_m,
+DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
                          int size_n, SimplePullBuffers& protocol_buffers,
                          int offset, int count) {
   static_assert(!QUANTIZE_INT4 && TILE_M == 1,
@@ -993,7 +995,7 @@ DINLINE void simple_pull(DTYPE* stage_ptr, int64_t stage_first, int size_m,
       if (col >= cols / kPackElems) continue;
       const int n = tile * kTileN / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-      stage_store(sum[0][p], stage_ptr + (e - stage_first));
+      stage_store(sum[0][p], shared_stage + (e - stage_first));
     }
   }
 }

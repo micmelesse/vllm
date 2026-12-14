@@ -4,8 +4,8 @@
 // all_reduce_add_rms_norm after its all-reduce, on rows [row0, row1) of this
 // block's. The op kernel calls it once a range, after the range's
 // communication (its last step recv or recv_reduce) has put the rows' sums in
-// the block's stage in shared memory, row r at stage + (r - row0) * size_n.
-// Nothing here knows a protocol or an inbox.
+// the block's stage in shared memory, row r at shared_stage + (r - row0) *
+// size_n. Nothing here knows a protocol or an inbox.
 
 #include "constants.cuh"
 #include "types.cuh"
@@ -64,7 +64,7 @@ DINLINE float wave_sum(float value) {
 // first pass read is still held.
 template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
           int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
+DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
                           DTYPE* output_ptr, int64_t output_stride_m,
                           int size_n, const DTYPE* residual_ptr,
                           int64_t residual_stride_m,
@@ -83,7 +83,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
   constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
   constexpr int kSpan = K * P * kThreads;
   constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
-  __shared__ float partial[kSumWaves];
+  __shared__ float shared_partial[kSumWaves];
   const int lane = thread;
   const int spans_end = CHUNKED ? size_n : 1;
   // The rows' sums were stored into the stage by the block's threads: every
@@ -99,8 +99,8 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
       // This thread's packs of the span, from the stage...
       {
         using Pack = vec<DTYPE, P>;
-        const Pack* const from =
-            reinterpret_cast<const Pack*>(stage) + (row - row0) * (size_n / P);
+        const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
+                                 (row - row0) * (size_n / P);
 #pragma unroll
         for (int k = 0; k < K; ++k) {
           const int n = c / P + lane + k * kThreads;
@@ -153,11 +153,12 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
     // lane holds it), then across the waves through the block's shared
     // memory.
     total = wave_sum(total);
-    if (thread % WAVE_SIZE == 0) partial[thread / WAVE_SIZE] = total;
+    if (thread % WAVE_SIZE == 0) shared_partial[thread / WAVE_SIZE] = total;
     __syncthreads();
-    total = partial[0];
+    total = shared_partial[0];
 #pragma unroll
-    for (int wave = 1; wave < kSumWaves; ++wave) total = total + partial[wave];
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      total = total + shared_partial[wave];
     __syncthreads();
 
     // PASS 2: the row scaled by its inverse RMS, rounded to the weight's type
@@ -170,7 +171,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* stage,
         // This thread's packs of the span again, from the stage...
         {
           using Pack = vec<DTYPE, P>;
-          const Pack* const from = reinterpret_cast<const Pack*>(stage) +
+          const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
                                    (row - row0) * (size_n / P);
 #pragma unroll
           for (int k = 0; k < K; ++k) {

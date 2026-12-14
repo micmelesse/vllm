@@ -159,6 +159,15 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
   }
 }
 
+// SHARED MEMORY, the standard. Where a value lives: registers, where the
+// thread that makes it is the thread that uses it; shared memory, where it
+// changes hands between a block's threads (a layout the producer and the
+// consumer do not share, or a reduction), sized by the unit that crosses, at
+// compile time, from the kernel's template arguments; global memory, only
+// what crosses blocks or ranks (the inboxes) and the outputs, never a scratch
+// between two steps of one block. Every variable naming shared memory, a
+// __shared__ declaration or a pointer into one, is shared_<what>.
+
 // THE STAGE: a fused op's sums on chip. A fused leaf's last step (recv, the
 // two-shot's; recv_reduce, the one-shot's) stores a range's sums into the
 // block's stage in shared memory, and the op reads its rows there. The stage
@@ -217,8 +226,8 @@ __host__ __device__ constexpr int stage_bytes(int rows, int size_n,
 }
 
 // THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the
-// tensor (flattened, row-major) is at stage_ptr[e - stage_first], stage_first
-// the range's first row's first element.
+// tensor (flattened, row-major) is at shared_stage[e - stage_first],
+// stage_first the range's first row's first element.
 template <typename U>
 DINLINE void stage_store(const U& unit, void* at) {
   using Raw = raw_t<sizeof(U)>;
