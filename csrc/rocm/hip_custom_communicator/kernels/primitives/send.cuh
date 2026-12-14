@@ -267,8 +267,8 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
               for (int p = 0; p < kInt4GroupPacks; ++p)
                 if (p > last)
 #pragma unroll
-                  for (int j = 0; j < kPackElems; ++j)
-                    part[j][p][j] = static_cast<DTYPE>(0.0f);
+                  for (int e = 0; e < kPackElems; ++e)
+                    part[j][p][e] = static_cast<DTYPE>(0.0f);
             }
           }
         }
@@ -552,8 +552,8 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
               for (int p = 0; p < kInt4GroupPacks; ++p)
                 if (p > last)
 #pragma unroll
-                  for (int j = 0; j < kPackElems; ++j)
-                    part[j][p][j] = static_cast<DTYPE>(0.0f);
+                  for (int e = 0; e < kPackElems; ++e)
+                    part[j][p][e] = static_cast<DTYPE>(0.0f);
             }
           }
         }
