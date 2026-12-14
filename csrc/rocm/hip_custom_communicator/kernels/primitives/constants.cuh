@@ -81,11 +81,9 @@ inline constexpr int kSimpleUnitN =
 // rank's part of it in each thread, quantized once and sent to every rank
 // (true), or a lane group a rank, reduced across them (false). Measured on
 // gfx950 against release: the register sum is 1 to 6 us faster at TP 4 and
-// 3.5 to 5 us slower at TP 8, where each thread holds 8 ranks' parts; that was
-// before a tile took bytes_per_thread and a chunk was counted at INT4 width
-// (2026-12-13), so TP 8 is measured again.
+// 3.5 to 5 us slower at TP 8, where each thread holds 8 ranks' parts.
 template <int WORLD>
-inline constexpr bool kInt4SumInRegisters = WORLD <= 8;
+inline constexpr bool kInt4SumInRegisters = WORLD <= 4;
 
 constexpr int64_t kInt4ScalesAlign = 256;
 constexpr int kLineBytes = 16;
