@@ -504,7 +504,10 @@
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":16,"threads_per_block":512,"rows_per_block":8,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"ll","algorithm":"one_shot","quantization":"exact","bytes_per_thread":8,"threads_per_block":128,"rows_per_block":1,"attn_res_blocks_per_step":1,"waves_per_eu":1,"blocks_per_grid":16},
    {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":128,"threads_per_block":128,"attn_res_blocks_per_step":1,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":512},
-   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":64,"threads_per_block":256,"attn_res_blocks_per_step":1,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":512}
+   {"op":"hip_custom_communicator.all_reduce_add_attn_res_rms_norm","kernel":"all_reduce_add_attn_res_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":64,"threads_per_block":256,"attn_res_blocks_per_step":1,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":512},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":128,"threads_per_block":128,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":512},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":128,"threads_per_block":128,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":1024},
+   {"op":"hip_custom_communicator.all_reduce_add_rms_norm","kernel":"all_reduce_add_rms_norm","protocol":"simple_pull","algorithm":"two_shot","quantization":"int4","bytes_per_thread":64,"threads_per_block":256,"chunk_size":65536,"waves_per_eu":1,"blocks_per_grid":1024}
   ],
   "picks": [
    {"input":0,"configs":[0,1]},
@@ -529,7 +532,7 @@
    {"input":19,"configs":[64,65,113]},
    {"input":20,"configs":[61,62,113]},
    {"input":21,"configs":[64,65,113]},
-   {"input":22,"configs":[61,67,68,114,68,69,115,69,115,70,70,116,71,117,115,62,118,119,120,73,121,122,74,123,75,124,125,76,126,127,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,128,128,128,128,129,129,129,129,129,129]},
+   {"input":22,"configs":[61,67,68,114,68,69,115,69,115,70,70,116,71,117,115,62,118,119,120,73,121,122,74,123,75,124,125,76,126,127,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,128,128,454,454,455,129,129,129,456,129]},
    {"input":23,"configs":[95,96,97,97,98,98,65,65,99,100,101,102,103,104,105,106,107,108,80,109,82,110,131,85,132,87,133,134,134,135,133,133,128,128,128,128,128]},
    {"input":24,"configs":[61,62,63]},
    {"input":25,"configs":[64,65,66]},
