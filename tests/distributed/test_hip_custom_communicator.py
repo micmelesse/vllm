@@ -272,10 +272,20 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                     _check_state(comm, group, (rows, dtype, used))
                     _compare(got, want, used, (rows, dtype), exact=True)
                     # A one-shot's bits are its build's alone: every one-shot
-                    # at the shape answers with the same.
+                    # at the shape answers with the same. Lamport's INT4 alone
+                    # differs, where four values in a row are at the highest
+                    # level (the sentinel's bits): the first goes a level lower.
                     if used.algorithm == "one_shot":
                         same = first.setdefault(used.quantization, got)
-                        assert torch.equal(got, same), (rows, dtype, used)
+                        if used.quantization == "int4":
+                            off = (got != same).float().mean().item()
+                            apart = (got.float() - same.float()).abs().max().item()
+                            level = 8 * world / 7
+                            assert off < 1e-3 and apart <= level, (
+                                rows, dtype, used, off, apart,
+                            )  # fmt: skip
+                        else:
+                            assert torch.equal(got, same), (rows, dtype, used)
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
 
