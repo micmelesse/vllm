@@ -723,6 +723,59 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
   }
 }
 
+// An LL two-shot recv_copy (the all-gather's). Group w polls this rank's inbox
+// for peer w's sum of part w, in the bank of the next step, and stores it into
+// the output at part w. Group `rank` waits for nothing: its part is this
+// rank's own sum, `own`, recv_reduce_send's. The step is written back.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
+          int BLOCK_X, int PACK_BYTES>
+DINLINE void
+ll(DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
+   int size_m, int size_n, LlBuffers& protocol_buffers, uint32_t& last_step,
+   const common::Part& part,
+   const common::LlPacks<common::kLlPacks<QUANTIZE_INT4, DTYPE, ELEMS_PER_GROUP,
+                                          BLOCK_X, PACK_BYTES>>& own) {
+  static_assert(BLOCK_X % kWaveSize == 0, "a group is whole waves");
+  constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPacks = common::kLlPacks<QUANTIZE_INT4, DTYPE, ELEMS_PER_GROUP,
+                                          BLOCK_X, PACK_BYTES>;
+  (void)size_m;
+  // THE STEP'S PARTS (common.cuh, PART): part w is peer w's, `packs` long, the
+  // last cut at the step's end.
+  const int packs = part.elems_per_part / kPackElems;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  common::ll_read_step<BLOCK_X>(protocol_buffers, last_step);
+  const uint32_t step = common::ll_next_step(last_step);
+
+  common::LlPacks<kPacks> got;
+  common::ll_receive<BLOCK_X>(got, protocol_buffers, peer, step, peer != self,
+                              packs);
+  if (peer == self) got = own;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    DTYPE values[kPackElems];
+    common::decode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(got.packs[p], values);
+    const int col = lane + p * BLOCK_X;
+    const int n = peer * packs + col;
+    if (col < packs && n < part.count / kPackElems) {
+      const int64_t e = int64_t{part.offset} + int64_t{n} * kPackElems;
+      DTYPE* to = output_ptr + e * output_stride_n;
+      if (output_stride_m != int64_t{size_n} * output_stride_n) {
+        const int64_t row = e / size_n;
+        to = output_ptr + row * output_stride_m +
+             (e - row * size_n) * output_stride_n;
+      }
+      store(values, to);
+    }
+  }
+
+  last_step = step;
+  common::ll_write_step<BLOCK_X, WORLD>(protocol_buffers, step);
+}
+
 // A Lamport two-shot recv_copy (the all-gather's). A wave a peer: wave w polls
 // this rank's inbox for peer w's sum of part w, at the block's own row, in the
 // bank of the range's step (the next after the one the block's last range

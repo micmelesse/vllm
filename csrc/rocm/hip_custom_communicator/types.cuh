@@ -124,6 +124,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
 
 // The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddAttnResRmsNormLlInstance {
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group,
       attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
@@ -173,6 +174,7 @@ struct AllReduceAddRmsNormLamportInstance {
 
 // The all-reduce with RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddRmsNormLlInstance {
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu,
       bytes_per_step;
@@ -210,6 +212,7 @@ struct AllReduceSimplePullInstance {
 
 // The all-reduce on LL: the one-shot.
 struct AllReduceLlInstance {
+  kernels::all_reduce::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu;
   int world, wave_size;

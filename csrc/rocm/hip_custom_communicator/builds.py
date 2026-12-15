@@ -313,7 +313,8 @@ def ll_groups_error(
     return GroupPastLlRowError(at, threads_per_group * bytes_per_thread)
 
 
-# The all-reduce on LL: the one-shot, exact or INT4. A block is groups of
+# The all-reduce on LL: the one-shot, or the two-shot (peers_per_group 1, a
+# group a peer's), exact or INT4. A block is groups of
 # threads (LL'S GROUPS), a group's threads moving a pass of bytes_per_thread
 # each; blocks_per_grid is the launch's. It is built at the worlds its groups
 # fit.
@@ -373,6 +374,7 @@ class AllReduceLlInstance:
     def format_template(self) -> str:
         b = self.build
         args = (
+            f"kernels::all_reduce::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
@@ -389,7 +391,8 @@ class AllReduceLlInstance:
     def format_row(self) -> str:
         b = self.build
         return (
-            f"    {{.quantization = {format_quantization(b.quantization)}, "
+            f"    {{.algorithm = kernels::all_reduce::Algorithm::{b.algorithm}, "
+            f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
@@ -919,6 +922,7 @@ class AllReduceAddRmsNormLlInstance:
     def format_template(self) -> str:
         b = self.build
         args = (
+            f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
@@ -945,7 +949,9 @@ class AllReduceAddRmsNormLlInstance:
     def format_row(self) -> str:
         b = self.build
         return (
-            f"    {{.quantization = {format_quantization(b.quantization)}, "
+            f"    {{.algorithm = kernels::all_reduce_add_rms_norm::"
+            f"Algorithm::{b.algorithm}, "
+            f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
@@ -1379,6 +1385,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
     def format_template(self) -> str:
         b = self.build
         args = (
+            f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
@@ -1401,7 +1408,9 @@ class AllReduceAddAttnResRmsNormLlInstance:
     def format_row(self) -> str:
         b = self.build
         return (
-            f"    {{.quantization = {format_quantization(b.quantization)}, "
+            f"    {{.algorithm = kernels::all_reduce_add_attn_res_rms_norm::"
+            f"Algorithm::{b.algorithm}, "
+            f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
@@ -1813,7 +1822,7 @@ def decode_all_reduce_ll(
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
     match config["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
@@ -1850,6 +1859,8 @@ def decode_all_reduce_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return ConfigFieldRefusedError(at, "peers_per_group", peers_per_group)
     if error := ll_groups_error(
         at,
         peers_per_group,
@@ -2249,7 +2260,7 @@ def decode_all_reduce_add_rms_norm_ll(
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
     match config["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
@@ -2293,6 +2304,8 @@ def decode_all_reduce_add_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return ConfigFieldRefusedError(at, "peers_per_group", peers_per_group)
     if error := ll_groups_error(
         at,
         peers_per_group,
@@ -2377,7 +2390,7 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
     match config["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
@@ -2429,6 +2442,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return ConfigFieldRefusedError(at, "peers_per_group", peers_per_group)
     if error := ll_groups_error(
         at,
         peers_per_group,

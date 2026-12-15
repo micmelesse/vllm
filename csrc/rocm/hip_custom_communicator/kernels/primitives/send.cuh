@@ -717,6 +717,56 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
   post<WORLD, THREADS_PER_BLOCK, 1, kWaveSize>(protocol_buffers);
 }
 
+// An LL two-shot send (the reduce-scatter's). A group of threads a peer: group
+// w sends peer w its part of the block's range, loaded from the input (INT4:
+// quantized), to this rank's slot of peer w's inbox, at the block's own row,
+// in the bank of the next step. Half of each line is the data, half the step
+// (common.cuh, flagged_store), so nothing is posted. Group `rank` sends
+// nothing: recv_reduce_send reads this rank's own part from the input.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
+          int BLOCK_X, int PACK_BYTES>
+DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
+                int64_t input_stride_n, int size_m, int size_n,
+                LlBuffers& protocol_buffers, uint32_t& last_step,
+                const common::Part& part) {
+  static_assert(BLOCK_X % kWaveSize == 0, "a group is whole waves");
+  constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPacks = common::kLlPacks<QUANTIZE_INT4, DTYPE, ELEMS_PER_GROUP,
+                                          BLOCK_X, PACK_BYTES>;
+  (void)size_m;
+  // THE STEP'S PARTS (common.cuh, PART): part w is peer w's, `packs` long, the
+  // last cut at the step's end.
+  const int packs = part.elems_per_part / kPackElems;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  DTYPE mine[kPacks][kPackElems];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int n = peer * packs + lane + p * BLOCK_X;
+    const int pack = min(n, part.count / kPackElems - 1);
+    const int64_t e = int64_t{part.offset} + int64_t{pack} * kPackElems;
+    const DTYPE* at = input_ptr + e * input_stride_n;
+    if (input_stride_m != int64_t{size_n} * input_stride_n) {
+      const int64_t row = e / size_n;
+      at = input_ptr + row * input_stride_m +
+           (e - row * size_n) * input_stride_n;
+    }
+    load(mine[p], at);
+  }
+  // Every lane encodes: an INT4 group's scale crosses its 4 lanes.
+  common::LlPacks<kPacks> unit;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+    common::encode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(mine[p],
+                                                          unit.packs[p]);
+  common::ll_read_step<BLOCK_X>(protocol_buffers, last_step);
+  if (peer == self) return;
+  common::ll_send<BLOCK_X>(unit, protocol_buffers, peer,
+                           common::ll_next_step(last_step), packs);
+}
+
 // A Lamport two-shot send (the reduce-scatter's). A wave a peer: wave w sends
 // peer w its part of the block's range, loaded from the input, to this rank's
 // slot of peer w's inbox, at the block's own row, in the bank of the range's

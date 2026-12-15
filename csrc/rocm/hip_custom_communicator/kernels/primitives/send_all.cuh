@@ -59,71 +59,6 @@ DINLINE void post(BUFFERS& protocol_buffers) {
   }
 }
 
-// The max of a value over each group of four lanes (lanes 4g to 4g + 3), in
-// each of them. Two rounds: each lane with the other of its pair (0 with 1, 2
-// with 3), then each pair with the other pair (0 with 2, 1 with 3).
-DINLINE uint32_t group_max(uint32_t value) {
-  uint32_t most = value;
-  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                       static_cast<int>(most), 0xb1, 0xf, 0xf, false)));
-  most = max(most, static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
-                       static_cast<int>(most), 0x4e, 0xf, 0xf, false)));
-  return most;
-}
-
-// THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
-// values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
-// pack (a word of 8 values, 4 bits each, and its group's scale: the group is
-// 4 lanes' packs), or a Lamport INT4 group (4 words and their scale).
-template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
-inline constexpr int kUnitWords =
-    QUANTIZE_INT4 ? PACK_ELEMS / 8 + 1
-    : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4 < 2
-        ? 2
-        : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4;
-
-// A unit's words from its values: INT4 scaled by its group's largest
-// magnitude (the group's 4 lanes', so every lane of the group calls this) and
-// rounded to 4 bits; exact rounded to DTYPE, the words past it zero.
-// Lamport's format reserves the 2-byte 0xffff (the sentinel): with SENTINEL,
-// a half that is 0xffff goes as 0x7fff, both NaN.
-template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS,
-          bool SENTINEL = false, typename T>
-DINLINE void encode(
-    const T (&values)[PACK_ELEMS],
-    uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>]) {
-  if constexpr (QUANTIZE_INT4) {
-    // A lane's group is its own (Lamport), or its 4 lanes' (LL).
-    constexpr int kPacks = PACK_ELEMS / 8;
-    T packs[kPacks][8];
-    __builtin_memcpy(packs, values, sizeof(packs));
-    uint32_t extreme = 0;
-#pragma unroll
-    for (int g = 0; g < kPacks; ++g)
-      extreme = max(extreme, common::quantization_extreme(packs[g]));
-    if constexpr (kPacks < kInt4GroupPacks) extreme = group_max(extreme);
-    const uint32_t scale_bits = common::quantization_scale(extreme);
-#pragma unroll
-    for (int g = 0; g < kPacks; ++g)
-      unit[g] = common::quantize(packs[g], scale_bits);
-    unit[kPacks] = scale_bits;
-    if constexpr (SENTINEL) common::clear_sentinel<QUANTIZE_INT4>(unit);
-  } else {
-    DTYPE rounded[PACK_ELEMS];
-#pragma unroll
-    for (int e = 0; e < PACK_ELEMS; ++e)
-      rounded[e] = static_cast<DTYPE>(values[e]);
-#pragma unroll
-    for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w)
-      unit[w] = 0;
-    __builtin_memcpy(unit, rounded, sizeof(rounded));
-    if constexpr (SENTINEL) {
-      static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-      common::clear_sentinel<QUANTIZE_INT4>(unit);
-    }
-  }
-}
-
 // THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
 // bytes, one load; INT4, its words there (TAIL: a word from `words_in` on is
 // past the row's end, and zero) and its scale from `scale_at`.
@@ -179,19 +114,6 @@ DINLINE void unaligned_load(U& unit, const void* at) {
   using Unaligned = Bytes __attribute__((aligned(2)));
   const Bytes raw = *reinterpret_cast<const Unaligned*>(at);
   __builtin_memcpy(&unit, &raw, sizeof(U));
-}
-
-// THE FLAGGED STORE, LL's store and its post in one: each line of the unit
-// (its next two words, the next line `half` on) with the row's step, `flag`,
-// in both 8-byte halves beside them, stored non-temporally: a reader that
-// sees the flag in both halves has the whole line.
-template <int WORDS>
-DINLINE void flagged_store(const uint32_t (&unit)[WORDS], uint32_t flag,
-                           char* at, uint32_t half) {
-#pragma unroll
-  for (int h = 0; h < WORDS / 2; ++h)
-    __builtin_nontemporal_store(u32x4{unit[2 * h], flag, unit[2 * h + 1], flag},
-                                (global_u32x4*)(at + h * half));
 }
 
 // An LL one-shot send_all: the phase's tile (a block's one, `first`), loaded
@@ -252,14 +174,16 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   __builtin_amdgcn_sched_barrier(0);
   // Every pack encoded once, for every rank; a lane past the tile too (an
   // INT4 group's scale crosses its 4 lanes).
-  static_assert(kUnitWords<DTYPE, QUANTIZE_INT4, kPackElems> == 2 * kLines,
-                "a unit is a line's payload, or two");
+  static_assert(
+      common::kPackWords<DTYPE, QUANTIZE_INT4, kPackElems> == 2 * kLines,
+      "a unit is a line's payload, or two");
   uint32_t units[kRows][kPacks][2 * kLines];
 #pragma unroll
   for (int i = 0; i < kRows; ++i)
 #pragma unroll
     for (int p = 0; p < kPacks; ++p)
-      encode<DTYPE, QUANTIZE_INT4, kPackElems>(mine[i][p], units[i][p]);
+      common::encode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(mine[i][p],
+                                                            units[i][p]);
 
   // This rank's slot in each receiver's inbox.
   const int self = protocol_buffers.rank;
@@ -334,7 +258,7 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
         uint32_t at = static_cast<uint32_t>(row) * half * kLineScale +
                       static_cast<uint32_t>(col) * uint32_t{kLineBytes};
         asm volatile("" : "+v"(at));
-        flagged_store(units[i][p], flags[i], slot + at, half);
+        common::flagged_store(units[i][p], flags[i], slot + at, half);
       }
     }
   }
@@ -367,7 +291,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kUnitElems = kUnitN<DTYPE, QUANTIZE_INT4>;
   constexpr int kPacks = kUnitElems / kPackElems;
   using Unit =
-      common::LamportUnit<kUnitWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
+      common::LamportUnit<common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
   (void)size_m;
   // The range is a wave's units, an INT4 range's last one cut at its end.
   const int units =
@@ -450,7 +374,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       // Encoded (no sentinel), then a plain store, not a non-temporal one:
       // 0.35 to 0.5 us a call.
       Unit unit;
-      encode<DTYPE, QUANTIZE_INT4, kUnitElems, true>(mine[u], unit.words);
+      common::encode_pack<DTYPE, QUANTIZE_INT4, kUnitElems, true>(mine[u],
+                                                                  unit.words);
       store<QUANTIZE_INT4>(unit.words, to + col * common::kLamportWordsBytes,
                            to +
                                kUnits * kWaveSize * common::kLamportWordsBytes +
@@ -566,8 +491,8 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
         if (col >= cols / kPackElems) continue;
-        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
-        encode<DTYPE, false, kPackElems>(mine[0][p], unit);
+        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
+        common::encode_pack<DTYPE, false, kPackElems>(mine[0][p], unit);
         static_assert(sizeof(unit) == sizeof(W), "a Simple pack is its unit");
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
@@ -692,8 +617,8 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       for (int p = 0; p < kPacks; ++p) {
         const int col = tid % kThreadsN + p * kThreadsN;
         if (col >= cols / kPackElems) continue;
-        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
-        encode<DTYPE, false, kPackElems>(mine[0][p], unit);
+        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
+        common::encode_pack<DTYPE, false, kPackElems>(mine[0][p], unit);
         static_assert(sizeof(unit) == sizeof(W), "a Simple pack is its unit");
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(col) * uint32_t{sizeof(V)};

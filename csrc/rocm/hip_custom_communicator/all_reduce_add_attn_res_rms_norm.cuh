@@ -1193,7 +1193,12 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   const int64_t block_output_size_n = block_output ? block_output->size(1) : 0;
   const at::ScalarType dtype = input.scalar_type();
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (algorithm_name != "one_shot")
+  kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
+  if (algorithm_name == "one_shot")
+    algorithm = kernels::all_reduce_add_attn_res_rms_norm::Algorithm::one_shot;
+  else if (algorithm_name == "two_shot" && peers_per_group == 1)
+    algorithm = kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
+  else
     return common::error_code(Error::no_such_kernel);
   if (quantization_name != "exact" && quantization_name != "int4")
     return common::error_code(Error::no_such_quantization);
@@ -1252,10 +1257,14 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     return common::error_code(Error::row_stride_not_packs);
 
   // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
-  const bool chunked = n > kernels::primitives::common::elems_per_span(
-                               static_cast<int>(elems_per_group),
-                               static_cast<int>(threads_per_block),
-                               static_cast<int>(kPackBytes / e));
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              kernels::primitives::common::ll_elems_per_op(
+                  algorithm == kernels::all_reduce_add_attn_res_rms_norm::
+                                   Algorithm::two_shot,
+                  static_cast<int>(s.world), static_cast<int>(elems_per_group)),
+              static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
       chunked ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
@@ -1263,7 +1272,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   void* kernel = nullptr;
 
   for (const auto& i : kAllReduceAddAttnResRmsNormLlInstances)
-    if (i.quantization == quantization &&
+    if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.peers_per_group == peers_per_group &&

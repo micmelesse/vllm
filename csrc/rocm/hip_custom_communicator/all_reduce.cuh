@@ -518,12 +518,12 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   return std::nullopt;
 }
 
-// The all-reduce's LL case: its algorithm (the one-shot), quantization and
-// knobs. A block is groups of threads, each group peers_per_group peers'
-// (WORLD / peers_per_group groups) and threads_per_block / groups threads
-// that move a pass, bytes_per_thread of it each. The grid is blocks_per_grid
-// blocks (a block takes exchanges b, b + grid, ...): a block an inbox row of
-// LL's, every block resident.
+// The all-reduce's LL case: its algorithm (the two-shot at peers_per_group 1),
+// quantization and knobs. A block is groups of threads, each group
+// peers_per_group peers' (WORLD / peers_per_group groups) and threads_per_block
+// / groups threads that move a pass, bytes_per_thread of it each. The grid is
+// blocks_per_grid blocks (a block takes exchanges b, b + grid, ...): a block an
+// inbox row of LL's, every block resident.
 ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
                         torch::Tensor& output,
                         const std::string& algorithm_name,
@@ -540,7 +540,12 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  if (algorithm_name != "one_shot")
+  kernels::all_reduce::Algorithm algorithm;
+  if (algorithm_name == "one_shot")
+    algorithm = kernels::all_reduce::Algorithm::one_shot;
+  else if (algorithm_name == "two_shot" && peers_per_group == 1)
+    algorithm = kernels::all_reduce::Algorithm::two_shot;
+  else
     return common::error_code(Error::no_such_kernel);
   if (quantization_name != "exact" && quantization_name != "int4")
     return common::error_code(Error::no_such_quantization);
@@ -587,7 +592,8 @@ ErrorCode all_reduce_ll(int64_t state, torch::Tensor& input,
     return common::error_code(Error::launch_out_of_range);
   void* kernel = nullptr;
   for (const auto& i : kAllReduceLlInstances)
-    if (i.quantization == (int4 ? Quantization::int4 : Quantization::exact) &&
+    if (i.algorithm == algorithm &&
+        i.quantization == (int4 ? Quantization::int4 : Quantization::exact) &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.peers_per_group == peers_per_group &&

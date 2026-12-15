@@ -342,22 +342,74 @@ DINLINE void all_reduce_ll_one_shot(
   }
 }
 
-// LL: the one-shot, exact or INT4. A block is WORLD / PEERS_PER_GROUP groups
-// (rows) of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
-// threads by bytes_per_thread. An LL line is half data,
-// so an exact pack is no wider than a line's payload.
+// LL, TWO-SHOT, of the block's exchanges, a group's pass a peer each. Exact or
+// INT4.
 template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
-          int PEERS_PER_GROUP, int WAVES_PER_EU, int WORLD, typename DTYPE>
+          int WORLD, typename DTYPE>
+DINLINE void all_reduce_ll_two_shot(const DTYPE* input_ptr,
+                                    int64_t input_stride_m,
+                                    int64_t input_stride_n, int input_size_m,
+                                    int input_size_n, DTYPE* output_ptr,
+                                    int64_t output_stride_m,
+                                    int64_t output_stride_n, LlBuffers& buffers,
+                                    uint32_t& last_step) {
+  constexpr int kBlockX = THREADS_PER_BLOCK / WORLD;
+  constexpr int kElemsPerGroup = primitives::common::ll_elems_per_exchange(
+      QUANTIZE_INT4, kBlockX, BYTES_PER_THREAD,
+      static_cast<int>(sizeof(DTYPE)));
+  constexpr int kElemsPerExchange = WORLD * kElemsPerGroup;
+  const int grid = static_cast<int>(gridDim.x);
+  const int total = input_size_m * input_size_n;
+  for (int offset = static_cast<int>(blockIdx.x) * kElemsPerExchange;
+       offset < total; offset += grid * kElemsPerExchange) {
+    const int count = min(kElemsPerExchange, total - offset);
+    const primitives::common::Part part = primitives::common::part(
+        offset, count, kUnitN<DTYPE, QUANTIZE_INT4>, WORLD, kElemsPerGroup);
+    send::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX, kPackBytes>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        buffers, last_step, part);
+    primitives::common::LlPacks<primitives::common::kLlPacks<
+        QUANTIZE_INT4, DTYPE, kElemsPerGroup, kBlockX, kPackBytes>>
+        own;
+    recv_reduce_send::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
+                         kPackBytes>(input_ptr, input_stride_m, input_stride_n,
+                                     input_size_m, input_size_n, buffers,
+                                     last_step, part, own);
+    recv_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
+                  kPackBytes>(output_ptr, output_stride_m, output_stride_n,
+                              input_size_m, input_size_n, buffers, last_step,
+                              part, own);
+  }
+}
+
+// LL: the one-shot and the two-shot (peers_per_group 1), exact or INT4. A block
+// is WORLD / PEERS_PER_GROUP groups (rows) of threads, each group
+// PEERS_PER_GROUP peers'; a group's pass is its threads by bytes_per_thread. An
+// LL line is half data, so an exact pack is no wider than a line's payload.
+template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
+          int THREADS_PER_BLOCK, int PEERS_PER_GROUP, int WAVES_PER_EU,
+          int WORLD, typename DTYPE>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_ll(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int input_size_m, int input_size_n,
                   DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int output_size_m, int output_size_n,
                   LlBuffers buffers) {
-  all_reduce_ll_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK,
-                         PEERS_PER_GROUP, WORLD>(
-      input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-      output_ptr, output_stride_m, output_stride_n, buffers);
+  static_assert(ALGORITHM == Algorithm::one_shot || PEERS_PER_GROUP == 1,
+                "a two-shot's group is a peer's");
+  // The block's last step, the two-shot's: read by the first leaf, advanced by
+  // the recvs.
+  [[maybe_unused]] uint32_t last_step = kStepNotRead;
+  if constexpr (ALGORITHM == Algorithm::one_shot)
+    all_reduce_ll_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                           PEERS_PER_GROUP, WORLD>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        output_ptr, output_stride_m, output_stride_n, buffers);
+  else
+    all_reduce_ll_two_shot<QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                           WORLD>(
+        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+        output_ptr, output_stride_m, output_stride_n, buffers, last_step);
 }
 
 // LAMPORT, ONE-SHOT, of the block's exchanges, a part each. Exact or INT4.

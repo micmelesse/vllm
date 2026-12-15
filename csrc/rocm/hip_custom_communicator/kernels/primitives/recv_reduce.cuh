@@ -20,34 +20,6 @@ using namespace types;
 using namespace constants;
 using common::stage_store;
 
-// THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
-// values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
-// pack (a word of 8 values, 4 bits each, and its group's scale: the group is
-// 4 lanes' packs), or a Lamport INT4 group (4 words and their scale).
-template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
-inline constexpr int kUnitWords =
-    QUANTIZE_INT4 ? PACK_ELEMS / 8 + 1
-    : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4 < 2
-        ? 2
-        : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4;
-
-// A unit's values from its words: INT4 scaled back from 4 bits; exact as is.
-template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
-DINLINE void decode(
-    const uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>],
-    DTYPE (&values)[PACK_ELEMS]) {
-  if constexpr (QUANTIZE_INT4) {
-    constexpr int kPacks = PACK_ELEMS / 8;
-    DTYPE packs[kPacks][8];
-#pragma unroll
-    for (int g = 0; g < kPacks; ++g)
-      common::dequantize(unit[g], unit[kPacks], packs[g]);
-    __builtin_memcpy(values, packs, sizeof(packs));
-  } else {
-    __builtin_memcpy(values, unit, sizeof(values));
-  }
-}
-
 // THE REDUCE: every writer's values, summed in float, in writer order, and
 // rounded once to T (DTYPE, or float when the sum is encoded).
 template <typename DTYPE, int WORLD, int UNITS, int PACKS, int ELEMS,
@@ -66,49 +38,6 @@ DINLINE void reduce(const DTYPE (&values)[WORLD][UNITS][PACKS][ELEMS],
           acc += static_cast<float>(values[w][u][p][j]);
         sum[u][p][j] = static_cast<T>(acc);
       }
-}
-
-// A unit's words from its values (the one-shot's own copy, sent as a peer's
-// is): INT4 scaled by the group's largest magnitude and rounded to 4 bits;
-// exact rounded to DTYPE, the words past it zero. Lamport's format reserves the
-// 2-byte 0xffff (the sentinel): with SENTINEL, a half that is 0xffff goes as
-// 0x7fff, both NaN.
-template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS,
-          bool SENTINEL = false, typename T>
-DINLINE void encode(
-    const T (&values)[PACK_ELEMS],
-    uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>]) {
-  static_assert(!QUANTIZE_INT4 || PACK_ELEMS == kInt4Group,
-                "an INT4 own copy is encoded a whole group a lane");
-  if constexpr (QUANTIZE_INT4) {
-    // A lane's group is its own (Lamport), or its 4 lanes' (LL).
-    constexpr int kPacks = PACK_ELEMS / 8;
-    T packs[kPacks][8];
-    __builtin_memcpy(packs, values, sizeof(packs));
-    uint32_t extreme = 0;
-#pragma unroll
-    for (int g = 0; g < kPacks; ++g)
-      extreme = max(extreme, common::quantization_extreme(packs[g]));
-    const uint32_t scale_bits = common::quantization_scale(extreme);
-#pragma unroll
-    for (int g = 0; g < kPacks; ++g)
-      unit[g] = common::quantize(packs[g], scale_bits);
-    unit[kPacks] = scale_bits;
-    if constexpr (SENTINEL) common::clear_sentinel<QUANTIZE_INT4>(unit);
-  } else {
-    DTYPE rounded[PACK_ELEMS];
-#pragma unroll
-    for (int e = 0; e < PACK_ELEMS; ++e)
-      rounded[e] = static_cast<DTYPE>(values[e]);
-#pragma unroll
-    for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w)
-      unit[w] = 0;
-    __builtin_memcpy(unit, rounded, sizeof(rounded));
-    if constexpr (SENTINEL) {
-      static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-      common::clear_sentinel<QUANTIZE_INT4>(unit);
-    }
-  }
 }
 
 // THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
@@ -140,132 +69,6 @@ DINLINE void unaligned_load(U& unit, const void* at) {
   using Unaligned = Bytes __attribute__((aligned(2)));
   const Bytes raw = *reinterpret_cast<const Unaligned*>(at);
   __builtin_memcpy(&unit, &raw, sizeof(U));
-}
-
-// THE FLAGGED LOAD, LL's load and its wait in one: every line this thread
-// reads, of each of its RANKS writers' slots (the next `slot_bytes` on, from
-// `from`), loaded again until each line the tile has (`waits`) carries its
-// row's step, `flags`, in both halves: the data is the signal. A wait past
-// the timeout, or an abort, is given up: the first to give up says where in
-// the status region, then the wave stops.
-template <int RANKS, int ROWS, int PACKS, int LINES, typename BUFFERS>
-DINLINE void flagged_load(u32x4 (&got)[RANKS][ROWS][PACKS][LINES],
-                          const char* from, uint32_t slot_bytes,
-                          const uint32_t (&line_at)[ROWS][PACKS], uint32_t half,
-                          const bool (&waits)[ROWS][PACKS],
-                          const uint32_t (&flags)[ROWS],
-                          const BUFFERS& protocol_buffers, int writer,
-                          int self) {
-  uint32_t* const status_ptr = protocol_buffers.status.ptr;
-  const int64_t status_stride_field = protocol_buffers.status.stride_field;
-  const uint64_t t0 = wall_clock64();
-  for (uint32_t n = 1;; ++n) {
-#pragma unroll
-    for (int c = 0; c < RANKS; ++c)
-#pragma unroll
-      for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-        for (int p = 0; p < PACKS; ++p)
-#pragma unroll
-          for (int h = 0; h < LINES; ++h) {
-            uint32_t at = static_cast<uint32_t>(c) * slot_bytes +
-                          line_at[i][p] + h * half;
-            asm volatile("" : "+v"(at));
-            got[c][i][p][h] =
-                __builtin_nontemporal_load((const global_u32x4*)(from + at));
-          }
-
-    asm volatile("" ::: "memory");
-    bool missing = false;
-#pragma unroll
-    for (int c = 0; c < RANKS; ++c)
-#pragma unroll
-      for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-        for (int p = 0; p < PACKS; ++p)
-#pragma unroll
-          for (int h = 0; h < LINES; ++h)
-            // & not &&: no branch, so each load is waited for here and not
-            // again after the loop, behind the stores that follow it.
-            missing |= waits[i][p] & (got[c][i][p][h][1] != flags[i] ||
-                                      got[c][i][p][h][3] != flags[i]);
-
-    if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
-    if ((n & 255u) != 0) continue;
-
-    const uint64_t waited = wall_clock64() - t0;
-    const bool aborted =
-        __scoped_atomic_load_n(
-            status_ptr +
-                static_cast<int64_t>(StatusField::abort) * status_stride_field,
-            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-    if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
-        waited <= protocol_buffers.timeout_ticks)
-      continue;
-    if (!aborted) {
-      uint32_t peer = 0, seen = flags[0], want = flags[0];
-#pragma unroll
-      for (int c = 0; c < RANKS; ++c)
-#pragma unroll
-        for (int i = 0; i < ROWS; ++i)
-#pragma unroll
-          for (int p = 0; p < PACKS; ++p)
-#pragma unroll
-            for (int h = 0; h < LINES; ++h)
-              if (waits[i][p] && (got[c][i][p][h][1] != flags[i] ||
-                                  got[c][i][p][h][3] != flags[i])) {
-                peer = writer + c;
-                seen = got[c][i][p][h][1];
-                want = flags[i];
-              }
-      {
-        // THE WAIT GIVEN UP: the first to give up says where in the status
-        // region, then the wave stops.
-        uint32_t none = static_cast<uint32_t>(FaultState::none);
-        if (__scoped_atomic_compare_exchange_n(
-                &status_ptr[static_cast<int64_t>(StatusField::state) *
-                            status_stride_field],
-                &none, static_cast<uint32_t>(FaultState::writing), false,
-                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-          status_ptr[static_cast<int64_t>(StatusField::where) *
-                     status_stride_field] = static_cast<uint32_t>(Where::start);
-          status_ptr[static_cast<int64_t>(StatusField::rank) *
-                     status_stride_field] = static_cast<uint32_t>(self);
-          status_ptr[static_cast<int64_t>(StatusField::block) *
-                     status_stride_field] = blockIdx.x;
-          status_ptr[static_cast<int64_t>(StatusField::peer) *
-                     status_stride_field] = peer;
-          status_ptr[static_cast<int64_t>(StatusField::count) *
-                     status_stride_field] = seen;
-          status_ptr[static_cast<int64_t>(StatusField::want) *
-                     status_stride_field] = want;
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
-                     status_stride_field] = static_cast<uint32_t>(waited);
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
-                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
-          __scoped_atomic_store_n(
-              &status_ptr[static_cast<int64_t>(StatusField::state) *
-                          status_stride_field],
-              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
-              __MEMORY_SCOPE_SYSTEM);
-        }
-        // A checked build says what it waited for, a line a wave, and its
-        // launch finishes; a normal build stops.
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
-          printf(
-              "hip_custom_communicator give_up: where %u rank %d block %u "
-              "thread "
-              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
-              static_cast<uint32_t>(Where::start), self, blockIdx.x,
-              threadIdx.x, threadIdx.y, static_cast<uint32_t>(peer),
-              static_cast<uint32_t>(seen), static_cast<uint32_t>(want),
-              static_cast<unsigned long long>(waited));
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
-        __builtin_trap();
-      }
-    }
-    __builtin_amdgcn_endpgm();
-  }
 }
 
 // The phase's wait: every peer's post of the phase before (its tail from
@@ -521,8 +324,8 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
 
   // Polled until every line the tile has carries its row's step.
   u32x4 got[kRanks][kRows][kPacks][kLines];
-  flagged_load(got, from, slot_bytes, line_at, half, waits, flags,
-               protocol_buffers, writer, self);
+  common::flagged_load(got, from, slot_bytes, line_at, half, waits, flags,
+                       protocol_buffers, writer, self);
   // The data, out of the lines' halves: into every rank's copies (one row of
   // threads), or this row's (several, exchanged next).
   DTYPE copies[WORLD][kRows][kPacks][kPackElems];
@@ -548,7 +351,8 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
           // decoded the wrong word.
           __builtin_memcpy(line, &got[c][i][p][0], sizeof(line));
           const uint32_t unit[2] = {line[0], line[2]};
-          decode<DTYPE, QUANTIZE_INT4, kPackElems>(unit, into[c][i][p]);
+          common::decode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(unit,
+                                                                into[c][i][p]);
         } else {
           uint32_t words[2 * kLines];
 #pragma unroll
@@ -556,10 +360,11 @@ DINLINE void ll(DTYPE* shared_stage, int64_t stage_first, int size_m,
             words[2 * h] = got[c][i][p][h][0];
             words[2 * h + 1] = got[c][i][p][h][2];
           }
-          static_assert(
-              kUnitWords<DTYPE, QUANTIZE_INT4, kPackElems> == 2 * kLines,
-              "a unit is a line's payload, or two");
-          decode<DTYPE, QUANTIZE_INT4, kPackElems>(words, into[c][i][p]);
+          static_assert(common::kPackWords<DTYPE, QUANTIZE_INT4, kPackElems> ==
+                            2 * kLines,
+                        "a unit is a line's payload, or two");
+          common::decode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(words,
+                                                                into[c][i][p]);
         }
       }
   if constexpr (BLOCK_Y > 1) {
@@ -636,7 +441,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kUnitElems = kUnitN<DTYPE, QUANTIZE_INT4>;
   constexpr int kPacks = kUnitElems / kPackElems;
   using Unit =
-      common::LamportUnit<kUnitWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
+      common::LamportUnit<common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
   (void)size_m;
   // The range is a wave's units, an INT4 range's last one cut at its end.
   const int units =
@@ -707,7 +512,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           unaligned_load(
               reinterpret_cast<DTYPE(&)[kPackElems]>(mine[q * kPackElems]), at);
         }
-        encode<DTYPE, QUANTIZE_INT4, kUnitElems, true>(mine, got[u].words);
+        common::encode_pack<DTYPE, QUANTIZE_INT4, kUnitElems, true>(
+            mine, got[u].words);
       }
     }
   }
@@ -746,8 +552,8 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       DTYPE values[WORLD][1][1][kUnitElems];
 #pragma unroll
       for (int w = 0; w < WORLD; ++w)
-        decode<DTYPE, QUANTIZE_INT4, kUnitElems>(copies[w][u].words,
-                                                 values[w][0][0]);
+        common::decode_pack<DTYPE, QUANTIZE_INT4, kUnitElems>(
+            copies[w][u].words, values[w][0][0]);
       DTYPE rounded[1][1][kUnitElems];
       reduce<DTYPE, WORLD>(values, rounded);
       const int col = lane + u * kWaveSize;
@@ -851,9 +657,9 @@ DINLINE void simple_push(DTYPE* shared_stage, int64_t stage_first, int size_m,
                       static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
         load(unit, inbox + at);
-        decode<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
+        common::decode_pack<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
       }
     }
     DTYPE sum[1][kPacks][kPackElems];
@@ -948,9 +754,9 @@ DINLINE void simple_pull(DTYPE* shared_stage, int64_t stage_first, int size_m,
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
         load(unit, from + at);
-        decode<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
+        common::decode_pack<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
       }
     }
     DTYPE sum[1][kPacks][kPackElems];

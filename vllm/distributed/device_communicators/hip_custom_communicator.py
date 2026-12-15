@@ -350,7 +350,7 @@ class AllReduceAddRmsNormLamportConfig:
 # it holds, several of the protocol's exchanges.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLLConfig:
-    algorithm: Literal["one_shot"]
+    algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
@@ -387,7 +387,7 @@ class AllReduceAddAttnResRmsNormLamportConfig:
 # its softmax's AttnRes blocks a step.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLLConfig:
-    algorithm: Literal["one_shot"]
+    algorithm: AllReduceAddAttnResRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
@@ -423,14 +423,15 @@ class AllReduceLamportConfig:
     blocks_per_grid: int
 
 
-# The all-reduce on LL: the one-shot, exact or INT4. A block is
+# The all-reduce on LL: the one-shot, or the two-shot (peers_per_group 1, a group
+# a peer's), exact or INT4. A block is
 # world / peers_per_group groups (rows) of threads, each group
 # peers_per_group peers', its threads moving a pass of bytes_per_thread each;
 # the grid is blocks_per_grid blocks, each taking exchanges b, b + grid, ...
 # Each knob a whole number from 1, checked by the host and by builds.py.
 @dataclass(frozen=True)
 class AllReduceLLConfig:
-    algorithm: Literal["one_shot"]
+    algorithm: AllReduceAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
@@ -1138,8 +1139,8 @@ def _decode_all_reduce_simple_pull(
 
 
 def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str:
-    """An all-reduce config on LL: its op, kernel, protocol, algorithm (the
-    one-shot), quantization and knobs, in order, each knob a whole number from
+    """An all-reduce config on LL: its op, kernel, protocol, algorithm,
+    quantization and knobs, in order, each knob a whole number from
     1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
@@ -1150,8 +1151,9 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
         return f"has keys {list(c)}, not {keys}"
     if c["op"] != _QUALIFIED + "all_reduce":
         return f"an all_reduce config, not {c['op']}'s"
+    algorithm: AllReduceAlgorithm
     match c["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case other:
             return f"LL has no algorithm {other}"
@@ -1169,6 +1171,8 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"LL's knobs are whole numbers from 1, not {knobs}"
     bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu, blocks = ints
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return f"LL's two-shot has peers_per_group 1, not {peers_per_group}"
     return AllReduceLLConfig(
         algorithm=algorithm,
         quantization=quantization,
@@ -1486,7 +1490,7 @@ def _decode_all_reduce_add_rms_norm_ll(
     c: Mapping[str, int | str],
 ) -> AllReduceAddRmsNormLLConfig | str:
     """An all_reduce_add_rms_norm config on LL: its op, kernel, protocol,
-    algorithm (the one-shot), quantization and knobs, in order, each knob a
+    algorithm, quantization and knobs, in order, each knob a
     whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
@@ -1497,8 +1501,9 @@ def _decode_all_reduce_add_rms_norm_ll(
         return f"has keys {list(c)}, not {keys}"
     if c["op"] != _QUALIFIED + "all_reduce_add_rms_norm":
         return f"an all_reduce_add_rms_norm config, not {c['op']}'s"
+    algorithm: AllReduceAddRmsNormAlgorithm
     match c["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case other:
             return f"LL has no algorithm {other}"
@@ -1527,6 +1532,8 @@ def _decode_all_reduce_add_rms_norm_ll(
         waves_per_eu,
         blocks,
     ) = ints
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return f"LL's two-shot has peers_per_group 1, not {peers_per_group}"
     return AllReduceAddRmsNormLLConfig(
         algorithm=algorithm,
         quantization=quantization,
@@ -1604,7 +1611,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     c: Mapping[str, int | str],
 ) -> AllReduceAddAttnResRmsNormLLConfig | str:
     """An all_reduce_add_attn_res_rms_norm config on LL: its op, kernel,
-    protocol, algorithm (the one-shot), quantization and knobs, in order, each
+    protocol, algorithm, quantization and knobs, in order, each
     knob a whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
@@ -1615,8 +1622,9 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         return f"has keys {list(c)}, not {keys}"
     if c["op"] != _QUALIFIED + "all_reduce_add_attn_res_rms_norm":
         return f"an all_reduce_add_attn_res_rms_norm config, not {c['op']}'s"
+    algorithm: AllReduceAddAttnResRmsNormAlgorithm
     match c["algorithm"]:
-        case "one_shot" as algorithm:
+        case "one_shot" | "two_shot" as algorithm:
             pass
         case other:
             return f"LL has no algorithm {other}"
@@ -1647,6 +1655,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         waves_per_eu,
         blocks,
     ) = ints
+    if algorithm == "two_shot" and peers_per_group != 1:
+        return f"LL's two-shot has peers_per_group 1, not {peers_per_group}"
     return AllReduceAddAttnResRmsNormLLConfig(
         algorithm=algorithm,
         quantization=quantization,

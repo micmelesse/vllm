@@ -1281,6 +1281,96 @@ DINLINE void simple_pull(int size_m, int size_n,
   post<WORLD, THREADS_PER_BLOCK, 1, kWaveSize>(protocol_buffers);
 }
 
+// An LL two-shot recv_reduce_send. Group w polls this rank's inbox for peer
+// w's copy of this rank's part, in the bank of the next step; group `rank`
+// reads this rank's own from the input, encoded as a sent one. The groups meet
+// through shared memory; each sums every copy in float, in rank order, rounded
+// once, and sends the sum to its peer in the step after. Group `rank` keeps
+// it, in `own` (the recv after stores it with the peers' sums).
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
+          int BLOCK_X, int PACK_BYTES>
+DINLINE void ll(
+    const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
+    int size_m, int size_n, LlBuffers& protocol_buffers, uint32_t& last_step,
+    const common::Part& part,
+    common::LlPacks<common::kLlPacks<QUANTIZE_INT4, DTYPE, ELEMS_PER_GROUP,
+                                     BLOCK_X, PACK_BYTES>>& own) {
+  static_assert(BLOCK_X % kWaveSize == 0, "a group is whole waves");
+  constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
+  constexpr int kPacks = common::kLlPacks<QUANTIZE_INT4, DTYPE, ELEMS_PER_GROUP,
+                                          BLOCK_X, PACK_BYTES>;
+  (void)size_m;
+  // THE STEP'S PARTS (common.cuh, PART): part w is peer w's, `packs` long, the
+  // last cut at the step's end.
+  const int packs = part.elems_per_part / kPackElems;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  common::ll_read_step<BLOCK_X>(protocol_buffers, last_step);
+  const uint32_t step = common::ll_next_step(last_step);
+
+  common::LlPacks<kPacks> got;
+  common::ll_receive<BLOCK_X>(got, protocol_buffers, peer, step, peer != self,
+                              packs);
+  if (peer == self) {
+    DTYPE mine[kPacks][kPackElems];
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int n = self * packs + lane + p * BLOCK_X;
+      const int pack = min(n, part.count / kPackElems - 1);
+      const int64_t e = int64_t{part.offset} + int64_t{pack} * kPackElems;
+      const DTYPE* at = input_ptr + e * input_stride_n;
+      if (input_stride_m != int64_t{size_n} * input_stride_n) {
+        const int64_t row = e / size_n;
+        at = input_ptr + row * input_stride_m +
+             (e - row * size_n) * input_stride_n;
+      }
+      load(mine[p], at);
+    }
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+      common::encode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(mine[p],
+                                                            got.packs[p]);
+  }
+
+  // Every copy in every group: through shared memory, a place a peer, thread
+  // and pack.
+  DTYPE values[WORLD][1][kPacks][kPackElems];
+  {
+    __shared__ common::LlPacks<kPacks> shared_met[WORLD][BLOCK_X];
+    shared_met[peer][lane] = got;
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < WORLD; ++w) {
+      const common::LlPacks<kPacks> copy = shared_met[w][lane];
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p)
+        common::decode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(copy.packs[p],
+                                                              values[w][0][p]);
+    }
+    // Read before any group writes the next range's.
+    __syncthreads();
+  }
+  last_step = step;
+
+  // Summed in float, in rank order, and encoded (rounded once), so every rank
+  // holds the same bits.
+  std::conditional_t<QUANTIZE_INT4, float, DTYPE> sum[1][kPacks][kPackElems];
+  reduce<DTYPE, WORLD>(values, sum);
+  common::LlPacks<kPacks> unit;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p)
+    common::encode_pack<DTYPE, QUANTIZE_INT4, kPackElems>(sum[0][p],
+                                                          unit.packs[p]);
+  if (peer == self) {
+    own = unit;
+    return;
+  }
+  common::ll_send<BLOCK_X>(unit, protocol_buffers, peer,
+                           common::ll_next_step(step), packs);
+}
+
 // A Lamport two-shot recv_reduce_send. A wave a peer: wave w polls this rank's
 // inbox for peer w's copy of this rank's part, at the block's own row, in the
 // bank of the range's step (the next after the one the block's last range

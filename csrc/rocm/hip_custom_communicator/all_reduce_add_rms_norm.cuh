@@ -871,7 +871,12 @@ ErrorCode all_reduce_add_rms_norm_ll(
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
 
-  if (algorithm_name != "one_shot")
+  kernels::all_reduce_add_rms_norm::Algorithm algorithm;
+  if (algorithm_name == "one_shot")
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::one_shot;
+  else if (algorithm_name == "two_shot" && peers_per_group == 1)
+    algorithm = kernels::all_reduce_add_rms_norm::Algorithm::two_shot;
+  else
     return common::error_code(Error::no_such_kernel);
   const void* input_ptr = input.data_ptr();
   const int64_t input_stride_m = input.stride(0),
@@ -990,14 +995,18 @@ ErrorCode all_reduce_add_rms_norm_ll(
   }
 
   void* kernel = nullptr;
-  const bool chunked = n > kernels::primitives::common::elems_per_span(
-                               static_cast<int>(elems_per_group),
-                               static_cast<int>(threads_per_block),
-                               static_cast<int>(kPackBytes / e));
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              kernels::primitives::common::ll_elems_per_op(
+                  algorithm ==
+                      kernels::all_reduce_add_rms_norm::Algorithm::two_shot,
+                  static_cast<int>(s.world), static_cast<int>(elems_per_group)),
+              static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
 
   for (const auto& i : kAllReduceAddRmsNormLlInstances)
-    if (i.quantization == quantization && i.residual == add &&
-        i.bytes_per_thread == bytes_per_thread &&
+    if (i.algorithm == algorithm && i.quantization == quantization &&
+        i.residual == add && i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.peers_per_group == peers_per_group &&
         i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
