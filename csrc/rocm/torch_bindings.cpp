@@ -139,7 +139,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 #ifndef VLLM_SKIP_HIP_CUSTOM_COMMUNICATOR
   rocm_ops.def(
       "hip_custom_communicator_open(str group, int device, int max_rows, int "
-      "max_cols, int simple_blocks, int chunk_bytes, int input_table_slots, "
+      "max_cols, int simple_blocks, int simple_slot_bytes, int "
+      "input_table_slots, "
       "float timeout_seconds) -> (int?, int, str)",
       &hip_custom_communicator::open::open);
   rocm_ops.def(
@@ -155,14 +156,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_simple_push(int state, Tensor input, "
       "Tensor! output, str algorithm, str quantization, int bytes_per_thread, "
-      "int threads_per_block, int chunk_size, int waves_per_eu, int "
+      "int threads_per_block, int bytes_per_step, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_simple_push", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_simple_push);
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_simple_pull(int state, Tensor input, "
       "Tensor! output, str algorithm, str quantization, int bytes_per_thread, "
-      "int threads_per_block, int chunk_size, int waves_per_eu, int "
+      "int threads_per_block, int bytes_per_step, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_simple_pull", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_simple_pull);
@@ -175,7 +176,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "hip_custom_communicator_all_reduce_ll(int state, Tensor input, Tensor! "
       "output, str algorithm, str quantization, int bytes_per_thread, int "
-      "threads_per_block, int rows_per_block, int waves_per_eu, int "
+      "threads_per_block, int peers_per_group, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_ll", torch::kCUDA,
                 &hip_custom_communicator::all_reduce::all_reduce_ll);
@@ -183,7 +184,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hip_custom_communicator_all_reduce_add_rms_norm_simple_push(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
-      " int bytes_per_thread, int threads_per_block, int chunk_size,"
+      " int bytes_per_thread, int threads_per_block, int bytes_per_step,"
       " int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_push",
                 torch::kCUDA,
@@ -193,7 +194,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hip_custom_communicator_all_reduce_add_rms_norm_simple_pull(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
-      " int bytes_per_thread, int threads_per_block, int chunk_size,"
+      " int bytes_per_thread, int threads_per_block, int bytes_per_step,"
       " int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_pull",
                 torch::kCUDA,
@@ -207,7 +208,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
       " float output_eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int"
-      " attn_res_blocks_per_step, int chunk_size, int waves_per_eu,"
+      " attn_res_blocks_per_step, int bytes_per_step, int waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push",
@@ -222,7 +223,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
       " float output_eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int"
-      " attn_res_blocks_per_step, int chunk_size, int waves_per_eu,"
+      " attn_res_blocks_per_step, int bytes_per_step, int waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull",
@@ -233,7 +234,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hip_custom_communicator_all_reduce_add_rms_norm_lamport(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
-      " int bytes_per_thread, int waves_per_eu, int blocks_per_grid) -> int?");
+      " int bytes_per_thread, int bytes_per_step, int waves_per_eu, int "
+      "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_lamport",
                 torch::kCUDA,
                 &hip_custom_communicator::all_reduce_add_rms_norm::
@@ -242,8 +244,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hip_custom_communicator_all_reduce_add_rms_norm_ll(int state,"
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
-      " int bytes_per_thread, int threads_per_block, int rows_per_block,"
-      " int waves_per_eu, int blocks_per_grid) -> int?");
+      " int bytes_per_thread, int threads_per_block, int peers_per_group,"
+      " int bytes_per_step, int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_ll",
                 torch::kCUDA,
                 &hip_custom_communicator::all_reduce_add_rms_norm::
@@ -255,7 +257,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! prefix_output, Tensor! output, Tensor!? block_output,"
       " int num_blocks, float eps, float output_eps, str algorithm,"
       " str quantization, int bytes_per_thread, int attn_res_blocks_per_step,"
-      " int waves_per_eu, int blocks_per_grid) -> int?");
+      " int bytes_per_step, int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport",
       torch::kCUDA,
@@ -268,7 +270,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! prefix_output, Tensor! output, Tensor!? block_output,"
       " int num_blocks, float eps, float output_eps, str algorithm,"
       " str quantization, int bytes_per_thread, int threads_per_block,"
-      " int rows_per_block, int attn_res_blocks_per_step, int waves_per_eu,"
+      " int peers_per_group, int attn_res_blocks_per_step, int bytes_per_step, "
+      "int "
+      "waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_attn_res_rms_norm_ll",
                 torch::kCUDA,

@@ -9,6 +9,13 @@
 #include <cstdint>
 #include <type_traits>
 
+// THE WAIT TIMER, a measurement build only (0 everywhere else): each Simple
+// wait's spin timed (wall clock ticks, 100 MHz) into the launch's buffers, and
+// the kernel prints a few blocks' totals at its end.
+#ifndef HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  #define HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER 0
+#endif
+
 namespace hip_custom_communicator::kernels::primitives::types {
 
 template <typename DTYPE, int VEC_SIZE>
@@ -93,13 +100,14 @@ typedef const __attribute__((address_space(4)))
 ZeroCopyInputPtr* ZeroCopyInputsTable;
 typedef const __attribute__((address_space(4))) CountersPtr* CountersTable;
 
-// REGIONS, a Simple inbox's layout, fixed at open: [block][bank][slot][chunk],
-// a chunk chunk_size bytes, the most a block moves to one peer in one phase.
+// REGIONS, a Simple inbox's layout, fixed at open: [block][bank][slot], a
+// slot the most a block's step moves to one peer (the table's widest,
+// inbox_bytes_per_peer, common.cuh).
 // Block b writes and reads only its own regions, b's in each bank, so its
 // counters and banks (COUNTERS, a primitive's wait) order every access to them,
 // whatever the grid and rows of the launches before and after; a launch lays
-// only its rows out within a region (a chunk a slot, rows of row_elems; an INT4
-// payload's values for every slot, then their scales).
+// only its rows out within a region (a step's passes a slot, a pass a row; an
+// INT4 payload's values for every slot, then their scales).
 
 // A LAUNCH'S PROTOCOL BUFFERS: the memory its protocol works in, a struct a
 // protocol, each holding every buffer its leaves read and no other; no
@@ -192,6 +200,10 @@ struct SimplePushBuffers {
   } status;
   uint64_t timeout_ticks;
   uint32_t step;
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  // recv_reduce_send's waits, then recv_copy's.
+  uint64_t waited_reduce = 0, waited_copy = 0;
+#endif
 };
 
 // simple_pull's: as simple_push's, of its own inbox and counters: a sender
@@ -223,6 +235,10 @@ struct SimplePullBuffers {
   } status;
   uint64_t timeout_ticks;
   uint32_t step;
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  // recv_reduce_send's waits, then recv_copy's.
+  uint64_t waited_reduce = 0, waited_copy = 0;
+#endif
 };
 
 // A ZERO_COPY LAUNCH'S INPUTS, a choice of the launch and not of its

@@ -75,7 +75,8 @@ enum class Error : int {
   peers_not_opened = 41,
   no_such_protocol = 42,
   graph_unknown = 43,
-  block_rows_do_not_divide_world = 44,
+  peers_per_group_do_not_divide_world = 44,
+  row_past_step = 45,
 };
 
 // The all-reduce with AttnRes and RMSNorm's instances, a struct a protocol:
@@ -89,7 +90,7 @@ struct AllReduceAddAttnResRmsNormSimplePushInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu;
+      waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked, tail, zero_copy;
@@ -103,7 +104,7 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu;
+      waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked, tail, zero_copy;
@@ -114,7 +115,7 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
 struct AllReduceAddAttnResRmsNormLamportInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu;
+  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked;
@@ -124,8 +125,8 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
 // The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddAttnResRmsNormLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block,
-      attn_res_blocks_per_step, waves_per_eu;
+  int bytes_per_thread, threads_per_block, peers_per_group,
+      attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked;
@@ -140,7 +141,7 @@ struct AllReduceAddAttnResRmsNormLlInstance {
 struct AllReduceAddRmsNormSimplePushInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, tail, residual, zero_copy;
@@ -152,7 +153,7 @@ struct AllReduceAddRmsNormSimplePushInstance {
 struct AllReduceAddRmsNormSimplePullInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, tail, residual, zero_copy;
@@ -163,7 +164,7 @@ struct AllReduceAddRmsNormSimplePullInstance {
 struct AllReduceAddRmsNormLamportInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, waves_per_eu;
+  int bytes_per_thread, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, residual;
@@ -173,7 +174,8 @@ struct AllReduceAddRmsNormLamportInstance {
 // The all-reduce with RMSNorm on LL: its one-shot, exact.
 struct AllReduceAddRmsNormLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu,
+      bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, residual;
@@ -209,7 +211,7 @@ struct AllReduceSimplePullInstance {
 // The all-reduce on LL: the one-shot.
 struct AllReduceLlInstance {
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu;
+  int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
   void* kernel;
@@ -362,11 +364,11 @@ struct LamportMemory {
 };
 
 // simple_push's: its inbox (REGIONS, kernels/primitives/types.cuh: a block's
-// own region for `blocks` blocks, chunk_bytes a writer in each bank;
+// own region for `blocks` blocks, slot_bytes a writer in each bank;
 // inbox_bytes) then its counters (COUNTERS: [tail, head][block][peer];
 // counters_bytes), in one buffer.
 struct SimplePushMemory {
-  int64_t blocks = 0, chunk_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
+  int64_t blocks = 0, slot_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
   char* buffer = nullptr;
   // Every rank's inbox and every rank's counters, on the device.
   char* const* inbox_ptr_array = nullptr;
@@ -376,7 +378,7 @@ struct SimplePushMemory {
 
 // simple_pull's: simple_push's layout, its own buffer.
 struct SimplePullMemory {
-  int64_t blocks = 0, chunk_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
+  int64_t blocks = 0, slot_bytes = 0, inbox_bytes = 0, counters_bytes = 0;
   char* buffer = nullptr;
   char* const* inbox_ptr_array = nullptr;
   uint32_t* const* counters_ptr_array = nullptr;

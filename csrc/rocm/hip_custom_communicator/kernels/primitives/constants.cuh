@@ -64,6 +64,11 @@ constexpr uint32_t kInt4ZeroWord = 0x88888888u;
 
 constexpr int kInt4GroupPacks = kInt4Group / (2 * kInt4WordBytes);
 
+// The unit a Simple range is cut in: a pack (exact) or a group (INT4).
+template <typename DTYPE, bool QUANTIZE_INT4>
+inline constexpr int kSimpleUnitN =
+    QUANTIZE_INT4 ? kInt4Group : kPackBytes / static_cast<int>(sizeof(DTYPE));
+
 // Whether an INT4 two-shot sums a tile in one lane group's registers, every
 // rank's part of it in each thread, quantized once and sent to every rank
 // (true), or a lane group a rank, reduced across them (false). Measured on

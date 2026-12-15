@@ -23,7 +23,8 @@ using namespace constants;
 // row of threads_per_block threads, a tile threads_per_block by
 // bytes_per_thread of a row; the softmax takes attn_res_blocks_per_step AttnRes
 // blocks a step; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a phase carries chunk_size bytes to a peer (REGIONS).
+// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
+// holds one a bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     int64_t state, torch::Tensor& input,
     const std::optional<torch::Tensor>& prefix, torch::Tensor& blocks,
@@ -34,7 +35,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t attn_res_blocks_per_step,
-    int64_t chunk_size, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -120,7 +121,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        chunk_size, waves_per_eu, blocks_per_grid})
+        bytes_per_step, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -191,7 +192,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -234,12 +235,16 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
-      n > tile_n || simple_two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
+  // A wide row's logits (the op's): the launch's dynamic shared memory.
+  const int logits_bytes =
+      chunked || simple_two_shot
+          ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
-
-  const bool chunked = n > tile_n;
 
   const bool tail = quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
@@ -268,22 +273,53 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.chunked == chunked && i.tail == tail && i.zero_copy == zero_copy)
+        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.chunked == chunked && i.tail == tail &&
+        i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
+  const int64_t elems_per_row = kernels::primitives::common::elems_per_pass(
+      simple_two_shot, s.world, block_x, bytes_per_thread, e);
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
   if (block_x > attributes.maxThreadsPerBlock)
     return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it. The inbox's rows are a whole
+  // step's parts' passes (PART), its bytes what they take a peer.
+  if (kernels::primitives::common::rows_per_step(
+          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_step);
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(
+          0, static_cast<int>(bytes_per_step / e),
+          static_cast<int>(quantization == Quantization::int4 ? kInt4Group
+                                                              : kPackBytes / e),
+          algorithm ==
+                  kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+              ? s.world
+              : 1,
+          static_cast<int>(elems_per_row))
+          .passes_per_part;
+  const std::optional<SimplePushBuffers> buffers =
+      common::layout_simple_push_buffers(s, grid_x, elems_per_row, e,
+                                         quantization == Quantization::int4,
+                                         passes_per_part);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
+  // The launch's dynamic shared memory: a wide row's logits.
+  const int shared_memory_bytes = logits_bytes;
+
   if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
       s.device.lds_bytes)
     return common::error_code(Error::lds_too_large);
-  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
-    return common::error_code(Error::scratch_too_large);
 
   int blocks_a_cu = 0;
   if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -293,26 +329,6 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return common::error_code(Error::grid_not_resident);
 
-  // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
-  // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
-  // The message a block sends a round, in elements: the one-shot's tile
-  // row, the two-shot's share (exact, the tile; INT4, a group a lane).
-  const int64_t elems = pack / e;
-  // A row of the inbox is what the kernel moves a trip: the one-shot's tile
-  // row; the two-shot's piece of a part (exact, a rank's share of the tile;
-  // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t share_n = (tile_n + s.world - 1) / s.world;
-  const int64_t row_elems =
-      !simple_two_shot
-          ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-      : quantization == Quantization::int4
-          ? block_x / s.world * kInt4Group
-          : (share_n + elems - 1) / elems * elems;
-  const std::optional<SimplePushBuffers> buffers =
-      common::layout_simple_push_buffers(s, grid_x, row_elems, e,
-                                         quantization == Quantization::int4,
-                                         chunk_size);
-  if (!buffers) return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
@@ -360,7 +376,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
 // row of threads_per_block threads, a tile threads_per_block by
 // bytes_per_thread of a row; the softmax takes attn_res_blocks_per_step AttnRes
 // blocks a step; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a phase carries chunk_size bytes to a peer (REGIONS).
+// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
+// holds one a bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     int64_t state, torch::Tensor& input,
     const std::optional<torch::Tensor>& prefix, torch::Tensor& blocks,
@@ -371,7 +388,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t attn_res_blocks_per_step,
-    int64_t chunk_size, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -457,7 +474,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        chunk_size, waves_per_eu, blocks_per_grid})
+        bytes_per_step, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -528,7 +545,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -571,12 +588,16 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
-      n > tile_n || simple_two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads_per_block),
+              static_cast<int>(kPackBytes / e));
+  // A wide row's logits (the op's): the launch's dynamic shared memory.
+  const int logits_bytes =
+      chunked || simple_two_shot
+          ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
-
-  const bool chunked = n > tile_n;
 
   const bool tail = quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
@@ -605,22 +626,53 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.chunked == chunked && i.tail == tail && i.zero_copy == zero_copy)
+        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.chunked == chunked && i.tail == tail &&
+        i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
+  // A row of the inbox is a pass (kernels/primitives/common.cuh, THE
+  // SPLIT): the two-shot's a lane group's, the one-shot's the block's.
+  const int64_t elems_per_row = kernels::primitives::common::elems_per_pass(
+      simple_two_shot, s.world, block_x, bytes_per_thread, e);
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
   if (block_x > attributes.maxThreadsPerBlock)
     return common::error_code(Error::block_too_large);
+  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
+    return common::error_code(Error::scratch_too_large);
+
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it. The inbox's rows are a whole
+  // step's parts' passes (PART), its bytes what they take a peer.
+  if (kernels::primitives::common::rows_per_step(
+          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_step);
+  const int64_t passes_per_part =
+      kernels::primitives::common::part(
+          0, static_cast<int>(bytes_per_step / e),
+          static_cast<int>(quantization == Quantization::int4 ? kInt4Group
+                                                              : kPackBytes / e),
+          algorithm ==
+                  kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot
+              ? s.world
+              : 1,
+          static_cast<int>(elems_per_row))
+          .passes_per_part;
+  const std::optional<SimplePullBuffers> buffers =
+      common::layout_simple_pull_buffers(s, grid_x, elems_per_row, e,
+                                         quantization == Quantization::int4,
+                                         passes_per_part);
+  if (!buffers) return common::error_code(Error::inbox_too_small);
+  // The launch's dynamic shared memory: a wide row's logits.
+  const int shared_memory_bytes = logits_bytes;
+
   if (static_cast<int64_t>(attributes.sharedSizeBytes) + shared_memory_bytes >
       s.device.lds_bytes)
     return common::error_code(Error::lds_too_large);
-  if (static_cast<int64_t>(attributes.localSizeBytes) > s.device.scratch_a_lane)
-    return common::error_code(Error::scratch_too_large);
 
   int blocks_a_cu = 0;
   if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -630,26 +682,6 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   if (grid_x > blocks_a_cu * s.device.compute_units)
     return common::error_code(Error::grid_not_resident);
 
-  // The Simple protocols' inbox: a slot a pair of ranks, a row a block, each
-  // the tile's span (the one-shot's) or a tile of a share (the two-shot's).
-  // The message a block sends a round, in elements: the one-shot's tile
-  // row, the two-shot's share (exact, the tile; INT4, a group a lane).
-  const int64_t elems = pack / e;
-  // A row of the inbox is what the kernel moves a trip: the one-shot's tile
-  // row; the two-shot's piece of a part (exact, a rank's share of the tile;
-  // INT4, a group a lane). A step is as many pieces as a chunk has rows.
-  const int64_t share_n = (tile_n + s.world - 1) / s.world;
-  const int64_t row_elems =
-      !simple_two_shot
-          ? (tile_n + elems * block_x - 1) / (elems * block_x) * elems * block_x
-      : quantization == Quantization::int4
-          ? block_x / s.world * kInt4Group
-          : (share_n + elems - 1) / elems * elems;
-  const std::optional<SimplePullBuffers> buffers =
-      common::layout_simple_pull_buffers(s, grid_x, row_elems, e,
-                                         quantization == Quantization::int4,
-                                         chunk_size);
-  if (!buffers) return common::error_code(Error::inbox_too_small);
   // The slot is the launch's from here: every rank records every zero-copy
   // launch it captures, in order (ZeroCopyInputTables).
   if (zero_copy) {
@@ -707,8 +739,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t attn_res_blocks_per_step, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t attn_res_blocks_per_step, int64_t bytes_per_step,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -793,7 +825,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         return common::error_code(Error::inputs_overlap_outputs);
     }
   for (const int64_t v : {bytes_per_thread, attn_res_blocks_per_step,
-                          waves_per_eu, blocks_per_grid})
+                          bytes_per_step, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -861,7 +893,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -909,12 +941,15 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const bool two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  const int shared_memory_bytes =
-      n > tile_n || two_shot
-          ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
-          : 0;
-
-  const bool chunked = n > tile_n;
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked =
+      n > kernels::primitives::common::elems_per_span(
+              static_cast<int>(tile_n), static_cast<int>(threads),
+              static_cast<int>(kPackBytes / e));
+  // A wide row's logits (the op's): the launch's dynamic shared memory.
+  const int logits_bytes =
+      chunked || two_shot ? static_cast<int>((num_blocks + 1) * sizeof(float))
+                          : 0;
 
   void* kernel = nullptr;
 
@@ -922,11 +957,19 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.chunked == chunked)
+        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.chunked == chunked)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it.
+  if (kernels::primitives::common::rows_per_step(
+          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_step);
+  // The launch's dynamic shared memory: a wide row's logits.
+  const int shared_memory_bytes = logits_bytes;
 
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
@@ -991,8 +1034,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
 }
 
 // The op on LL: its one-shot, quantization (exact: the fused one-shot is) and
-// knobs, as the all-reduce's: a block rows_per_block rows of threads that
-// share the peers, a tile a row's threads by bytes_per_thread; the AttnRes
+// knobs, as the all-reduce's: a block groups of threads, peers_per_group
+// peers each, a group's pass its threads by bytes_per_thread; the AttnRes
 // blocks a softmax step; the grid blocks_per_grid blocks, a band of whole rows
 // each, every block resident.
 ErrorCode all_reduce_add_attn_res_rms_norm_ll(
@@ -1004,9 +1047,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t rows_per_block,
-    int64_t attn_res_blocks_per_step, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t peers_per_group,
+    int64_t attn_res_blocks_per_step, int64_t bytes_per_step,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -1090,9 +1133,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
       if (meets(at, a.width, bt) || meets(bt, b.width, at))
         return common::error_code(Error::inputs_overlap_outputs);
     }
-  for (const int64_t v :
-       {bytes_per_thread, threads_per_block, rows_per_block,
-        attn_res_blocks_per_step, waves_per_eu, blocks_per_grid})
+  for (const int64_t v : {bytes_per_thread, threads_per_block, peers_per_group,
+                          attn_res_blocks_per_step, bytes_per_step,
+                          waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -1155,31 +1198,33 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_m = 1, tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_step;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
   if (tile_k < 1) return common::error_code(Error::field_not_positive);
-  // The block: rows of threads that share the peers evenly, each row whole
-  // waves; the tile, a row's threads by bytes_per_thread (tile_n elements);
-  // the grid, blocks_per_grid blocks, a band of rows each.
-  if (rows_per_block < 1 || s.world % rows_per_block != 0)
-    return common::error_code(Error::block_rows_do_not_divide_world);
-  if (threads_per_block < 1 || threads_per_block % rows_per_block != 0 ||
-      threads_per_block / rows_per_block % s.device.wave_size != 0 ||
+  // The block: groups of threads, each world / groups_per_block peers'
+  // (peers_per_group), each group whole waves; a group's pass, its threads by
+  // bytes_per_thread (elems_per_group); the grid, blocks_per_grid blocks, a
+  // band of rows each.
+  if (peers_per_group < 1 || s.world % peers_per_group != 0)
+    return common::error_code(Error::peers_per_group_do_not_divide_world);
+  const int64_t groups_per_block = s.world / peers_per_group;
+  if (threads_per_block < 1 || threads_per_block % groups_per_block != 0 ||
+      threads_per_block / groups_per_block % s.device.wave_size != 0 ||
       bytes_per_thread < 1 || blocks_per_grid < 1)
     return common::error_code(Error::not_built);
-  const int64_t row_threads = threads_per_block / rows_per_block;
-  if (row_threads * bytes_per_thread % e != 0)
+  const int64_t threads_per_group = threads_per_block / groups_per_block;
+  if (threads_per_group * bytes_per_thread % e != 0)
     return common::error_code(Error::not_built);
-  const int64_t tile_n = row_threads * bytes_per_thread / e;
+  const int64_t elems_per_group = threads_per_group * bytes_per_thread / e;
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.max_blocks)
     return common::error_code(Error::launch_out_of_range);
   const int64_t threads = threads_per_block;
   const dim3 grid(static_cast<unsigned>(grid_x));
-  const dim3 block(static_cast<unsigned>(row_threads),
-                   static_cast<unsigned>(rows_per_block));
+  const dim3 block(static_cast<unsigned>(threads_per_group),
+                   static_cast<unsigned>(groups_per_block));
   if (n * e % pack != 0) return common::error_code(Error::row_not_packs);
 
   if (input_stride_n != 1 || blocks_stride_n != 1 ||
@@ -1202,11 +1247,14 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   if (block_output_ptr != nullptr && block_output_stride_m * e % pack != 0)
     return common::error_code(Error::row_stride_not_packs);
 
-  const int shared_memory_bytes =
-      n > tile_n ? static_cast<int>(tile_m * (num_blocks + 1) * sizeof(float))
-                 : 0;
-
-  const bool chunked = n > tile_n;
+  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  const bool chunked = n > kernels::primitives::common::elems_per_span(
+                               static_cast<int>(elems_per_group),
+                               static_cast<int>(threads_per_block),
+                               static_cast<int>(kPackBytes / e));
+  // A wide row's logits (the op's): the launch's dynamic shared memory.
+  const int logits_bytes =
+      chunked ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
 
   void* kernel = nullptr;
 
@@ -1214,13 +1262,21 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     if (i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.rows_per_block == rows_per_block &&
+        i.peers_per_group == peers_per_group &&
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.world == s.world &&
-        i.wave_size == s.device.wave_size && i.dtype == dtype &&
-        i.chunked == chunked)
+        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.world == s.world && i.wave_size == s.device.wave_size &&
+        i.dtype == dtype && i.chunked == chunked)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
+
+  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
+  // static shared memory; a row fits it.
+  if (kernels::primitives::common::rows_per_step(
+          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+    return common::error_code(Error::row_past_step);
+  // The launch's dynamic shared memory: a wide row's logits.
+  const int shared_memory_bytes = logits_bytes;
 
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
@@ -1244,8 +1300,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   // LL's buffers, as the all-reduce's: fixed lines, a row a block in each
   // bank (the arrival signal is in the data); none when a tile's lines pass a
   // row or the grid the rows.
-  const std::optional<LlBuffers> ll =
-      common::layout_ll_buffers(s, grid_x, tile_n, e, kPackBytes, false);
+  const std::optional<LlBuffers> ll = common::layout_ll_buffers(
+      s, grid_x, elems_per_group, e, kPackBytes, false);
   if (!ll) return common::error_code(Error::inbox_too_small);
   const auto launch = [&]<typename T>() {
     const auto typed =

@@ -1,8 +1,8 @@
 #pragma once
 
-// A one-shot's last step: every peer's copy of the block's chunk in, summed,
+// A one-shot's last step: every peer's copy of the block's step in, summed,
 // written to the output. One function a protocol (recv_reduce_copy_<protocol>),
-// each all of its protocol: the wait, where the chunk's pieces are, the pieces
+// each all of its protocol: the wait, where the step's pieces are, the pieces
 // moved, the post. The public function only picks the protocol's.
 
 #include "common.cuh"
@@ -17,6 +17,324 @@ namespace hip_custom_communicator::kernels::primitives::recv_reduce_copy {
 
 using namespace types;
 using namespace constants;
+
+// THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
+// values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
+// pack (a word of 8 values, 4 bits each, and its group's scale: the group is
+// 4 lanes' packs).
+template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
+inline constexpr int kUnitWords =
+    QUANTIZE_INT4 ? 2
+    : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4 < 2
+        ? 2
+        : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4;
+
+// A unit's values from its words: INT4 scaled back from 4 bits; exact as is.
+template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
+DINLINE void decode(
+    const uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>],
+    DTYPE (&values)[PACK_ELEMS]) {
+  if constexpr (QUANTIZE_INT4) {
+    common::dequantize(unit[0], unit[1], values);
+  } else {
+    __builtin_memcpy(values, unit, sizeof(values));
+  }
+}
+
+// THE REDUCE: every writer's values, summed in float, in writer order, and
+// rounded once to T (DTYPE, or float when the sum is encoded).
+template <typename DTYPE, int WORLD, int UNITS, int PACKS, int ELEMS,
+          typename T>
+DINLINE void reduce(const DTYPE (&values)[WORLD][UNITS][PACKS][ELEMS],
+                    T (&sum)[UNITS][PACKS][ELEMS]) {
+#pragma unroll
+  for (int u = 0; u < UNITS; ++u)
+#pragma unroll
+    for (int p = 0; p < PACKS; ++p)
+#pragma unroll
+      for (int j = 0; j < ELEMS; ++j) {
+        float acc = static_cast<float>(values[0][u][p][j]);
+#pragma unroll
+        for (int w = 1; w < WORLD; ++w)
+          acc += static_cast<float>(values[w][u][p][j]);
+        sum[u][p][j] = static_cast<T>(acc);
+      }
+}
+
+// A unit's words from its values (exact: the one-shot's own copy, sent as a
+// peer's is): rounded to DTYPE, the words past it zero. Lamport's format
+// reserves the 2-byte 0xffff (the sentinel): with SENTINEL, a half that is
+// 0xffff goes as 0x7fff, both NaN.
+template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS,
+          bool SENTINEL = false, typename T>
+DINLINE void encode(
+    const T (&values)[PACK_ELEMS],
+    uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>]) {
+  static_assert(!QUANTIZE_INT4, "a one-shot's own copy is never quantized");
+  DTYPE rounded[PACK_ELEMS];
+#pragma unroll
+  for (int e = 0; e < PACK_ELEMS; ++e)
+    rounded[e] = static_cast<DTYPE>(values[e]);
+#pragma unroll
+  for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w)
+    unit[w] = 0;
+  __builtin_memcpy(unit, rounded, sizeof(rounded));
+  {
+    if constexpr (SENTINEL) {
+      static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+#pragma unroll
+      for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w) {
+        uint32_t m = 0;
+        if ((unit[w] & 0xffffu) == 0xffffu) m |= 0x8000u;
+        if ((unit[w] >> 16) == 0xffffu) m |= 0x80000000u;
+        unit[w] ^= m;
+      }
+    }
+  }
+}
+
+// THE LOAD of a unit from `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one load; INT4, its words there (TAIL: a word from `words_in` on is
+// past the row's end, and zero) and its scale from `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void load(U& unit, const void* at, const void* scale_at = nullptr,
+                  int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    const u32x4 packed = *(const global_u32x4*)(at);
+    const uint32_t scale_bits =
+        __builtin_bit_cast(uint16_t, *(const global_f16*)(scale_at));
+#pragma unroll
+    for (int word = 0; word < kInt4GroupPacks; ++word)
+      unit[word] = TAIL && word >= words_in ? kInt4ZeroWord : packed[word];
+    unit[kInt4GroupPacks] = scale_bits;
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    const Raw raw = *(const __attribute__((address_space(1))) Raw*)(at);
+    __builtin_memcpy(&unit, &raw, sizeof(U));
+  }
+}
+
+// THE STORE of a unit at `at` (an inbox row's, or a tensor's): exact, its
+// bytes, one store; INT4, its words there (TAIL: the first `words_in` alone,
+// the rest past the row's end) and its scale at `scale_at`.
+template <bool QUANTIZE_INT4 = false, bool TAIL = false, typename U>
+DINLINE void store(const U& unit, void* at, void* scale_at = nullptr,
+                   int words_in = kInt4GroupPacks) {
+  if constexpr (QUANTIZE_INT4) {
+    if (!TAIL || words_in >= kInt4GroupPacks) {
+      *(global_u32x4*)(at) = u32x4{unit[0], unit[1], unit[2], unit[3]};
+    } else {
+#pragma unroll
+      for (int word = 0; word < kInt4GroupPacks; ++word)
+        if (word < words_in)
+          *(global_u32*)(static_cast<char*>(at) + word * kInt4WordBytes) =
+              unit[word];
+    }
+    *(global_f16*)(scale_at) = __builtin_bit_cast(
+        __fp16, static_cast<uint16_t>(unit[kInt4GroupPacks]));
+  } else {
+    using Raw = raw_t<sizeof(U)>;
+    Raw raw;
+    __builtin_memcpy(&raw, &unit, sizeof(U));
+    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+  }
+}
+
+// THE POLLED LOAD, Lamport's load and its wait in one: this lane's packs at
+// `from` (pack p at lane + p * 64, those of the `packs` there are), loaded
+// again until no 2-byte half of any is the sentinel (0xffff): the data is the
+// signal. No limit and no abort, as AITER's. POLLS false (the wave of this
+// rank's own part) loads nothing.
+template <int PACKS, typename WORDS>
+DINLINE void polled_load(WORDS (&got)[PACKS], const WORDS* from, bool polls,
+                         int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (polls) {
+#pragma unroll
+      for (int p = 0; p < PACKS; ++p) {
+        const int col = lane + p * kWaveSize;
+        if (col < packs) {
+          got[p] = __builtin_nontemporal_load(from + col);
+#pragma unroll
+          for (int j = 0; j < kWords; ++j) {
+            const uint32_t w = got[p][j];
+            missing |= (w & 0xffffu) == 0xffffu;
+            missing |= (w >> 16) == 0xffffu;
+          }
+        }
+      }
+    }
+  } while (missing);
+}
+
+// THE RE-ARM, after a polled load: what it read is the sentinel again, so the
+// bank's next use waits for new data (Lamport's slot freed: no counters).
+template <int PACKS, typename WORDS>
+DINLINE void rearm(WORDS* from, bool polls, int packs, int lane) {
+  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
+  WORDS sentinel;
+#pragma unroll
+  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
+  if (polls) {
+#pragma unroll
+    for (int p = 0; p < PACKS; ++p) {
+      const int col = lane + p * kWaveSize;
+      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
+    }
+  }
+}
+
+// THE UNALIGNED LOAD, of a pack from the user's tensor: Lamport reads it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_load(U& unit, const void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  const Bytes raw = *reinterpret_cast<const Unaligned*>(at);
+  __builtin_memcpy(&unit, &raw, sizeof(U));
+}
+
+// THE UNALIGNED STORE, of a pack to the user's tensor: Lamport writes it at
+// 2-byte alignment.
+template <typename U>
+DINLINE void unaligned_store(const U& unit, void* at) {
+  using Bytes = __attribute__((__vector_size__(sizeof(U)))) uint32_t;
+  using Unaligned = Bytes __attribute__((aligned(2)));
+  Bytes raw;
+  __builtin_memcpy(&raw, &unit, sizeof(U));
+  *reinterpret_cast<Unaligned*>(at) = raw;
+}
+
+// THE FLAGGED LOAD, LL's load and its wait in one: every line this thread
+// reads, of each of its RANKS writers' slots (the next `slot_bytes` on, from
+// `from`), loaded again until each line the tile has (`waits`) carries its
+// row's step, `flags`, in both halves: the data is the signal. A wait past
+// the timeout, or an abort, is given up: the first to give up says where in
+// the status region, then the wave stops.
+template <int RANKS, int ROWS, int PACKS, int LINES, typename BUFFERS>
+DINLINE void flagged_load(u32x4 (&got)[RANKS][ROWS][PACKS][LINES],
+                          const char* from, uint32_t slot_bytes,
+                          const uint32_t (&line_at)[ROWS][PACKS], uint32_t half,
+                          const bool (&waits)[ROWS][PACKS],
+                          const uint32_t (&flags)[ROWS],
+                          const BUFFERS& protocol_buffers, int writer,
+                          int self) {
+  uint32_t* const status_ptr = protocol_buffers.status.ptr;
+  const int64_t status_stride_field = protocol_buffers.status.stride_field;
+  const uint64_t t0 = wall_clock64();
+  for (uint32_t n = 1;; ++n) {
+#pragma unroll
+    for (int c = 0; c < RANKS; ++c)
+#pragma unroll
+      for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+        for (int p = 0; p < PACKS; ++p)
+#pragma unroll
+          for (int h = 0; h < LINES; ++h) {
+            uint32_t at = static_cast<uint32_t>(c) * slot_bytes +
+                          line_at[i][p] + h * half;
+            asm volatile("" : "+v"(at));
+            got[c][i][p][h] =
+                __builtin_nontemporal_load((const global_u32x4*)(from + at));
+          }
+
+    asm volatile("" ::: "memory");
+    bool missing = false;
+#pragma unroll
+    for (int c = 0; c < RANKS; ++c)
+#pragma unroll
+      for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+        for (int p = 0; p < PACKS; ++p)
+#pragma unroll
+          for (int h = 0; h < LINES; ++h)
+            // & not &&: no branch, so each load is waited for here and not
+            // again after the loop, behind the stores that follow it.
+            missing |= waits[i][p] & (got[c][i][p][h][1] != flags[i] ||
+                                      got[c][i][p][h][3] != flags[i]);
+
+    if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
+    if ((n & 255u) != 0) continue;
+
+    const uint64_t waited = wall_clock64() - t0;
+    const bool aborted =
+        __scoped_atomic_load_n(
+            status_ptr +
+                static_cast<int64_t>(StatusField::abort) * status_stride_field,
+            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
+    if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
+        waited <= protocol_buffers.timeout_ticks)
+      continue;
+    if (!aborted) {
+      uint32_t peer = 0, seen = flags[0], want = flags[0];
+#pragma unroll
+      for (int c = 0; c < RANKS; ++c)
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+          for (int p = 0; p < PACKS; ++p)
+#pragma unroll
+            for (int h = 0; h < LINES; ++h)
+              if (waits[i][p] && (got[c][i][p][h][1] != flags[i] ||
+                                  got[c][i][p][h][3] != flags[i])) {
+                peer = writer + c;
+                seen = got[c][i][p][h][1];
+                want = flags[i];
+              }
+      {
+        // THE WAIT GIVEN UP: the first to give up says where in the status
+        // region, then the wave stops.
+        uint32_t none = static_cast<uint32_t>(FaultState::none);
+        if (__scoped_atomic_compare_exchange_n(
+                &status_ptr[static_cast<int64_t>(StatusField::state) *
+                            status_stride_field],
+                &none, static_cast<uint32_t>(FaultState::writing), false,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
+          status_ptr[static_cast<int64_t>(StatusField::where) *
+                     status_stride_field] = static_cast<uint32_t>(Where::start);
+          status_ptr[static_cast<int64_t>(StatusField::rank) *
+                     status_stride_field] = static_cast<uint32_t>(self);
+          status_ptr[static_cast<int64_t>(StatusField::block) *
+                     status_stride_field] = blockIdx.x;
+          status_ptr[static_cast<int64_t>(StatusField::peer) *
+                     status_stride_field] = peer;
+          status_ptr[static_cast<int64_t>(StatusField::count) *
+                     status_stride_field] = seen;
+          status_ptr[static_cast<int64_t>(StatusField::want) *
+                     status_stride_field] = want;
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
+                     status_stride_field] = static_cast<uint32_t>(waited);
+          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
+                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
+          __scoped_atomic_store_n(
+              &status_ptr[static_cast<int64_t>(StatusField::state) *
+                          status_stride_field],
+              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
+              __MEMORY_SCOPE_SYSTEM);
+        }
+        // A checked build says what it waited for, a line a wave, and its
+        // launch finishes; a normal build stops.
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
+          printf(
+              "hip_custom_communicator give_up: where %u rank %d block %u "
+              "thread "
+              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
+              static_cast<uint32_t>(Where::start), self, blockIdx.x,
+              threadIdx.x, threadIdx.y, static_cast<uint32_t>(peer),
+              static_cast<uint32_t>(seen), static_cast<uint32_t>(want),
+              static_cast<unsigned long long>(waited));
+        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
+        __builtin_trap();
+      }
+    }
+    __builtin_amdgcn_endpgm();
+  }
+}
+
 // The phase's wait: every peer's post of the phase before (its tail from
 // this block's peer, in this rank's counters, COUNTERS), then the step
 // advanced to it. The step is read from the wave's slot if this is the
@@ -143,7 +461,7 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
   protocol_buffers.step = next;
 }
 
-// AN INT4 PAYLOAD IN AN INBOX REGION: a chunk's rows of every slot by the
+// AN INT4 PAYLOAD IN AN INBOX REGION: a step's rows of every slot by the
 // inbox's row elements (int4_scales_offset's m and n: `scales_offset`), each
 // element 4 bits, then a scale a group. A row's group g: its words at
 // byte at / 2 + 16 g (`at`, the row's first element: its slot's and row's),
@@ -158,12 +476,11 @@ DINLINE void wait(BUFFERS& protocol_buffers) {
 // the same tile: row y reads the copies of writers y * kRanks on, then the
 // rows exchange them. The copies summed in float, in rank order, rounded once
 // and stored into the output.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_GROUP,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
                 int64_t output_stride_n, int size_m, int size_n,
                 LlBuffers& protocol_buffers, int offset, int count) {
-  static_assert(TILE_M == 1, "a connection's step is one inbox row's");
   static_assert(WORLD % BLOCK_Y == 0,
                 "rows of threads read every writer's copy, whole rows each");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -172,13 +489,12 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
 #endif
   constexpr int kRanks = WORLD / BLOCK_Y;
   constexpr int kRows = 1;
-  constexpr int kThreadsM = 1;
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = kLlPackElems<QUANTIZE_INT4, DTYPE, PACK_BYTES>;
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kTileN = (TILE_N + kUnit - 1) / kUnit * kUnit;
+  constexpr int kElemsPerGroup = (ELEMS_PER_GROUP + kUnit - 1) / kUnit * kUnit;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerGroup + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using Got = DTYPE[kRanks][kRows][kPacks][kPackElems];
   using V = vec<DTYPE, kPackElems>;
   constexpr int kLines = QUANTIZE_INT4 || sizeof(V) <= kLinePayloadBytes
@@ -193,8 +509,7 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
   (void)count;
 
   // The phase's tile.
-  const int rows = TILE_M;
-  const int cols = min(kTileN, count - 0);
+  const int cols = min(kElemsPerGroup, count);
 
   // This wave's step (STEPS), and the tile's: the next after the one the
   // block's last tile left (CONNECTION, types.cuh), of each row that exists.
@@ -215,16 +530,12 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
   const uint32_t last =
       __scoped_atomic_load_n(step_at, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   const int tid = static_cast<int>(threadIdx.x);
-  const int offs_m = static_cast<int>(blockIdx.x) * TILE_M;
-  const int clip_m = offs_m + rows;
   uint32_t flags[kRows];
 #pragma unroll
   for (int i = 0; i < kRows; ++i) {
-    const int row =
-        offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
     // Left in a vector register, as send_all's: a readfirstlane here, after
     // the sends' lane-masked stores, would wait for those stores to complete.
-    flags[i] = row < clip_m ? (last == kLastStep ? 3u : last + 1u) : last;
+    flags[i] = last == kLastStep ? 3u : last + 1u;
   }
 
   // This rank's inbox, its address scalar, at the slots of this row's writers.
@@ -262,8 +573,7 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
   for (int i = 0; i < kRows; ++i)
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
-      const int row_in =
-          offs_m + (kThreadsM == 1 ? i : tid / kThreadsN + i * kThreadsM);
+      const int row_in = static_cast<int>(blockIdx.x) + i;
       const int row =
           row_in + static_cast<int>(flags[i] % kLlBanks) * bank_rows;
       if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
@@ -273,122 +583,13 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
       const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
       line_at[i][p] = static_cast<uint32_t>(row) * half * kLineScale +
                       static_cast<uint32_t>(pack) * uint32_t{kLineBytes};
-      waits[i][p] = row_in < clip_m && n < cols / kPackElems;
+      waits[i][p] = n < cols / kPackElems;
     }
 
   // Polled until every line the tile has carries its row's step.
-  uint32_t* const status_ptr = protocol_buffers.status.ptr;
-  const int64_t status_stride_field = protocol_buffers.status.stride_field;
   u32x4 got[kRanks][kRows][kPacks][kLines];
-  const uint64_t t0 = wall_clock64();
-  for (uint32_t n = 1;; ++n) {
-#pragma unroll
-    for (int c = 0; c < kRanks; ++c)
-#pragma unroll
-      for (int i = 0; i < kRows; ++i)
-#pragma unroll
-        for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-          for (int h = 0; h < kLines; ++h) {
-            uint32_t at = static_cast<uint32_t>(c) * slot_bytes +
-                          line_at[i][p] + h * half;
-            asm volatile("" : "+v"(at));
-            got[c][i][p][h] =
-                __builtin_nontemporal_load((const global_u32x4*)(from + at));
-          }
-
-    asm volatile("" ::: "memory");
-    bool missing = false;
-#pragma unroll
-    for (int c = 0; c < kRanks; ++c)
-#pragma unroll
-      for (int i = 0; i < kRows; ++i)
-#pragma unroll
-        for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-          for (int h = 0; h < kLines; ++h)
-            // & not &&: no branch, so each load is waited for here and not
-            // again after the loop, behind the stores that follow it.
-            missing |= waits[i][p] & (got[c][i][p][h][1] != flags[i] ||
-                                      got[c][i][p][h][3] != flags[i]);
-
-    if (__builtin_amdgcn_ballot_w64(missing) == 0) break;
-    if ((n & 255u) != 0) continue;
-
-    const uint64_t waited = wall_clock64() - t0;
-    const bool aborted =
-        __scoped_atomic_load_n(
-            status_ptr +
-                static_cast<int64_t>(StatusField::abort) * status_stride_field,
-            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0;
-    if (__builtin_amdgcn_ballot_w64(aborted) == 0 &&
-        waited <= protocol_buffers.timeout_ticks)
-      continue;
-    if (!aborted) {
-      uint32_t peer = 0, seen = flags[0], want = flags[0];
-#pragma unroll
-      for (int c = 0; c < kRanks; ++c)
-#pragma unroll
-        for (int i = 0; i < kRows; ++i)
-#pragma unroll
-          for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-            for (int h = 0; h < kLines; ++h)
-              if (waits[i][p] && (got[c][i][p][h][1] != flags[i] ||
-                                  got[c][i][p][h][3] != flags[i])) {
-                peer = writer + c;
-                seen = got[c][i][p][h][1];
-                want = flags[i];
-              }
-      {
-        // THE WAIT GIVEN UP: the first to give up says where in the status
-        // region, then the wave stops.
-        uint32_t none = static_cast<uint32_t>(FaultState::none);
-        if (__scoped_atomic_compare_exchange_n(
-                &status_ptr[static_cast<int64_t>(StatusField::state) *
-                            status_stride_field],
-                &none, static_cast<uint32_t>(FaultState::writing), false,
-                __ATOMIC_RELAXED, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)) {
-          status_ptr[static_cast<int64_t>(StatusField::where) *
-                     status_stride_field] = static_cast<uint32_t>(Where::start);
-          status_ptr[static_cast<int64_t>(StatusField::rank) *
-                     status_stride_field] = static_cast<uint32_t>(self);
-          status_ptr[static_cast<int64_t>(StatusField::block) *
-                     status_stride_field] = blockIdx.x;
-          status_ptr[static_cast<int64_t>(StatusField::peer) *
-                     status_stride_field] = peer;
-          status_ptr[static_cast<int64_t>(StatusField::count) *
-                     status_stride_field] = seen;
-          status_ptr[static_cast<int64_t>(StatusField::want) *
-                     status_stride_field] = want;
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_low) *
-                     status_stride_field] = static_cast<uint32_t>(waited);
-          status_ptr[static_cast<int64_t>(StatusField::elapsed_high) *
-                     status_stride_field] = static_cast<uint32_t>(waited >> 32);
-          __scoped_atomic_store_n(
-              &status_ptr[static_cast<int64_t>(StatusField::state) *
-                          status_stride_field],
-              static_cast<uint32_t>(FaultState::written), __ATOMIC_RELEASE,
-              __MEMORY_SCOPE_SYSTEM);
-        }
-        // A checked build says what it waited for, a line a wave, and its
-        // launch finishes; a normal build stops.
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG && (threadIdx.x & 63) == 0)
-          printf(
-              "hip_custom_communicator give_up: where %u rank %d block %u "
-              "thread "
-              "(%u, %u) peer %u count %u want %u waited %llu ticks\n",
-              static_cast<uint32_t>(Where::start), self, blockIdx.x,
-              threadIdx.x, threadIdx.y, static_cast<uint32_t>(peer),
-              static_cast<uint32_t>(seen), static_cast<uint32_t>(want),
-              static_cast<unsigned long long>(waited));
-        if (HIP_CUSTOM_COMMUNICATOR_DEBUG) __builtin_amdgcn_endpgm();
-        __builtin_trap();
-      }
-    }
-    __builtin_amdgcn_endpgm();
-  }
-
+  flagged_load(got, from, slot_bytes, line_at, half, waits, flags,
+               protocol_buffers, writer, self);
   // The data, out of the lines' halves: into every rank's copies (one row of
   // threads), or this row's (several, exchanged next).
   DTYPE copies[WORLD][kRows][kPacks][kPackElems];
@@ -413,8 +614,8 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
           // Copy the payload out whole. Reading it as vector elements
           // decoded the wrong word.
           __builtin_memcpy(line, &got[c][i][p][0], sizeof(line));
-          const uint32_t encoded[2] = {line[0], line[2]};
-          common::dequantize(encoded[0], encoded[1], into[c][i][p]);
+          const uint32_t unit[2] = {line[0], line[2]};
+          decode<DTYPE, QUANTIZE_INT4, kPackElems>(unit, into[c][i][p]);
         } else {
           uint32_t words[2 * kLines];
 #pragma unroll
@@ -422,19 +623,23 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
             words[2 * h] = got[c][i][p][h][0];
             words[2 * h + 1] = got[c][i][p][h][2];
           }
-          __builtin_memcpy(into[c][i][p], words, sizeof(V));
+          static_assert(
+              kUnitWords<DTYPE, QUANTIZE_INT4, kPackElems> == 2 * kLines,
+              "a unit is a line's payload, or two");
+          decode<DTYPE, QUANTIZE_INT4, kPackElems>(words, into[c][i][p]);
         }
       }
   if constexpr (BLOCK_Y > 1) {
-    __shared__ DTYPE exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
+    __shared__ DTYPE
+        shared_exchanged[WORLD][BLOCK_X][kRows][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < kRanks; ++c)
-      __builtin_memcpy(exchanged[y * kRanks + c][tid], into[c],
+      __builtin_memcpy(shared_exchanged[y * kRanks + c][tid], into[c],
                        sizeof(into[c]));
     __syncthreads();
 #pragma unroll
     for (int c = 0; c < WORLD; ++c)
-      __builtin_memcpy(copies[c], exchanged[c][tid], sizeof(copies[c]));
+      __builtin_memcpy(copies[c], shared_exchanged[c][tid], sizeof(copies[c]));
     // Read before any row writes the next phase's.
     __syncthreads();
   }
@@ -455,25 +660,13 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
 
   // Summed in float, in rank order, rounded once, and stored.
   DTYPE sum[kRows][kPacks][kPackElems];
-#pragma unroll
-  for (int i = 0; i < kRows; ++i)
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-      for (int j = 0; j < kPackElems; ++j) {
-        float acc = static_cast<float>(copies[0][i][p][j]);
-#pragma unroll
-        for (int r = 1; r < WORLD; ++r)
-          acc += static_cast<float>(copies[r][i][p][j]);
-        sum[i][p][j] = static_cast<DTYPE>(acc);
-      }
+  reduce<DTYPE, WORLD>(copies, sum);
   // This thread's packs of the piece, written where the range lies in the
   // tensor, row-major; a pack past the range's end is not written.
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-    const int n =
-        0 / kPackElems + static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+    const int n = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
     if (n >= count / kPackElems) continue;
     const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
     DTYPE* at = output_ptr + e * output_stride_n;
@@ -482,9 +675,7 @@ DINLINE void ll(DTYPE* output_ptr, int64_t output_stride_m,
       at = output_ptr + row * output_stride_m +
            (e - row * size_n) * output_stride_n;
     }
-    Raw raw;
-    __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
-    *(__attribute__((address_space(1))) Raw*)(at) = raw;
+    store(sum[0][p], at);
   }
 }
 
@@ -514,7 +705,6 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   constexpr int kWords = 4;
   using Words =
       __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
-  using Unaligned = Words __attribute__((aligned(2)));
   (void)size_m;
   // The range is a wave's packs; a thread's pack p is the range's pack
   // lane + p * 64.
@@ -539,13 +729,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // first have it from the op, in `last_step`. The buffers are only read: a
   // leaf that wrote them had them kept in memory (3.5 us a call).
   if (last_step == kStepNotRead) {
-    __shared__ uint32_t held;
+    __shared__ uint32_t shared_held;
     if (threadIdx.x == 0 && threadIdx.y == 0)
-      held =
+      shared_held =
           protocol_buffers.steps
               .ptr[int64_t{blockIdx.x} * protocol_buffers.steps.stride_block];
     __syncthreads();
-    last_step = held;
+    last_step = shared_held;
   }
   const uint32_t last = last_step;
   // This range's step, and its row of each writer's slot: the block's row in
@@ -579,19 +769,13 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           at = input_ptr + row * input_stride_m +
                (e - row * size_n) * input_stride_n;
         }
-        Words own = *reinterpret_cast<const Unaligned*>(at);
-        // A sent pack never holds the sentinel: 0xffff goes as 0x7fff, both
-        // NaN; this rank's own copy is made the same, so every rank sums the
-        // same bits.
-#pragma unroll
-        for (int j = 0; j < kWords; ++j) {
-          const uint32_t w = own[j];
-          uint32_t m = 0;
-          if ((w & 0xffffu) == 0xffffu) m |= 0x8000u;
-          if ((w >> 16) == 0xffffu) m |= 0x80000000u;
-          own[j] = w ^ m;
-        }
-        got[p] = own;
+        // This rank's own copy, encoded as a sent pack is (no sentinel), so
+        // every rank sums the same bits.
+        DTYPE own[1][kPackElems];
+        unaligned_load(own, at);
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        encode<DTYPE, false, kPackElems, true>(own[0], unit);
+        __builtin_memcpy(&got[p], unit, sizeof(unit));
       }
     }
   }
@@ -600,81 +784,42 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   // The wave of this rank's own copy polls nothing. (The old leaves' shape,
   // three blocks each gated on the peer, as in the two-shot's
   // recv_reduce_send.)
-  bool missing;
-  do {
-    asm volatile("" ::: "memory");
-    missing = false;
-    if (peer != self) {
-      const Words* const from = reinterpret_cast<const Words*>(
-          protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int col = lane + p * kWaveSize;
-        if (col < packs) {
-          got[p] = __builtin_nontemporal_load(from + col);
-#pragma unroll
-          for (int j = 0; j < kWords; ++j) {
-            const uint32_t w = got[p][j];
-            missing |= (w & 0xffffu) == 0xffffu;
-            missing |= (w >> 16) == 0xffffu;
-          }
-        }
-      }
-    }
-  } while (missing);
-  // Re-armed: what was read is the sentinel again for the bank's next use.
-  Words sentinel;
-#pragma unroll
-  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
-  if (peer != self) {
-    Words* const from = reinterpret_cast<Words*>(
-        protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
-    }
-  }
+  Words* const from = reinterpret_cast<Words*>(
+      protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
+  polled_load(got, from, peer != self, packs, lane);
+  rearm<kPacks>(from, peer != self, packs, lane);
 
   // Every copy in the first wave: through shared memory, a place a peer,
   // thread and pack.
   Words copies[WORLD][kPacks];
   {
-    __shared__ Words met[WORLD][kWaveSize][kPacks];
+    __shared__ Words shared_met[WORLD][kWaveSize][kPacks];
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) met[peer][lane][p] = got[p];
+    for (int p = 0; p < kPacks; ++p) shared_met[peer][lane][p] = got[p];
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < WORLD; ++w)
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) copies[w][p] = met[w][lane][p];
+      for (int p = 0; p < kPacks; ++p) copies[w][p] = shared_met[w][lane][p];
     // Read before any wave writes the next range's.
     __syncthreads();
   }
 
   // Summed in float, in rank order, rounded once, and written where the
   // range lies in the tensor: by the first wave.
-  using Halves =
-      __attribute__((__vector_size__(2 * kWords * sizeof(uint16_t)))) uint16_t;
   if (peer == 0) {
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
-      Halves out;
+      // Every copy decoded, then summed in float, in rank order, rounded once.
+      DTYPE values[WORLD][1][1][kPackElems];
 #pragma unroll
-      for (int j = 0; j < 2 * kWords; ++j) {
-        float acc = 0.f;
-#pragma unroll
-        for (int w = 0; w < WORLD; ++w) {
-          const uint16_t bits = ((Halves)copies[w][p])[j];
-          DTYPE x;
-          __builtin_memcpy(&x, &bits, sizeof(x));
-          acc = w == 0 ? static_cast<float>(x) : acc + static_cast<float>(x);
-        }
-        const DTYPE rounded = static_cast<DTYPE>(acc);
-        uint16_t bits;
-        __builtin_memcpy(&bits, &rounded, sizeof(bits));
-        out[j] = bits;
+      for (int w = 0; w < WORLD; ++w) {
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        __builtin_memcpy(unit, &copies[w][p], sizeof(unit));
+        decode<DTYPE, false, kPackElems>(unit, values[w][0][0]);
       }
+      DTYPE rounded[1][1][kPackElems];
+      reduce<DTYPE, WORLD>(values, rounded);
       const int col = lane + p * kWaveSize;
       if (col < packs) {
         const int64_t e = int64_t{offset} + int64_t{col} * kPackElems;
@@ -684,7 +829,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
           to = output_ptr + row * output_stride_m +
                (e - row * size_n) * output_stride_n;
         }
-        *reinterpret_cast<Unaligned*>(to) = (Words)out;
+        unaligned_store(rounded, to);
       }
     }
   }
@@ -702,14 +847,14 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;
 // summed in float, in rank order, rounded once, and stored into the output.
 // Nothing is posted (the next phase's send_all posts).
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_push tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_push pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -718,9 +863,10 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -728,10 +874,10 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
@@ -753,17 +899,17 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
               : ((InboxTable)protocol_buffers.inbox
                      .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const uint32_t slot_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
   const uint32_t row_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -776,21 +922,13 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                       static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        const W w = *(const __attribute__((address_space(1))) W*)(inbox + at);
-        __builtin_memcpy(copies[c][0][p], &w, sizeof(V));
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        load(unit, inbox + at);
+        decode<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
       }
     }
     DTYPE sum[1][kPacks][kPackElems];
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-      for (int j = 0; j < kPackElems; ++j) {
-        float acc = static_cast<float>(copies[0][0][p][j]);
-#pragma unroll
-        for (int r = 1; r < WORLD; ++r)
-          acc += static_cast<float>(copies[r][0][p][j]);
-        sum[0][p][j] = static_cast<DTYPE>(acc);
-      }
+    reduce<DTYPE, WORLD>(copies, sum);
     // This thread's packs of the piece, written where the range lies in the
     // tensor, row-major; a pack past the piece's end is not written (a block
     // wider than the piece has threads with none: the next piece is not
@@ -800,7 +938,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       if (col >= cols / kPackElems) continue;
-      const int n = tile * kTileN / kPackElems + col;
+      const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       DTYPE* at = output_ptr + e * output_stride_n;
       if (output_stride_m != int64_t{size_n} * output_stride_n) {
@@ -808,9 +946,7 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
         at = output_ptr + row * output_stride_m +
              (e - row * size_n) * output_stride_n;
       }
-      Raw raw;
-      __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
-      *(__attribute__((address_space(1))) Raw*)(at) = raw;
+      store(sum[0][p], at);
     }
   }
 }
@@ -820,14 +956,14 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 // rank's slot, at the row of the block's k-th tile of the phase, in the step's
 // bank; summed in float, in rank order, rounded once, and stored into the
 // output. Nothing is posted (the next phase's send_all posts).
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int TILE_M, int TILE_N,
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4 && TILE_M == 1,
-                "a simple_pull tile is an exact one of one row");
+  static_assert(!QUANTIZE_INT4,
+                "a simple_pull pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -836,9 +972,10 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 #endif
   constexpr int kThreadsN = BLOCK_X;
   constexpr int kPackElems = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int kTileN = (TILE_N + kPackElems - 1) / kPackElems * kPackElems;
+  constexpr int kElemsPerBlock =
+      (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
-      (kTileN + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
+      (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
   using V = vec<DTYPE, kPackElems>;
   using W = raw_t<sizeof(V)>;
   const int self = protocol_buffers.rank;
@@ -846,10 +983,10 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
     common::report_error(__FILE__, __LINE__);
   const int tid = static_cast<int>(threadIdx.x);
-  // The range's pieces: kTileN elements each, an inbox row each.
-  const int tiles = (count + kTileN - 1) / kTileN;
+  // The step's passes: kElemsPerBlock elements each, an inbox row each.
+  const int passes = (count + kElemsPerBlock - 1) / kElemsPerBlock;
   const int per_phase = protocol_buffers.inbox.size_m;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && tiles > per_phase)
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG && passes > per_phase)
     common::report_error(__FILE__, __LINE__);
 
   wait<WORLD, BLOCK_X, BLOCK_Y, WAVE_SIZE>(protocol_buffers);
@@ -862,17 +999,17 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       int64_t{blockIdx.x} * protocol_buffers.inbox.stride_block +
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
-  const int rows_a_chunk = protocol_buffers.inbox.size_m;
+  const int rows_per_slot = protocol_buffers.inbox.size_m;
   const uint32_t slot_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
   const uint32_t row_bytes = static_cast<uint32_t>(
       protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
 
   // The phase's tiles.
-  for (int tile = 0, k = 0; tile < tiles; ++tile, ++k) {
-    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_a_chunk)
+  for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
+    if (HIP_CUSTOM_COMMUNICATOR_DEBUG && k + 1 > rows_per_slot)
       common::report_error(__FILE__, __LINE__);
-    const int cols = min(kTileN, count - tile * kTileN);
+    const int cols = min(kElemsPerBlock, count - pass * kElemsPerBlock);
     DTYPE copies[WORLD][1][kPacks][kPackElems];
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
@@ -889,21 +1026,13 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
                       static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
         asm volatile("" : "+v"(at));
-        const W w = *(const __attribute__((address_space(1))) W*)(from + at);
-        __builtin_memcpy(copies[c][0][p], &w, sizeof(V));
+        uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
+        load(unit, from + at);
+        decode<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
       }
     }
     DTYPE sum[1][kPacks][kPackElems];
-#pragma unroll
-    for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-      for (int j = 0; j < kPackElems; ++j) {
-        float acc = static_cast<float>(copies[0][0][p][j]);
-#pragma unroll
-        for (int r = 1; r < WORLD; ++r)
-          acc += static_cast<float>(copies[r][0][p][j]);
-        sum[0][p][j] = static_cast<DTYPE>(acc);
-      }
+    reduce<DTYPE, WORLD>(copies, sum);
     // This thread's packs of the piece, written where the range lies in the
     // tensor, row-major; a pack past the piece's end is not written (a block
     // wider than the piece has threads with none: the next piece is not
@@ -913,7 +1042,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
       const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
       if (col >= cols / kPackElems) continue;
-      const int n = tile * kTileN / kPackElems + col;
+      const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
       DTYPE* at = output_ptr + e * output_stride_n;
       if (output_stride_m != int64_t{size_n} * output_stride_n) {
@@ -921,9 +1050,7 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
         at = output_ptr + row * output_stride_m +
              (e - row * size_n) * output_stride_n;
       }
-      Raw raw;
-      __builtin_memcpy(&raw, sum[0][p], sizeof(raw));
-      *(__attribute__((address_space(1))) Raw*)(at) = raw;
+      store(sum[0][p], at);
     }
   }
 }

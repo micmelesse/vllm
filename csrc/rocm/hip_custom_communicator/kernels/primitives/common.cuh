@@ -159,4 +159,191 @@ DINLINE void dequantize(uint32_t word, uint32_t scale_bits, U (&output)[P]) {
   }
 }
 
+// SHARED MEMORY, the standard. Where a value lives: registers, where the
+// thread that makes it is the thread that uses it; shared memory, where it
+// changes hands between a block's threads (a layout the producer and the
+// consumer do not share, or a reduction), sized by the unit that crosses, at
+// compile time, from the kernel's template arguments; global memory, only
+// what crosses blocks or ranks (the inboxes) and the outputs, never a scratch
+// between two steps of one block. Every variable naming shared memory, a
+// __shared__ declaration or a pointer into one, is shared_<what>.
+
+// AN INT4 PAYLOAD'S SIZES: its groups, where its scales start after its
+// values, and its bytes. The host lays out an inbox by them; the leaves find
+// a row's scales by them.
+__host__ __device__ constexpr int64_t int4_groups(int64_t n) {
+  return (n + kInt4Group - 1) / kInt4Group;
+}
+__host__ __device__ constexpr int64_t int4_scales_offset(int64_t m, int64_t n) {
+  return (m * n / 2 + kInt4ScalesAlign - 1) / kInt4ScalesAlign *
+         kInt4ScalesAlign;
+}
+__host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
+  return int4_scales_offset(m, n) + m * int4_groups(n) * kInt4ScaleBytes;
+}
+
+// THE SPLIT, the chain from thread to call (hip_custom_communicator.py,
+// the configs), a level a knob, the host and the kernels by these functions
+// alone. Bytes are input bytes at every level, INT4 included:
+//   bytes_per_block = bytes_per_thread x threads_per_block   one pass
+//   passes_per_step = bytes_per_step / bytes_per_block       plain Simple:
+//   whole bytes_per_round = bytes_per_step x blocks_per_grid       a step each
+//   block two-shot: bytes_per_part = bytes_per_step / world        a rank's
+//   part
+//             bytes_per_lane_group = bytes_per_block / world a pass of a part
+//   fused:    rows_per_step = floor(bytes_per_step / bytes_per_row)
+//             rows_per_band = ceil(rows_per_call / blocks_per_grid)
+// A step: one round of the protocol over a piece of the block's data
+// (Simple: one sync round). Block b takes steps b, b + grid, ... (plain) or
+// its band's rows a step at a time (fused).
+__host__ __device__ constexpr int64_t bytes_per_block(
+    int64_t threads_per_block, int64_t bytes_per_thread) {
+  return threads_per_block * bytes_per_thread;
+}
+__host__ __device__ constexpr int64_t bytes_per_lane_group(
+    int64_t world, int64_t threads_per_block, int64_t bytes_per_thread) {
+  return bytes_per_block(threads_per_block, bytes_per_thread) / world;
+}
+
+// A PASS, in elements: what a part moves a trip, an inbox row. The
+// two-shot's: a lane group's (bytes_per_lane_group); the one-shot's: the
+// block's (bytes_per_block).
+__host__ __device__ constexpr int64_t elems_per_pass(bool two_shot,
+                                                     int64_t world,
+                                                     int64_t threads_per_block,
+                                                     int64_t bytes_per_thread,
+                                                     int64_t elem_bytes) {
+  return (two_shot
+              ? bytes_per_lane_group(world, threads_per_block, bytes_per_thread)
+              : bytes_per_block(threads_per_block, bytes_per_thread)) /
+         elem_bytes;
+}
+
+// BAND: a plain block's share of the call, ceil(elems_per_call / grid) in
+// whole units (a pack; an INT4 group), contiguous, the last cut at the
+// call's end (the fused ops' bands are whole rows instead). It is walked in
+// equal steps of whole units, as few as keep each within the config's
+// elems_per_step (the inbox's step), so every block has the same work and
+// none a short last round.
+struct Band {
+  int begin, end, elems_per_step;
+};
+__host__ __device__ constexpr Band band(int block, int grid, int elems_per_call,
+                                        int elems_per_unit,
+                                        int max_elems_per_step) {
+  const int units_per_call =
+      (elems_per_call + elems_per_unit - 1) / elems_per_unit;
+  const int units_per_band = (units_per_call + grid - 1) / grid;
+  const int max_units_per_step = max_elems_per_step / elems_per_unit;
+  const int steps_per_band =
+      (units_per_band + max_units_per_step - 1) / max_units_per_step;
+  const int units_per_step =
+      steps_per_band > 0
+          ? (units_per_band + steps_per_band - 1) / steps_per_band
+          : 1;
+  const int elems_per_band = units_per_band * elems_per_unit;
+  const int begin = block * elems_per_band < elems_per_call
+                        ? block * elems_per_band
+                        : elems_per_call;
+  const int end = begin + elems_per_band < elems_per_call
+                      ? begin + elems_per_band
+                      : elems_per_call;
+  return Band{begin, end, units_per_step * elems_per_unit};
+}
+
+// PART: a step's `count` elements from `offset`, cut in `parts` equal parts
+// of whole units (a pack; an INT4 group), the last cut at the step's end:
+// rank w's part is elems_per_part long from offset + w * elems_per_part,
+// passes_per_part passes of elems_per_pass. The two-shot's parts are the
+// world; the one-shot's one (a rank sends every peer the whole step). The
+// kernel computes it once a step and hands it to the primitives; the host
+// sizes the inbox by a whole step's.
+struct Part {
+  int offset, count, elems_per_part, passes_per_part;
+};
+__host__ __device__ constexpr Part part(int offset, int count,
+                                        int elems_per_unit, int parts,
+                                        int elems_per_pass) {
+  const int elems_per_part =
+      ((count + elems_per_unit - 1) / elems_per_unit + parts - 1) / parts *
+      elems_per_unit;
+  return Part{offset, count, elems_per_part,
+              (elems_per_part + elems_per_pass - 1) / elems_per_pass};
+}
+
+// THE INBOX: what a peer of a Simple step takes a bank, its part's passes
+// (passes_per_part rows of elems_per_row), counted at what crosses: exact,
+// its elements; INT4, its payload (values and scales, every writer's slot
+// together, as the inbox lays them out). The host lays the inbox out by it;
+// Python's simple_regions sizes the regions by it.
+__host__ __device__ constexpr int64_t inbox_bytes_per_peer(
+    int64_t world, int64_t passes_per_part, int64_t elems_per_row,
+    int64_t elem_bytes, bool quantize_int4) {
+  if (!quantize_int4) return passes_per_part * elems_per_row * elem_bytes;
+  const int64_t bytes =
+      passes_per_part *
+      (elems_per_row / 2 + int4_groups(elems_per_row) * kInt4ScaleBytes);
+  const int64_t payload =
+      (int4_payload_bytes(world * passes_per_part, elems_per_row) + world - 1) /
+      world;
+  return bytes > payload ? bytes : payload;
+}
+
+// THE OP'S SPAN, in elements: what a fused op's block holds in registers a
+// trip, whole packs a thread (as many as the block's pass needs), the
+// block's threads. A row longer than a span is CHUNKED: the op takes it a
+// span a trip.
+__host__ __device__ constexpr int elems_per_span(int elems_per_block,
+                                                 int threads_per_block,
+                                                 int elems_per_pack) {
+  return (elems_per_block + elems_per_pack * threads_per_block - 1) /
+         (elems_per_pack * threads_per_block) * elems_per_pack *
+         threads_per_block;
+}
+
+// THE STAGE: a fused op's sums on chip, one step. A fused leaf's last
+// primitive (recv, the two-shot's; recv_reduce, the one-shot's) stores a
+// step's sums into the block's stage, and the op reads its rows there. The
+// stage is a static array of bytes_per_step (a template argument of the
+// kernel), every protocol's; a step is as many whole rows of the block's
+// band as it holds (rows_per_step; the host refuses a row longer than a
+// step: row_past_step). Simple: a step is one sync round, its parts the
+// rows' (PART), the inbox's rows a whole step's passes. LL and Lamport: a
+// step is as many of their exchanges as cover its rows (their inboxes hold
+// one, the flag in the data).
+__host__ __device__ constexpr int rows_per_step(int bytes_per_step,
+                                                int bytes_per_row) {
+  return bytes_per_step / bytes_per_row;
+}
+
+// AN EXCHANGE, in elements: what LL's or Lamport's round moves. LL: a
+// group's pass, whole packs; Lamport: a wave's part (one-shot), a part a peer
+// (two-shot).
+__host__ __device__ constexpr int ll_elems_per_exchange(int threads_per_group,
+                                                        int bytes_per_thread,
+                                                        int elem_bytes) {
+  const int elems_per_pack =
+      (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
+      elem_bytes;
+  return (threads_per_group * bytes_per_thread / elem_bytes + elems_per_pack -
+          1) /
+         elems_per_pack * elems_per_pack;
+}
+__host__ __device__ constexpr int lamport_elems_per_exchange(
+    bool two_shot, int world, int bytes_per_thread, int elem_bytes) {
+  const int elems_per_part = kWaveSize * bytes_per_thread / elem_bytes;
+  return two_shot ? world * elems_per_part : elems_per_part;
+}
+
+// THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the
+// tensor (flattened, row-major) is at shared_stage[e - stage_first],
+// stage_first the step's first row's first element.
+template <typename U>
+DINLINE void stage_store(const U& unit, void* at) {
+  using Raw = raw_t<sizeof(U)>;
+  Raw raw;
+  __builtin_memcpy(&raw, &unit, sizeof(U));
+  *static_cast<Raw*>(at) = raw;
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::common

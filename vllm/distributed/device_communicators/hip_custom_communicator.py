@@ -100,8 +100,51 @@ _MODES: Mapping[Quantization, str] = {"exact": "exact", "int4": "quantized"}
 
 _DTYPE_BYTES: Mapping[str, int] = {"bf16": 2, "f16": 2, "fp16": 2, "f32": 4}
 
-# A chunk is whole INT4 scale alignments (kInt4ScalesAlign).
-_CHUNK_ALIGN = 256
+# kInt4ScalesAlign: an INT4 payload's scales start at a multiple of it, and a
+# Simple inbox's slot is whole multiples of it.
+_INT4_SCALES_ALIGN = 256
+
+# AN INT4 PAYLOAD: kInt4Group values a group, a kInt4ScaleBytes scale each
+# (kernels/primitives/constants.cuh).
+_INT4_GROUP = 32
+_INT4_SCALE_BYTES = 2
+
+# AN LL ROW: a block's in each bank, slot_bytes (open.cuh) of data a writer, in
+# lines of kLinePayloadBytes; an INT4 group takes kInt4GroupPacks lines
+# (kernels/primitives/constants.cuh).
+_LL_ROW_BYTES = 2048
+# A wave: the gfx9 wave the builds compile for (builds.py's WAVE_SIZE).
+_WAVE_SIZE = 64
+_LINE_PAYLOAD_BYTES = 8
+_INT4_GROUP_LINES = 4
+
+
+def _ll_groups_fit(
+    world: int,
+    peers_per_group: int,
+    threads_per_block: int,
+    bytes_per_thread: int,
+    int4: bool,
+) -> bool:
+    """LL's groups at `world`: peers_per_group divides the world, its
+    world / peers_per_group groups divide the block's threads into whole
+    waves, and a group's pass fits an LL row (the host's layout_ll_buffers,
+    common.h; 2-byte elements)."""
+    if world % peers_per_group:
+        return False
+    groups_per_block = world // peers_per_group
+    if threads_per_block % groups_per_block:
+        return False
+    threads_per_group = threads_per_block // groups_per_block
+    if threads_per_group % _WAVE_SIZE:
+        return False
+    elems_per_group = threads_per_group * bytes_per_thread // 2
+    lines = (
+        -(-elems_per_group // _INT4_GROUP) * _INT4_GROUP_LINES
+        if int4
+        else -(-elems_per_group * 2 // _LINE_PAYLOAD_BYTES)
+    )
+    return lines <= _LL_ROW_BYTES // _LINE_PAYLOAD_BYTES
 
 
 TORCH_COLLECTIVE_TIMEOUT_SECONDS = 600.0
@@ -151,7 +194,8 @@ class Error(IntEnum):
     peers_not_opened = 41
     no_such_protocol = 42
     graph_unknown = 43
-    block_rows_do_not_divide_world = 44
+    peers_per_group_do_not_divide_world = 44
+    row_past_step = 45
 
     no_problem_size = 100
     no_tuned_table = 101
@@ -170,21 +214,34 @@ class Error(IntEnum):
 # THE ALL-REDUCE'S CONFIGS, a type a protocol: the type is the protocol (the
 # tuned table's tag), its fields its knobs, in the table's order. Each runs on
 # its own op (all_reduce.cuh).
+#
+# THE CHAIN, thread to call (kernels/primitives/common.cuh, THE SPLIT): the
+# knobs are bytes_per_thread, threads_per_block, bytes_per_step and
+# blocks_per_grid; every other level is derived. Bytes are input bytes at
+# every level, INT4 included.
+#   bytes_per_block = bytes_per_thread x threads_per_block   one pass
+#   passes_per_step = bytes_per_step / bytes_per_block       plain Simple: whole
+#   bytes_per_round = bytes_per_step x blocks_per_grid       a step each block
+#   steps_per_block = ceil(bytes_per_call / bytes_per_round)
+#   two-shot: bytes_per_part = bytes_per_step / world        a rank's part
+#             bytes_per_lane_group = bytes_per_block / world a pass of a part
+#   fused:    rows_per_step = floor(bytes_per_step / bytes_per_row)
+#             rows_per_band = ceil(rows_per_call / blocks_per_grid)
+# Plain LL and Lamport have no bytes_per_step: their exchange is their inbox's.
 
 
 # The all-reduce on simple_push: one-shot or two-shot, exact or INT4 (the
-# two-shot). A block is one row of threads_per_block threads covering a tile
-# of bytes_per_thread each; the grid is blocks_per_grid blocks, each a region
-# of the Simple inbox and taking tiles b, b + grid, ...; a phase carries
-# chunk_size bytes to a peer, a row counted at its exact width (NCCL's
-# chunkSize), whole _CHUNK_ALIGN units.
+# two-shot). A block is one row of threads_per_block threads, a pass of
+# bytes_per_thread each; a step is bytes_per_step of input, whole passes; the
+# grid is blocks_per_grid blocks, each a region of the Simple inbox and taking
+# steps b, b + grid, ...
 @dataclass(frozen=True)
 class AllReduceSimplePushConfig:
     algorithm: AllReduceAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -197,23 +254,24 @@ class AllReduceSimplePullConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
 
 # The all-reduce with RMSNorm on simple_push: one-shot or two-shot, exact or
-# INT4 (the two-shot). A block is one row of threads_per_block threads, a tile
-# threads_per_block by bytes_per_thread of a row; the grid is blocks_per_grid
-# blocks, each a region of the Simple inbox; a phase carries chunk_size bytes
-# (all_reduce_add_rms_norm_simple_push).
+# INT4 (the two-shot). A block is one row of threads_per_block threads, a pass
+# threads_per_block by bytes_per_thread; the grid is blocks_per_grid blocks,
+# each a region of the Simple inbox and a band of whole rows; a step is
+# bytes_per_step of input, the stage, as many whole rows as it holds, one sync
+# round (all_reduce_add_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddRmsNormSimplePushConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -227,18 +285,19 @@ class AllReduceAddRmsNormSimplePullConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
 
 # The all-reduce with AttnRes and RMSNorm on simple_push: one-shot or
 # two-shot, exact or INT4 (the two-shot). A block is one row of
-# threads_per_block threads, a tile threads_per_block by bytes_per_thread of a
-# row; its softmax takes attn_res_blocks_per_step AttnRes blocks a step
+# threads_per_block threads, a pass threads_per_block by bytes_per_thread; its
+# softmax takes attn_res_blocks_per_step AttnRes blocks a step
 # (add_attn_res_rms_norm.cuh); the grid is blocks_per_grid blocks, each a
-# region of the Simple inbox; a phase carries chunk_size bytes
-# (all_reduce_add_attn_res_rms_norm_simple_push).
+# region of the Simple inbox and a band of whole rows; a step is
+# bytes_per_step of input, the stage, as many whole rows as it holds, one sync
+# round (all_reduce_add_attn_res_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormSimplePushConfig:
     algorithm: AllReduceAddAttnResRmsNormAlgorithm
@@ -246,7 +305,7 @@ class AllReduceAddAttnResRmsNormSimplePushConfig:
     bytes_per_thread: int
     threads_per_block: int
     attn_res_blocks_per_step: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -261,7 +320,7 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
     bytes_per_thread: int
     threads_per_block: int
     attn_res_blocks_per_step: int
-    chunk_size: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -270,34 +329,45 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
 # block is a wave a peer (64 by world threads), derived at launch; the knobs
 # are the all-reduce's Lamport's (bytes_per_thread 16 or 32, the compiler's
 # waves an EU, the grid's blocks, a band of whole rows each).
+# bytes_per_step is a step's bytes of input, the stage, as many whole rows as
+# it holds, several of the protocol's exchanges.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLamportConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
 
 # The all-reduce with RMSNorm on LL: the one-shot, exact. A block is
-# rows_per_block rows of threads, each a share of the peers, its
-# threads_per_block / rows_per_block threads covering a tile of
-# bytes_per_thread each; the grid is blocks_per_grid blocks, a band of whole
+# world / peers_per_group groups (rows) of threads, each group
+# peers_per_group peers', its threads moving a pass of bytes_per_thread
+# each; the grid is blocks_per_grid blocks, a band of whole
 # rows each.
+# bytes_per_step is a step's bytes of input, the stage, as many whole rows as
+# it holds, several of the protocol's exchanges.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLLConfig:
     algorithm: Literal["one_shot"]
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
+        )
 
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: RMSNorm on Lamport's
@@ -308,6 +378,7 @@ class AllReduceAddAttnResRmsNormLamportConfig:
     quantization: Quantization
     bytes_per_thread: int
     attn_res_blocks_per_step: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -320,15 +391,21 @@ class AllReduceAddAttnResRmsNormLLConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     attn_res_blocks_per_step: int
+    bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
+        )
 
 
 # The all-reduce on Lamport: 16-byte packs. A block is a wave a peer (64 by
@@ -348,25 +425,29 @@ class AllReduceLamportConfig:
 
 
 # The all-reduce on LL: the one-shot, exact or INT4. A block is
-# rows_per_block rows of threads, each a share of the peers (world / rows
-# each), its threads_per_block / rows_per_block threads covering a tile of
-# bytes_per_thread each; the grid is blocks_per_grid blocks, each taking
-# tiles b, b + grid, ... Each knob a whole number from 1, checked by the host
-# and by builds.py.
+# world / peers_per_group groups (rows) of threads, each group
+# peers_per_group peers', its threads moving a pass of bytes_per_thread each;
+# the grid is blocks_per_grid blocks, each taking exchanges b, b + grid, ...
+# Each knob a whole number from 1, checked by the host and by builds.py.
 @dataclass(frozen=True)
 class AllReduceLLConfig:
     algorithm: Literal["one_shot"]
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    rows_per_block: int
+    peers_per_group: int
     waves_per_eu: int
     blocks_per_grid: int
 
     def runs_at(self, world: int) -> bool:
-        """Its rows of threads share the peers evenly: built and launched at
-        the worlds they divide."""
-        return world % self.rows_per_block == 0
+        """Built and launched at the worlds its groups fit (_ll_groups_fit)."""
+        return _ll_groups_fit(
+            world,
+            self.peers_per_group,
+            self.threads_per_block,
+            self.bytes_per_thread,
+            self.quantization == "int4",
+        )
 
 
 AllReduceConfig = (
@@ -454,14 +535,14 @@ class TunedTable:
         made INT4 where no INT4 one of the kind is tuned. None: the table has
         no build of it."""
 
-        # A config's build: the config with its launch's knobs (its grid, a
-        # chunk) zeroed, so configs that differ only in them are one build.
+        # A config's build: the config with its launch's knobs (its grid, its
+        # step) zeroed, so configs that differ only in them are one build.
         def strip_launch(c: AllReduceConfig) -> AllReduceConfig:
             match c:
                 case AllReduceLamportConfig() | AllReduceLLConfig():
                     return replace(c, blocks_per_grid=0)
                 case AllReduceSimplePushConfig() | AllReduceSimplePullConfig():
-                    return replace(c, blocks_per_grid=0, chunk_size=0)
+                    return replace(c, blocks_per_grid=0, bytes_per_step=0)
 
         configs: list[AllReduceConfig] = []
         for c in self.configs:
@@ -551,7 +632,7 @@ class TunedTable:
                     AllReduceAddRmsNormSimplePushConfig()
                     | AllReduceAddRmsNormSimplePullConfig()
                 ):
-                    return replace(c, blocks_per_grid=0, chunk_size=0)
+                    return replace(c, blocks_per_grid=0)
 
         builds = {strip_launch(c) for c in configs}
 
@@ -636,7 +717,7 @@ class TunedTable:
                     AllReduceAddAttnResRmsNormSimplePushConfig()
                     | AllReduceAddAttnResRmsNormSimplePullConfig()
                 ):
-                    return replace(c, blocks_per_grid=0, chunk_size=0)
+                    return replace(c, blocks_per_grid=0)
 
         builds = {strip_launch(c) for c in configs}
 
@@ -960,10 +1041,10 @@ def _decode_all_reduce_simple_push(
 ) -> AllReduceSimplePushConfig | str:
     """An all-reduce config on simple_push: its op, kernel, protocol, algorithm,
     quantization and knobs, in order, each knob a whole number from 1, its
-    chunk whole {_CHUNK_ALIGN}-byte units; or what is wrong with it."""
+    step whole passes of the block; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "chunk_size", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -983,21 +1064,24 @@ def _decode_all_reduce_simple_push(
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["chunk_size"],
+        c["bytes_per_thread"], c["threads_per_block"], c["bytes_per_step"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"simple_push's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, chunk_size, waves_per_eu, blocks = ints
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
+    bytes_per_thread, threads_per_block, bytes_per_step, waves_per_eu, blocks = ints
+    if bytes_per_step % (bytes_per_thread * threads_per_block):
+        return (
+            f"bytes_per_step {bytes_per_step}: whole passes of "
+            f"{bytes_per_thread * threads_per_block} bytes (bytes_per_block)"
+        )
     return AllReduceSimplePushConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1008,10 +1092,10 @@ def _decode_all_reduce_simple_pull(
 ) -> AllReduceSimplePullConfig | str:
     """An all-reduce config on simple_pull: its op, kernel, protocol, algorithm,
     quantization and knobs, in order, each knob a whole number from 1, its
-    chunk whole {_CHUNK_ALIGN}-byte units; or what is wrong with it."""
+    step whole passes of the block; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "chunk_size", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1031,21 +1115,24 @@ def _decode_all_reduce_simple_pull(
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["chunk_size"],
+        c["bytes_per_thread"], c["threads_per_block"], c["bytes_per_step"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"simple_pull's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, chunk_size, waves_per_eu, blocks = ints
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
+    bytes_per_thread, threads_per_block, bytes_per_step, waves_per_eu, blocks = ints
+    if bytes_per_step % (bytes_per_thread * threads_per_block):
+        return (
+            f"bytes_per_step {bytes_per_step}: whole passes of "
+            f"{bytes_per_thread * threads_per_block} bytes (bytes_per_block)"
+        )
     return AllReduceSimplePullConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1057,7 +1144,7 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
     1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1076,19 +1163,19 @@ def _decode_all_reduce_ll(c: Mapping[str, int | str]) -> AllReduceLLConfig | str
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["rows_per_block"],
+        c["bytes_per_thread"], c["threads_per_block"], c["peers_per_group"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"LL's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu, blocks = ints
+    bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu, blocks = ints
     return AllReduceLLConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1147,11 +1234,10 @@ def _decode_all_reduce_add_rms_norm_simple_push(
 ) -> AllReduceAddRmsNormSimplePushConfig | str:
     """An all_reduce_add_rms_norm config on simple_push: its op, kernel,
     protocol, algorithm, quantization and knobs, in order, each knob a whole
-    number from 1, its chunk whole {_CHUNK_ALIGN}-byte units; or what is
-    wrong with it."""
+    number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "chunk_size", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1171,21 +1257,19 @@ def _decode_all_reduce_add_rms_norm_simple_push(
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["chunk_size"],
+        c["bytes_per_thread"], c["threads_per_block"], c["bytes_per_step"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"simple_push's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, chunk_size, waves_per_eu, blocks = ints
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
+    bytes_per_thread, threads_per_block, bytes_per_step, waves_per_eu, blocks = ints
     return AllReduceAddRmsNormSimplePushConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1196,11 +1280,10 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
 ) -> AllReduceAddRmsNormSimplePullConfig | str:
     """An all_reduce_add_rms_norm config on simple_pull: its op, kernel,
     protocol, algorithm, quantization and knobs, in order, each knob a whole
-    number from 1, its chunk whole {_CHUNK_ALIGN}-byte units; or what is
-    wrong with it."""
+    number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "chunk_size", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1220,21 +1303,19 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
         case other:
             return f"no quantization {other}"
     knobs = [
-        c["bytes_per_thread"], c["threads_per_block"], c["chunk_size"],
+        c["bytes_per_thread"], c["threads_per_block"], c["bytes_per_step"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"simple_pull's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, chunk_size, waves_per_eu, blocks = ints
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
+    bytes_per_thread, threads_per_block, bytes_per_step, waves_per_eu, blocks = ints
     return AllReduceAddRmsNormSimplePullConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1245,12 +1326,11 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
 ) -> AllReduceAddAttnResRmsNormSimplePushConfig | str:
     """An all_reduce_add_attn_res_rms_norm config on simple_push: its op,
     kernel, protocol, algorithm, quantization and knobs, in order, each knob a
-    whole number from 1, its chunk whole {_CHUNK_ALIGN}-byte units; or what
-    is wrong with it."""
+    whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
-        "chunk_size", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1270,7 +1350,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["attn_res_blocks_per_step"], c["chunk_size"], c["waves_per_eu"],
+        c["attn_res_blocks_per_step"], c["bytes_per_step"], c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
@@ -1278,17 +1358,15 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
         return f"simple_push's knobs are whole numbers from 1, not {knobs}"
     (
         bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        chunk_size, waves_per_eu, blocks,
+        bytes_per_step, waves_per_eu, blocks,
     ) = ints  # fmt: skip
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
     return AllReduceAddAttnResRmsNormSimplePushConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1299,12 +1377,11 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
 ) -> AllReduceAddAttnResRmsNormSimplePullConfig | str:
     """An all_reduce_add_attn_res_rms_norm config on simple_pull: its op,
     kernel, protocol, algorithm, quantization and knobs, in order, each knob a
-    whole number from 1, its chunk whole {_CHUNK_ALIGN}-byte units; or what
-    is wrong with it."""
+    whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
-        "chunk_size", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1324,7 +1401,7 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["attn_res_blocks_per_step"], c["chunk_size"], c["waves_per_eu"],
+        c["attn_res_blocks_per_step"], c["bytes_per_step"], c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
@@ -1332,17 +1409,15 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         return f"simple_pull's knobs are whole numbers from 1, not {knobs}"
     (
         bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        chunk_size, waves_per_eu, blocks,
+        bytes_per_step, waves_per_eu, blocks,
     ) = ints  # fmt: skip
-    if chunk_size % _CHUNK_ALIGN:
-        return f"chunk_size {chunk_size}: whole {_CHUNK_ALIGN}-byte units"
     return AllReduceAddAttnResRmsNormSimplePullConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
-        chunk_size=chunk_size,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1356,7 +1431,7 @@ def _decode_all_reduce_add_rms_norm_lamport(
     or 32, the others whole numbers from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1380,17 +1455,19 @@ def _decode_all_reduce_add_rms_norm_lamport(
         case other:
             return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
     knobs = [
+        c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"Lamport's knobs are whole numbers from 1, not {knobs}"
-    waves_per_eu, blocks = ints
+    bytes_per_step, waves_per_eu, blocks = ints
     return AllReduceAddRmsNormLamportConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1404,8 +1481,8 @@ def _decode_all_reduce_add_rms_norm_ll(
     whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
-        "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
+        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1425,20 +1502,29 @@ def _decode_all_reduce_add_rms_norm_ll(
     knobs = [
         c["bytes_per_thread"],
         c["threads_per_block"],
-        c["rows_per_block"],
+        c["peers_per_group"],
+        c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"LL's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_thread, threads_per_block, rows_per_block, waves_per_eu, blocks = ints
+    (
+        bytes_per_thread,
+        threads_per_block,
+        peers_per_group,
+        bytes_per_step,
+        waves_per_eu,
+        blocks,
+    ) = ints
     return AllReduceAddRmsNormLLConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1453,8 +1539,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
     wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "attn_res_blocks_per_step", "waves_per_eu",
-        "blocks_per_grid",
+        "bytes_per_thread", "attn_res_blocks_per_step", "bytes_per_step",
+        "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1481,18 +1567,20 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
             return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
     knobs = [
         c["attn_res_blocks_per_step"],
+        c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"Lamport's knobs are whole numbers from 1, not {knobs}"
-    attn_res_blocks_per_step, waves_per_eu, blocks = ints
+    attn_res_blocks_per_step, bytes_per_step, waves_per_eu, blocks = ints
     return AllReduceAddAttnResRmsNormLamportConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1506,8 +1594,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     knob a whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "rows_per_block",
-        "attn_res_blocks_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "peers_per_group",
+        "attn_res_blocks_per_step", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1527,8 +1615,9 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     knobs = [
         c["bytes_per_thread"],
         c["threads_per_block"],
-        c["rows_per_block"],
+        c["peers_per_group"],
         c["attn_res_blocks_per_step"],
+        c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
@@ -1538,8 +1627,9 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     (
         bytes_per_thread,
         threads_per_block,
-        rows_per_block,
+        peers_per_group,
         attn_res_blocks_per_step,
+        bytes_per_step,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1548,19 +1638,58 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        rows_per_block=rows_per_block,
+        peers_per_group=peers_per_group,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
+        bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
 
 
-def simple_regions(table: TunedTable) -> tuple[int, int]:
-    """The Simple inboxes' regions (REGIONS, kernels/common/types.cuh): the
-    blocks that own one, the widest Simple grid among the table's configs, and
-    a region's chunk, the largest chunk_size among them, so every config's
-    launch fits its region."""
-    blocks, chunk = 1, _CHUNK_ALIGN
+def _part_passes(
+    elems_per_step: int, elems_per_unit: int, parts: int, elems_per_pass: int
+) -> int:
+    """A whole step's part's passes: part() in kernels/primitives/common.cuh
+    (its passes_per_part), mirrored."""
+    elems_per_part = (
+        ((elems_per_step + elems_per_unit - 1) // elems_per_unit + parts - 1)
+        // parts
+        * elems_per_unit
+    )
+    return (elems_per_part + elems_per_pass - 1) // elems_per_pass
+
+
+def _inbox_bytes_per_peer(
+    world: int, passes_per_part: int, elems_per_row: int, elem_bytes: int, int4: bool
+) -> int:
+    """What a peer of a Simple step takes a bank: inbox_bytes_per_peer in
+    kernels/primitives/common.cuh, mirrored (exact, its elements; INT4, its
+    payload, every writer's values then their scales)."""
+    if not int4:
+        return passes_per_part * elems_per_row * elem_bytes
+    groups = (elems_per_row + _INT4_GROUP - 1) // _INT4_GROUP
+    rows = world * passes_per_part
+    scales_offset = (
+        (rows * elems_per_row // 2 + _INT4_SCALES_ALIGN - 1)
+        // _INT4_SCALES_ALIGN
+        * _INT4_SCALES_ALIGN
+    )
+    payload = scales_offset + rows * groups * _INT4_SCALE_BYTES
+    return max(
+        passes_per_part * (elems_per_row // 2 + groups * _INT4_SCALE_BYTES),
+        (payload + world - 1) // world,
+    )
+
+
+def simple_regions(table: TunedTable, world: int) -> tuple[int, int]:
+    """The Simple inboxes' regions (REGIONS, kernels/primitives/types.cuh):
+    the blocks that own one, the widest Simple grid among the table's configs,
+    and a region's slot, the most a step of any of them takes a peer at this
+    world (_inbox_bytes_per_peer of a whole step's part's passes, exact or
+    INT4, for the narrowest input dtype), in whole _INT4_SCALES_ALIGN units,
+    so every config's launch fits its region."""
+    elem_bytes = min(dtype.itemsize for dtype in _INPUT_DTYPES)
+    blocks, slot = 1, _INT4_SCALES_ALIGN
     for c in table.configs:
         match c:
             case (
@@ -1572,7 +1701,28 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
                 | AllReduceAddAttnResRmsNormSimplePullConfig()
             ):
                 blocks = max(blocks, c.blocks_per_grid)
-                chunk = max(chunk, c.chunk_size)
+                two_shot = c.algorithm == "two_shot"
+                parts = world if two_shot else 1
+                elems_per_pass = (
+                    c.bytes_per_thread * c.threads_per_block // parts // elem_bytes
+                )
+                # An INT4 call may run an exact two-shot config made INT4
+                # (TunedTable's kernel configs); an exact call runs exact ones.
+                moves = {c.quantization} | ({"int4"} if two_shot else set())
+                for int4 in (q == "int4" for q in sorted(moves)):
+                    elems_per_unit = _INT4_GROUP if int4 else _PACK_BYTES // elem_bytes
+                    passes_per_part = _part_passes(
+                        c.bytes_per_step // elem_bytes,
+                        elems_per_unit,
+                        parts,
+                        elems_per_pass,
+                    )
+                    slot = max(
+                        slot,
+                        _inbox_bytes_per_peer(
+                            world, passes_per_part, elems_per_pass, elem_bytes, int4
+                        ),
+                    )
             case (
                 AllReduceLLConfig()
                 | AllReduceLamportConfig()
@@ -1583,7 +1733,9 @@ def simple_regions(table: TunedTable) -> tuple[int, int]:
             ):
                 # Fixed lines of their own, not regions of the Simple inbox.
                 pass
-    return blocks, chunk
+    return blocks, (
+        slot + _INT4_SCALES_ALIGN - 1
+    ) // _INT4_SCALES_ALIGN * _INT4_SCALES_ALIGN
 
 
 def _release_graph(comm: "weakref.ref[HipCustomCommunicator]", graph_id: int) -> None:
@@ -1641,14 +1793,14 @@ def open_state(
     )
     if not isinstance(tuned_table, TunedTable):
         return tuned_table
-    simple_blocks, chunk_bytes = simple_regions(tuned_table)
+    simple_blocks, simple_slot_bytes = simple_regions(tuned_table, cpu_group.size())
     error, handle, arch = torch.ops._rocm_C.hip_custom_communicator_open(
         group=cpu_group.group_name,
         device=device.index,
         max_rows=max_rows,
         max_cols=max_cols,
         simple_blocks=simple_blocks,
-        chunk_bytes=chunk_bytes,
+        simple_slot_bytes=simple_slot_bytes,
         input_table_slots=input_table_slots,
         timeout_seconds=timeout_seconds,
     )
@@ -1906,7 +2058,7 @@ class HipCustomCommunicator:
                         quantization=config.quantization,
                         bytes_per_thread=config.bytes_per_thread,
                         threads_per_block=config.threads_per_block,
-                        chunk_size=config.chunk_size,
+                        bytes_per_step=config.bytes_per_step,
                         waves_per_eu=config.waves_per_eu,
                         blocks_per_grid=config.blocks_per_grid,
                     )
@@ -1921,7 +2073,7 @@ class HipCustomCommunicator:
                         quantization=config.quantization,
                         bytes_per_thread=config.bytes_per_thread,
                         threads_per_block=config.threads_per_block,
-                        chunk_size=config.chunk_size,
+                        bytes_per_step=config.bytes_per_step,
                         waves_per_eu=config.waves_per_eu,
                         blocks_per_grid=config.blocks_per_grid,
                     )
@@ -1935,7 +2087,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2062,7 +2214,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    chunk_size=config.chunk_size,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2079,7 +2231,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    chunk_size=config.chunk_size,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2095,6 +2247,7 @@ class HipCustomCommunicator:
                     algorithm=config.algorithm,
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2111,7 +2264,8 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2270,7 +2424,7 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
-                    chunk_size=config.chunk_size,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2294,7 +2448,7 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
-                    chunk_size=config.chunk_size,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2317,6 +2471,7 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2339,8 +2494,9 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    rows_per_block=config.rows_per_block,
+                    peers_per_group=config.peers_per_group,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
+                    bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )

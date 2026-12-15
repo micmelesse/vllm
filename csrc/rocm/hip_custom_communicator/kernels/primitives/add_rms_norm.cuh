@@ -1,11 +1,13 @@
 #pragma once
 
-// ADD_RMS_NORM ON ROWS WHOSE SUMS ARE IN THE OUTPUT: the op of
+// ADD_RMS_NORM ON ROWS WHOSE SUMS ARE IN THE STAGE: the op of
 // all_reduce_add_rms_norm after its all-reduce, on rows [row0, row1) of this
-// block's. The op kernel calls it once a chunk, after the chunk's
-// communication (send, recv_reduce_send, recv_copy) has put the rows' sums in
-// the output. Nothing here knows a protocol or an inbox.
+// block's. The op kernel calls it once a range, after the range's
+// communication (its last step recv or recv_reduce) has put the rows' sums in
+// the block's stage in shared memory, row r at shared_stage + (r - row0) *
+// size_n. Nothing here knows a protocol or an inbox.
 
+#include "common.cuh"
 #include "constants.cuh"
 #include "types.cuh"
 
@@ -62,31 +64,34 @@ DINLINE float wave_sum(float value) {
 // more spans than one, so the second pass reads each span again; else what the
 // first pass read is still held.
 template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
-          int TILE_N, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
-DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
-                          int64_t output_stride_m, int size_n,
-                          const DTYPE* residual_ptr, int64_t residual_stride_m,
+          int ELEMS_PER_BLOCK, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
+          int PACK_BYTES>
+DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
+                          DTYPE* output_ptr, int64_t output_stride_m,
+                          int size_n, const DTYPE* residual_ptr,
+                          int64_t residual_stride_m,
                           const WEIGHT_DTYPE* weight_ptr,
                           DTYPE* residual_output_ptr,
                           int64_t residual_output_stride_m, float eps) {
   // The block's threads counted flat, row after row of threads: a Simple
   // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
-  // rows_per_block rows.
+  // a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
-  const int thread =
-      static_cast<int>(threadIdx.x) +
-      (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
+  int thread = static_cast<int>(threadIdx.x) +
+               (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
+  asm volatile("" : "+v"(thread));
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  constexpr int K = (TILE_N + P * kThreads - 1) / (P * kThreads);
-  constexpr int kSpan = K * P * kThreads;
+  // The op's span (common.cuh): K packs a thread, the block's threads.
+  constexpr int kElemsPerSpan =
+      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P);
+  constexpr int K = kElemsPerSpan / (P * kThreads);
   constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
-  __shared__ float partial[kSumWaves];
+  __shared__ float shared_partial[kSumWaves];
   const int lane = thread;
   const int spans_end = CHUNKED ? size_n : 1;
-  // The rows' sums were stored by the block's threads: the stores have
-  // landed, and every thread sees them.
-  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  // The rows' sums were stored into the stage by the block's threads: every
+  // thread sees them.
   __syncthreads();
   for (int row = row0; row < row1; ++row) {
     DTYPE x[1][K][P];
@@ -94,24 +99,16 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
 
     // PASS 1: the row's sum of squares, this thread's part of it.
     float total = 0.0f;
-    for (int c = 0; c < spans_end; c += kSpan) {
-      // This thread's packs of the span, from the output...
+    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
+      // This thread's packs of the span, from the stage...
       {
         using Pack = vec<DTYPE, P>;
-        const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
+        const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
+                                 (row - row0) * (size_n / P);
 #pragma unroll
         for (int k = 0; k < K; ++k) {
           const int n = c / P + lane + k * kThreads;
-          const int pack = n < size_n / P ? n : size_n / P - 1;
-          int64_t at = int64_t{row} * (output_stride_m / P) + pack;
-          asm volatile("" : "+v"(at));
-          Pack v;
-          if constexpr (sizeof(Pack) == 16) {
-            const u32x4 raw = *(const global_u32x4*)(from + at);
-            __builtin_memcpy(&v, &raw, 16);
-          } else {
-            v = from[at];
-          }
+          const Pack v = from[n < size_n / P ? n : size_n / P - 1];
           __builtin_memcpy(x[0][k], &v, sizeof(v));
         }
         asm volatile("" ::: "memory");
@@ -160,11 +157,12 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // lane holds it), then across the waves through the block's shared
     // memory.
     total = wave_sum(total);
-    if (thread % WAVE_SIZE == 0) partial[thread / WAVE_SIZE] = total;
+    if (thread % WAVE_SIZE == 0) shared_partial[thread / WAVE_SIZE] = total;
     __syncthreads();
-    total = partial[0];
+    total = shared_partial[0];
 #pragma unroll
-    for (int wave = 1; wave < kSumWaves; ++wave) total = total + partial[wave];
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      total = total + shared_partial[wave];
     __syncthreads();
 
     // PASS 2: the row scaled by its inverse RMS, rounded to the weight's type
@@ -172,25 +170,17 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
     // and the output written.
     const float scale =
         rsqrtf(total * (1.0f / static_cast<float>(size_n)) + eps);
-    for (int c = 0; c < spans_end; c += kSpan) {
+    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
       if constexpr (CHUNKED) {
-        // This thread's packs of the span again, from the output...
+        // This thread's packs of the span again, from the stage...
         {
           using Pack = vec<DTYPE, P>;
-          const Pack* const from = reinterpret_cast<const Pack*>(output_ptr);
+          const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
+                                   (row - row0) * (size_n / P);
 #pragma unroll
           for (int k = 0; k < K; ++k) {
             const int n = c / P + lane + k * kThreads;
-            const int pack = n < size_n / P ? n : size_n / P - 1;
-            int64_t at = int64_t{row} * (output_stride_m / P) + pack;
-            asm volatile("" : "+v"(at));
-            Pack v;
-            if constexpr (sizeof(Pack) == 16) {
-              const u32x4 raw = *(const global_u32x4*)(from + at);
-              __builtin_memcpy(&v, &raw, 16);
-            } else {
-              v = from[at];
-            }
+            const Pack v = from[n < size_n / P ? n : size_n / P - 1];
             __builtin_memcpy(x[0][k], &v, sizeof(v));
           }
           asm volatile("" ::: "memory");
@@ -312,6 +302,8 @@ DINLINE void add_rms_norm(int row0, int row1, DTYPE* output_ptr,
       }
     }
   }
+  // Every thread's reads of the stage done: the next range may store into it.
+  __syncthreads();
 }
 
 }  // namespace hip_custom_communicator::kernels::primitives::add_rms_norm

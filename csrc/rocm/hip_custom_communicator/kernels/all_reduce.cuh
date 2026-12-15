@@ -49,67 +49,81 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            int output_size_m, int output_size_n,
                            SimplePushBuffers buffers,
                            ZeroCopyInputs zero_copy_inputs) {
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  const uint64_t timer_start = wall_clock64();
+#endif
   constexpr int kBlockX = THREADS_PER_BLOCK;
-  constexpr int kTileN =
-      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
-  const int chunk_size_m = buffers.inbox.size_m;
+  constexpr int kElemsPerBlock = static_cast<int>(
+      primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
+      sizeof(DTYPE));
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
+  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // takes its band of the tensor, row-major, in equal steps (BAND).
+  const int passes_per_step = buffers.inbox.size_m;
+  const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
-  const int total = input_size_m * input_size_n;
+  const int elems_per_call = input_size_m * input_size_n;
+  constexpr int kPackElemsPerUnit = kSimpleUnitN<DTYPE, false>;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL,
                   "the one-shot is exact");
-    // A range is up to chunk_size_m tiles, fewer so that every block has one;
-    // block b takes ranges b, b + grid, ... of the tensor, row-major. Each:
-    // to every rank (send_all), then every rank's copy summed and stored
-    // (recv_reduce_copy).
-    constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
-    const int spread =
-        ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
-    const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
-    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-         offset += grid * range) {
-      const int count = min(range, total - offset);
-      send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                            kWaveSize, kPackBytes>(
+    // Each step: to every rank (send_all), then every rank's copy summed
+    // and stored (recv_reduce_copy).
+    const primitives::common::Band band = primitives::common::band(
+        static_cast<int>(blockIdx.x), grid, elems_per_call, kPackElemsPerUnit,
+        elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
+      send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                            kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN,
+      recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                                     kBlockX, 1, kWaveSize, kPackBytes>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
   } else {
-    // A range is WORLD parts, a part up to chunk_size_m of the slot's rows,
-    // fewer so that every block has one. Each: every rank its part (send),
-    // the parts that came summed and the sum to every rank
-    // (recv_reduce_send), the sums stored (recv_copy).
-    constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
-    const int spread =
-        ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
-        kUnit;
-    const int range = WORLD * min(chunk_size_m * kPartN, spread);
-    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-         offset += grid * range) {
-      const int count = min(range, total - offset);
-      send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
+    // Each step: every rank its part (send), the parts that came summed and
+    // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
+    const primitives::common::Band band =
+        primitives::common::band(static_cast<int>(blockIdx.x), grid,
+                                 elems_per_call, kElemsPerUnit, elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
+      send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, false, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
-      recv_reduce_send::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, CONTIGUOUS, TAIL, false,
+          buffers, part);
+      recv_reduce_send::simple_push<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, CONTIGUOUS, TAIL, false,
                                     QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_push<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+          input_size_m, input_size_n, buffers, zero_copy_inputs, part);
+      recv_copy::simple_push<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, part);
     }
   }
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  if (threadIdx.x == 0 && blockIdx.x % 64 == 0)
+    printf(
+        "wait_timer simple_push rank %d block %u step %u total %llu "
+        "waited_reduce "
+        "%llu waited_copy %llu\n",
+        buffers.rank, blockIdx.x, buffers.step,
+        static_cast<unsigned long long>(wall_clock64() - timer_start),
+        static_cast<unsigned long long>(buffers.waited_reduce),
+        static_cast<unsigned long long>(buffers.waited_copy));
+#endif
 }
 
 // SIMPLE_PULL: simple_push's, the peers' data read from them. ZERO_COPY (an
@@ -127,77 +141,100 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                            int output_size_m, int output_size_n,
                            SimplePullBuffers buffers,
                            ZeroCopyInputs zero_copy_inputs) {
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  const uint64_t timer_start = wall_clock64();
+#endif
   constexpr int kBlockX = THREADS_PER_BLOCK;
-  constexpr int kTileN =
-      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  constexpr int kPackElems = traits<DTYPE, kPackBytes>::N;
-  constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  // A step's rows: as many as a chunk of the inbox holds (REGIONS).
-  const int chunk_size_m = buffers.inbox.size_m;
+  constexpr int kElemsPerBlock = static_cast<int>(
+      primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
+      sizeof(DTYPE));
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
+  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // takes its band of the tensor, row-major, in equal steps (BAND).
+  const int passes_per_step = buffers.inbox.size_m;
+  const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
-  const int total = input_size_m * input_size_n;
+  const int elems_per_call = input_size_m * input_size_n;
+  constexpr int kPackElemsPerUnit = kSimpleUnitN<DTYPE, false>;
   if constexpr (ALGORITHM == Algorithm::one_shot) {
     static_assert(!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL && !ZERO_COPY,
                   "the one-shot is exact, its input copied");
-    constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
-    const int spread =
-        ((total + kRangeUnit - 1) / kRangeUnit + grid - 1) / grid;
-    const int range = max(1, min(chunk_size_m, spread)) * kRangeUnit;
-    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-         offset += grid * range) {
-      const int count = min(range, total - offset);
-      send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, 1,
-                            kWaveSize, kPackBytes>(
+    // Each step: to every rank (send_all), then every rank's copy summed
+    // and stored (recv_reduce_copy).
+    const primitives::common::Band band = primitives::common::band(
+        static_cast<int>(blockIdx.x), grid, elems_per_call, kPackElemsPerUnit,
+        elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
+      send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                            kBlockX, 1, kWaveSize, kPackBytes>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
           buffers, offset, count);
-      recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN,
+      recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                                     kBlockX, 1, kWaveSize, kPackBytes>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
           input_size_n, buffers, offset, count);
     }
   } else {
     static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
-    constexpr int kPartN =
-        QUANTIZE_INT4 ? kBlockX / WORLD * kInt4Group
-                      : (kTileN + kPackElems - 1) / kPackElems * kPackElems;
-    const int spread =
-        ((total + grid * WORLD - 1) / (grid * WORLD) + kUnit - 1) / kUnit *
-        kUnit;
-    const int range = WORLD * min(chunk_size_m * kPartN, spread);
-    for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-         offset += grid * range) {
-      const int count = min(range, total - offset);
-      send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize, kPackBytes,
+    constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+    constexpr int kElemsPerLaneGroup =
+        static_cast<int>(primitives::common::elems_per_pass(
+            true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
+    // Each step: every rank its part (send), the parts that came summed and
+    // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
+    const primitives::common::Band band =
+        primitives::common::band(static_cast<int>(blockIdx.x), grid,
+                                 elems_per_call, kElemsPerUnit, elems_per_step);
+    for (int offset = band.begin; offset < band.end;
+         offset += band.elems_per_step) {
+      const int count = min(band.elems_per_step, band.end - offset);
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kElemsPerUnit, WORLD, kElemsPerLaneGroup);
+      send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
                         CONTIGUOUS, TAIL, ZERO_COPY, QUANTIZE_INT4>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, offset, count);
-      recv_reduce_send::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                                    kPackBytes, CONTIGUOUS, TAIL, ZERO_COPY,
-                                    QUANTIZE_INT4>(
-          input_size_m, input_size_n, buffers, zero_copy_inputs, offset, count);
-      recv_copy::simple_pull<DTYPE, WORLD, kTileN, kBlockX, 1, kWaveSize,
-                             kPackBytes, CONTIGUOUS, TAIL, QUANTIZE_INT4>(
+          buffers, part);
+      recv_reduce_send::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, CONTIGUOUS, TAIL,
+                                    ZERO_COPY, QUANTIZE_INT4>(
+          input_size_m, input_size_n, buffers, zero_copy_inputs, part);
+      recv_copy::simple_pull<DTYPE, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+                             CONTIGUOUS, TAIL, QUANTIZE_INT4>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, offset, count);
+          input_size_n, buffers, part);
     }
   }
+#if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
+  if (threadIdx.x == 0 && blockIdx.x % 64 == 0)
+    printf(
+        "wait_timer simple_pull rank %d block %u step %u total %llu "
+        "waited_reduce "
+        "%llu waited_copy %llu\n",
+        buffers.rank, blockIdx.x, buffers.step,
+        static_cast<unsigned long long>(wall_clock64() - timer_start),
+        static_cast<unsigned long long>(buffers.waited_reduce),
+        static_cast<unsigned long long>(buffers.waited_copy));
+#endif
 }
 
-// LL: the one-shot, exact or INT4. A block is rows_per_block rows of
-// threads_per_block / rows_per_block threads, each row a share of the peers;
-// a row's tile is its threads by bytes_per_thread. An LL line is half data,
+// LL: the one-shot, exact or INT4. A block is WORLD / PEERS_PER_GROUP groups
+// (rows) of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
+// threads by bytes_per_thread. An LL line is half data,
 // so an exact pack is no wider than a line's payload.
 template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
-          int ROWS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE>
+          int PEERS_PER_GROUP, int WAVES_PER_EU, int WORLD, typename DTYPE>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_ll(const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
                   int64_t input_stride_n, int input_size_m, int input_size_n,
                   DTYPE* __restrict__ output_ptr, int64_t output_stride_m,
                   int64_t output_stride_n, int output_size_m, int output_size_n,
                   LlBuffers buffers) {
-  constexpr int kBlockX = THREADS_PER_BLOCK / ROWS_PER_BLOCK;
-  constexpr int kBlockY = ROWS_PER_BLOCK;
-  constexpr int kTileN =
+  constexpr int kGroupsPerBlock = WORLD / PEERS_PER_GROUP;
+  constexpr int kBlockX = THREADS_PER_BLOCK / kGroupsPerBlock;
+  constexpr int kBlockY = kGroupsPerBlock;
+  constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kPackElems =
       QUANTIZE_INT4
@@ -205,19 +242,20 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
                 static_cast<int>(sizeof(DTYPE));
   constexpr int kUnit = QUANTIZE_INT4 ? kInt4Group : kPackElems;
-  constexpr int kRangeUnit = (kTileN + kUnit - 1) / kUnit * kUnit;
+  // An exchange is a group's pass, whole units: LL's inbox holds a row a
+  // block.
+  constexpr int kElemsPerExchange =
+      (kElemsPerGroup + kUnit - 1) / kUnit * kUnit;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
-  // A range is a tile: LL's inbox holds a row a block.
-  constexpr int range = kRangeUnit;
-  for (int offset = static_cast<int>(blockIdx.x) * range; offset < total;
-       offset += grid * range) {
-    const int count = min(range, total - offset);
-    send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX, kBlockY,
+  for (int offset = static_cast<int>(blockIdx.x) * kElemsPerExchange;
+       offset < total; offset += grid * kElemsPerExchange) {
+    const int count = min(kElemsPerExchange, total - offset);
+    send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
                  kWaveSize, kPackBytes>(input_ptr, input_stride_m,
                                         input_stride_n, input_size_m,
                                         input_size_n, buffers, offset, count);
-    recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, 1, kTileN, kBlockX,
+    recv_reduce_copy::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
                          kBlockY, kWaveSize, kPackBytes>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, buffers, offset, count);
@@ -239,10 +277,10 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
                        int output_size_n, LamportBuffers buffers) {
   static_assert(BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
                 "a Lamport part is 64 threads of 16 or 32 bytes");
-  constexpr int kPartN =
+  constexpr int kElemsPerPart =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kRange =
-      ALGORITHM == Algorithm::one_shot ? kPartN : WORLD * kPartN;
+      ALGORITHM == Algorithm::one_shot ? kElemsPerPart : WORLD * kElemsPerPart;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   // The block's last step: read by the first leaf, advanced by the recvs.
@@ -268,18 +306,22 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
           output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
           last_step, offset, count);
     } else {
+      const primitives::common::Part part = primitives::common::part(
+          offset, count, kPackBytes / static_cast<int>(sizeof(DTYPE)), WORLD,
+          kElemsPerPart);
       send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-          buffers, last_step, offset, count);
-      // This rank's own part is read from the input and its sum written into
-      // the output: a rank's own part crosses no inbox.
+          buffers, last_step, part);
+      // This rank's own part is read from the input and its sum kept in
+      // registers, then stored with the peers': a rank's own part crosses no
+      // inbox.
+      u32x4 own[BYTES_PER_THREAD / 16];
       recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          input_ptr, input_stride_m, input_stride_n, output_ptr,
-          output_stride_m, output_stride_n, input_size_m, input_size_n, buffers,
-          last_step, offset, count);
+          input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
+          buffers, last_step, part, own);
       recv_copy::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
           output_ptr, output_stride_m, output_stride_n, input_size_m,
-          input_size_n, buffers, last_step, offset, count);
+          input_size_n, buffers, last_step, part, own);
     }
   }
 }
