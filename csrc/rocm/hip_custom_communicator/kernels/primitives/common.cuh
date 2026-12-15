@@ -338,6 +338,160 @@ __host__ __device__ constexpr int lamport_elems_per_exchange(
   return two_shot ? world * elems_per_part : elems_per_part;
 }
 
+// LAMPORT'S INT4 UNIT. A thread takes a whole group (kInt4Group values,
+// kLamportInt4BytesPerThread input bytes), so its scale needs no other lane:
+// the group's words, then a word with its scale, 20 bytes for 64. A wave's
+// units in an inbox row: lane l's words at 16 l, its scale's word at
+// kWaveSize * 16 + 4 l. The format reserves the 2-byte 0xffff (the sentinel):
+// in a word it is four values at the highest level, and goes as 0xfffe, the
+// first of them a level lower; a scale's, a NaN, goes as 0x7fff.
+constexpr int kLamportInt4BytesPerThread = 2 * kInt4Group;
+constexpr int kLamportInt4RowBytes =
+    kWaveSize * (kInt4GroupPacks * kInt4WordBytes + kInt4WordBytes);
+struct LamportInt4Unit {
+  uint32_t words[kInt4GroupPacks + 1];
+};
+
+// A fused op's bytes a thread on Lamport: what its span is made of. An INT4
+// thread moves 64 bytes of the all-reduce, more than the op's trip wants.
+__host__ __device__ constexpr int lamport_op_bytes_per_thread(
+    int bytes_per_thread) {
+  return bytes_per_thread > 32 ? 32 : bytes_per_thread;
+}
+
+// A group's values, from the tensor: pack q of the group is pack
+// `first_pack + q` of the piece at `offset`, one past the piece's `packs` its
+// last. Read at 2-byte alignment, as Lamport's exact packs are.
+template <typename DTYPE>
+DINLINE void lamport_int4_load(DTYPE (&values)[kInt4GroupPacks][8],
+                               const DTYPE* input_ptr, int64_t input_stride_m,
+                               int64_t input_stride_n, int size_n, int offset,
+                               int first_pack, int packs) {
+  static_assert(sizeof(DTYPE) == 2, "a pack is 8 values of 2 bytes");
+  using Unaligned = u32x4 __attribute__((aligned(2)));
+#pragma unroll
+  for (int q = 0; q < kInt4GroupPacks; ++q) {
+    const int pack = min(first_pack + q, packs - 1);
+    const int64_t e = int64_t{offset} + int64_t{pack} * 8;
+    const DTYPE* at = input_ptr + e * input_stride_n;
+    if (input_stride_m != int64_t{size_n} * input_stride_n) {
+      const int64_t row = e / size_n;
+      at = input_ptr + row * input_stride_m +
+           (e - row * size_n) * input_stride_n;
+    }
+    const u32x4 raw = *reinterpret_cast<const Unaligned*>(at);
+    __builtin_memcpy(&values[q], &raw, sizeof(raw));
+  }
+}
+
+template <typename T>
+DINLINE void lamport_int4_encode(const T (&values)[kInt4GroupPacks][8],
+                                 LamportInt4Unit& unit) {
+  uint32_t key = 0;
+#pragma unroll
+  for (int q = 0; q < kInt4GroupPacks; ++q)
+    key = max(key, quantization_extreme(values[q]));
+  const uint32_t scale_bits = quantization_scale(key);
+#pragma unroll
+  for (int q = 0; q < kInt4GroupPacks; ++q) {
+    uint32_t word = quantize(values[q], scale_bits);
+    if ((word & 0xffffu) == 0xffffu) word ^= 0x1u;
+    if ((word >> 16) == 0xffffu) word ^= 0x10000u;
+    unit.words[q] = word;
+  }
+  unit.words[kInt4GroupPacks] = scale_bits == 0xffffu ? 0x7fffu : scale_bits;
+}
+
+template <typename U>
+DINLINE void lamport_int4_decode(const LamportInt4Unit& unit,
+                                 U (&values)[kInt4GroupPacks][8]) {
+#pragma unroll
+  for (int q = 0; q < kInt4GroupPacks; ++q)
+    dequantize(unit.words[q], unit.words[kInt4GroupPacks], values[q]);
+}
+
+// A unit to a peer's inbox row: plain stores, as Lamport's exact ones.
+DINLINE void lamport_int4_store(const LamportInt4Unit& unit, char* row,
+                                int lane) {
+  *reinterpret_cast<u32x4*>(row + lane * 16) =
+      u32x4{unit.words[0], unit.words[1], unit.words[2], unit.words[3]};
+  *reinterpret_cast<uint32_t*>(row + kWaveSize * 16 + lane * 4) =
+      unit.words[kInt4GroupPacks];
+}
+
+// A unit from this rank's inbox row, loaded until no 2-byte half of it is the
+// sentinel, then the sentinel stored there again (polled_load and rearm, the
+// exact packs'). `polls` false loads and stores nothing.
+DINLINE void lamport_int4_poll(LamportInt4Unit& unit, char* row, bool polls,
+                               int lane) {
+  bool missing;
+  do {
+    asm volatile("" ::: "memory");
+    missing = false;
+    if (polls) {
+      const u32x4 words = __builtin_nontemporal_load(
+          reinterpret_cast<const u32x4*>(row + lane * 16));
+      const uint32_t scale = __builtin_nontemporal_load(
+          reinterpret_cast<const uint32_t*>(row + kWaveSize * 16 + lane * 4));
+#pragma unroll
+      for (int q = 0; q < kInt4GroupPacks; ++q) unit.words[q] = words[q];
+      unit.words[kInt4GroupPacks] = scale;
+#pragma unroll
+      for (int q = 0; q <= kInt4GroupPacks; ++q) {
+        missing |= (unit.words[q] & 0xffffu) == 0xffffu;
+        missing |= (unit.words[q] >> 16) == 0xffffu;
+      }
+    }
+  } while (missing);
+  if (polls) {
+    const u32x4 empty{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    __builtin_nontemporal_store(empty,
+                                reinterpret_cast<u32x4*>(row + lane * 16));
+    __builtin_nontemporal_store(
+        0xffffffffu,
+        reinterpret_cast<uint32_t*>(row + kWaveSize * 16 + lane * 4));
+  }
+}
+
+// LAMPORT INT4's step and rows (STEPS, constants.cuh), as the exact leaves
+// spell them out. The block's step, read once a launch by its first thread.
+DINLINE void lamport_int4_read_step(const LamportBuffers& buffers,
+                                    uint32_t& last_step) {
+  if (last_step != kStepNotRead) return;
+  __shared__ uint32_t shared_held;
+  if (threadIdx.x == 0 && threadIdx.y == 0)
+    shared_held =
+        buffers.steps.ptr[int64_t{blockIdx.x} * buffers.steps.stride_block];
+  __syncthreads();
+  last_step = shared_held;
+}
+DINLINE uint32_t lamport_int4_next_step(uint32_t step) {
+  return step == kLastStep ? 3u : step + 1u;
+}
+// The block's row of writer `writer`'s slot in `inbox`, in `step`'s bank.
+DINLINE char* lamport_int4_row(const LamportBuffers& buffers, void* inbox,
+                               int writer, uint32_t step) {
+  const int bank_rows = buffers.inbox.size_m / kLamportBanks;
+  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
+      (writer < 0 || writer >= buffers.inbox.size_slot ||
+       static_cast<int>(blockIdx.x) >= bank_rows ||
+       static_cast<int>(blockIdx.x) >= buffers.steps.size_block ||
+       buffers.steps.size_wave != kStepWaves))
+    report_error(__FILE__, __LINE__);
+  return static_cast<char*>(inbox) +
+         int64_t{writer} * buffers.inbox.stride_slot * 2 +
+         (int64_t{blockIdx.x} +
+          int64_t{step % kLamportBanks} * int64_t{bank_rows}) *
+             buffers.inbox.stride_m * 2;
+}
+// The step the launch leaves the block, in every one of its slots.
+DINLINE void lamport_int4_write_step(const LamportBuffers& buffers,
+                                     uint32_t step) {
+  if (threadIdx.y == 0 && threadIdx.x < static_cast<uint32_t>(kStepWaves))
+    buffers.steps.ptr[int64_t{blockIdx.x} * buffers.steps.stride_block +
+                      int64_t{threadIdx.x} * buffers.steps.stride_wave] = step;
+}
+
 // THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the
 // tensor (flattened, row-major) is at shared_stage[e - stage_first],
 // stage_first the step's first row's first element.

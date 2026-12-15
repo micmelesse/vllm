@@ -1450,10 +1450,15 @@ def _decode_all_reduce_add_rms_norm_lamport(
         case other:
             return f"no quantization {other}"
     match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case other:
-            return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
+            return (
+                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
+                f"{other} ({quantization})"
+            )
     knobs = [
         c["bytes_per_step"],
         c["waves_per_eu"],
@@ -1561,10 +1566,15 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
         case other:
             return f"no quantization {other}"
     match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case other:
-            return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
+            return (
+                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
+                f"{other} ({quantization})"
+            )
     knobs = [
         c["attn_res_blocks_per_step"],
         c["bytes_per_step"],

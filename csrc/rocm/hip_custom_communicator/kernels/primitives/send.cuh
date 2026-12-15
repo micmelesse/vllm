@@ -836,4 +836,36 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
+// The same in INT4: a thread a group (LAMPORT'S INT4 UNIT, common.cuh), a
+// part whole groups.
+template <typename DTYPE>
+DINLINE void lamport_int4(const DTYPE* input_ptr, int64_t input_stride_m,
+                          int64_t input_stride_n, int size_m, int size_n,
+                          const LamportBuffers& protocol_buffers,
+                          uint32_t& last_step, const common::Part& part) {
+  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+  (void)size_m;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  const bool sends = peer != self && lane * kInt4Group < part.elems_per_part;
+  DTYPE values[kInt4GroupPacks][8] = {};
+  if (sends)
+    common::lamport_int4_load(
+        values, input_ptr, input_stride_m, input_stride_n, size_n, part.offset,
+        peer * (part.elems_per_part / 8) + lane * kInt4GroupPacks,
+        part.count / 8);
+  common::lamport_int4_read_step(protocol_buffers, last_step);
+  if (!sends) return;
+  common::LamportInt4Unit unit;
+  common::lamport_int4_encode(values, unit);
+  common::lamport_int4_store(
+      unit,
+      common::lamport_int4_row(protocol_buffers,
+                               protocol_buffers.inbox.ptrs[peer], self,
+                               common::lamport_int4_next_step(last_step)),
+      lane);
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::send

@@ -777,4 +777,43 @@ DINLINE void lamport(DTYPE* shared_stage, int64_t stage_first,
              int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave] = step;
 }
 
+// The same in INT4: a thread a group (LAMPORT'S INT4 UNIT, common.cuh), a
+// part whole groups.
+template <typename DTYPE>
+DINLINE void lamport_int4(DTYPE* shared_stage, int64_t stage_first,
+                          const LamportBuffers& protocol_buffers,
+                          uint32_t& last_step, const common::Part& part,
+                          const common::LamportInt4Unit& own) {
+  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  common::lamport_int4_read_step(protocol_buffers, last_step);
+  const uint32_t step = common::lamport_int4_next_step(last_step);
+  const bool moves = lane * kInt4Group < part.elems_per_part;
+  common::LamportInt4Unit got{};
+  if (peer == self) got = own;
+  common::lamport_int4_poll(
+      got,
+      common::lamport_int4_row(protocol_buffers, protocol_buffers.inbox.own,
+                               peer, step),
+      peer != self && moves, lane);
+  if (moves) {
+    DTYPE values[kInt4GroupPacks][8];
+    common::lamport_int4_decode(got, values);
+#pragma unroll
+    for (int q = 0; q < kInt4GroupPacks; ++q) {
+      const int pack =
+          peer * (part.elems_per_part / 8) + lane * kInt4GroupPacks + q;
+      if (pack < part.count / 8)
+        common::stage_store(values[q],
+                            shared_stage + (int64_t{part.offset} +
+                                            int64_t{pack} * 8 - stage_first));
+    }
+  }
+  last_step = step;
+  common::lamport_int4_write_step(protocol_buffers, step);
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::recv

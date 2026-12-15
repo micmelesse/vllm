@@ -166,6 +166,20 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
 // row keeps its place from launch to launch (the data is the signal); each
 // rank's inbox a slot a writer, every rank's address carried by value. The
 // launch checks that a part fits a row and the grid the rows.
+// Whether a Lamport thread's bytes are what its leaves move: exact, whole
+// packs, a wave's within an inbox row; INT4, a group, a wave's units within it.
+inline bool lamport_part_fits(const CommsState& s, int64_t bytes_per_thread,
+                              bool quantize_int4) {
+  if (quantize_int4)
+    return bytes_per_thread ==
+               kernels::primitives::common::kLamportInt4BytesPerThread &&
+           kernels::primitives::common::kLamportInt4RowBytes <=
+               s.symmetric.lamport.slot_bytes;
+  return bytes_per_thread >= kPackBytes && bytes_per_thread % kPackBytes == 0 &&
+         s.device.wave_size * bytes_per_thread <=
+             s.symmetric.lamport.slot_bytes;
+}
+
 inline LamportBuffers layout_lamport_buffers(const CommsState& s,
                                              int64_t elem_bytes) {
   const LamportMemory& m = s.symmetric.lamport;

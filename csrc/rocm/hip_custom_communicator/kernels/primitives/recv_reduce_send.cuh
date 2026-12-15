@@ -1511,4 +1511,72 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
+// The same in INT4: a thread a group (LAMPORT'S INT4 UNIT, common.cuh), a
+// part whole groups. The sum is encoded once, so every rank decodes the same
+// unit; wave `rank` keeps it, in `own`.
+template <typename DTYPE, int WORLD>
+DINLINE void lamport_int4(const DTYPE* input_ptr, int64_t input_stride_m,
+                          int64_t input_stride_n, int size_m, int size_n,
+                          const LamportBuffers& protocol_buffers,
+                          uint32_t& last_step, const common::Part& part,
+                          common::LamportInt4Unit& own) {
+  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+  (void)size_m;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  common::lamport_int4_read_step(protocol_buffers, last_step);
+  const uint32_t step = common::lamport_int4_next_step(last_step);
+  const bool moves = lane * kInt4Group < part.elems_per_part;
+  // The peer's copy; this rank's own from the input, encoded as a sent one, so
+  // every copy is the format's.
+  common::LamportInt4Unit got{};
+  if (peer == self && moves) {
+    DTYPE values[kInt4GroupPacks][8];
+    common::lamport_int4_load(
+        values, input_ptr, input_stride_m, input_stride_n, size_n, part.offset,
+        self * (part.elems_per_part / 8) + lane * kInt4GroupPacks,
+        part.count / 8);
+    common::lamport_int4_encode(values, got);
+  }
+  common::lamport_int4_poll(
+      got,
+      common::lamport_int4_row(protocol_buffers, protocol_buffers.inbox.own,
+                               peer, step),
+      peer != self && moves, lane);
+
+  // Through shared memory, a place a peer and thread; summed in float, in rank
+  // order, a copy decoded at a time (all at once would hold WORLD groups).
+  float sum[kInt4GroupPacks][8] = {};
+  __shared__ common::LamportInt4Unit shared_met[WORLD][kWaveSize];
+  shared_met[peer][lane] = got;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < WORLD; ++w) {
+    float values[kInt4GroupPacks][8];
+    common::lamport_int4_decode(shared_met[w][lane], values);
+#pragma unroll
+    for (int q = 0; q < kInt4GroupPacks; ++q)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sum[q][j] += values[q][j];
+  }
+  // Read before any wave writes the next exchange's.
+  __syncthreads();
+  last_step = step;
+  common::LamportInt4Unit unit;
+  common::lamport_int4_encode(sum, unit);
+  if (peer == self) {
+    own = unit;
+    return;
+  }
+  if (moves)
+    common::lamport_int4_store(
+        unit,
+        common::lamport_int4_row(protocol_buffers,
+                                 protocol_buffers.inbox.ptrs[peer], self,
+                                 common::lamport_int4_next_step(step)),
+        lane);
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::recv_reduce_send

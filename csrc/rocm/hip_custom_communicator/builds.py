@@ -740,8 +740,8 @@ class AllReduceAddRmsNormSimplePullInstance:
 # The all-reduce with RMSNorm on Lamport: as the all-reduce's, 16-byte packs, a
 # block a wave a peer (64 by world threads), a part 64 threads by
 # bytes_per_thread (16 or 32, an inbox row of 2048 bytes); the op's span is
-# the block's threads by bytes_per_thread. Exact: Lamport's leaves have no
-# INT4 path yet.
+# the block's threads by bytes_per_thread. Exact, or INT4 with a
+# group (64 bytes) a thread.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLamportBuild:
     algorithm: str
@@ -803,6 +803,7 @@ class AllReduceAddRmsNormLamportInstance:
         b = self.build
         args = (
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
+            str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.waves_per_eu),
             str(b.bytes_per_step),
@@ -1214,8 +1215,8 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
 # 16-byte packs, a block a wave a peer (64 by world threads), a part 64 threads
 # by bytes_per_thread (16 or 32, an inbox row of 2048 bytes); the op's span is
 # the block's threads by bytes_per_thread; its softmax takes
-# attn_res_blocks_per_step AttnRes blocks a step. Exact: Lamport's leaves have no
-# INT4 path yet.
+# attn_res_blocks_per_step AttnRes blocks a step. Exact, or INT4 with
+# a group (64 bytes) a thread.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLamportBuild:
     algorithm: str
@@ -1273,6 +1274,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
         b = self.build
         args = (
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
+            str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
@@ -1564,7 +1566,7 @@ class GroupsNotSharedError:
 
 @dataclass(frozen=True)
 class LamportInt4NotBuiltError:
-    """Lamport's leaves have no INT4 path yet."""
+    """The plain all-reduce on Lamport has no INT4 path yet."""
 
     at: ConfigAt
 
@@ -2214,14 +2216,14 @@ def decode_all_reduce_add_rms_norm_lamport(
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
     match config["quantization"]:
-        case "exact" as quantization:
+        case "exact" | "int4" as quantization:
             pass
-        case "int4":
-            return LamportInt4NotBuiltError(at)
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)
@@ -2329,14 +2331,14 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
     match config["quantization"]:
-        case "exact" as quantization:
+        case "exact" | "int4" as quantization:
             pass
-        case "int4":
-            return LamportInt4NotBuiltError(at)
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)

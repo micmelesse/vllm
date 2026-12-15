@@ -794,6 +794,72 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
              int64_t{threadIdx.x} * protocol_buffers.steps.stride_wave] = step;
 }
 
+// The same in INT4: a thread a group (LAMPORT'S INT4 UNIT, common.cuh).
+template <typename DTYPE, int WORLD>
+DINLINE void lamport_int4(const DTYPE* input_ptr, int64_t input_stride_m,
+                          int64_t input_stride_n, DTYPE* shared_stage,
+                          int64_t stage_first, int size_m, int size_n,
+                          const LamportBuffers& protocol_buffers,
+                          uint32_t& last_step, int offset, int count) {
+  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
+  (void)size_m;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int peer =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  const int self = protocol_buffers.rank;
+  common::lamport_int4_read_step(protocol_buffers, last_step);
+  const uint32_t step = common::lamport_int4_next_step(last_step);
+  const bool moves = lane * kInt4Group < count;
+  // The peer's copy; this rank's own from the input, encoded as a sent one, so
+  // every copy is the format's.
+  common::LamportInt4Unit got{};
+  if (peer == self && moves) {
+    DTYPE values[kInt4GroupPacks][8];
+    common::lamport_int4_load(values, input_ptr, input_stride_m, input_stride_n,
+                              size_n, offset, lane * kInt4GroupPacks,
+                              count / 8);
+    common::lamport_int4_encode(values, got);
+  }
+  common::lamport_int4_poll(
+      got,
+      common::lamport_int4_row(protocol_buffers, protocol_buffers.inbox.own,
+                               peer, step),
+      peer != self && moves, lane);
+
+  // Through shared memory, a place a peer and thread; summed in float, in rank
+  // order, a copy decoded at a time (all at once would hold WORLD groups).
+  float sum[kInt4GroupPacks][8] = {};
+  __shared__ common::LamportInt4Unit shared_met[WORLD][kWaveSize];
+  shared_met[peer][lane] = got;
+  __syncthreads();
+  if (peer == 0 && moves) {
+#pragma unroll
+    for (int w = 0; w < WORLD; ++w) {
+      float values[kInt4GroupPacks][8];
+      common::lamport_int4_decode(shared_met[w][lane], values);
+#pragma unroll
+      for (int q = 0; q < kInt4GroupPacks; ++q)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sum[q][j] += values[q][j];
+    }
+#pragma unroll
+    for (int q = 0; q < kInt4GroupPacks; ++q) {
+      const int pack = lane * kInt4GroupPacks + q;
+      DTYPE rounded[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) rounded[j] = static_cast<DTYPE>(sum[q][j]);
+      if (pack < count / 8)
+        common::stage_store(
+            rounded,
+            shared_stage + (int64_t{offset} + int64_t{pack} * 8 - stage_first));
+    }
+  }
+  // Read before any wave writes the next exchange's.
+  __syncthreads();
+  last_step = step;
+  common::lamport_int4_write_step(protocol_buffers, step);
+}
+
 // A simple_push one-shot recv_reduce: the phase's wait, then each of the
 // phase's tiles, every rank's copy of it in this rank's inbox at the writer's
 // slot, at the row of the block's k-th tile of the phase, in the step's bank;

@@ -899,8 +899,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     return common::error_code(Error::dtype_not_built);
   if (tile_k < 1) return common::error_code(Error::field_not_positive);
   // A thread moves whole packs; past an inbox row a part would not fit.
-  if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
-      s.device.wave_size * bytes_per_thread > s.symmetric.lamport.slot_bytes)
+  if (!common::lamport_part_fits(s, bytes_per_thread,
+                                 quantization == Quantization::int4))
     return common::error_code(Error::not_built);
   // The block, a wave a peer (wave_size by world threads); the op's span, the
   // block's threads by bytes_per_thread (tile_n elements); the grid,
@@ -911,7 +911,11 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   if (grid_x > s.symmetric.lamport.blocks)
     return common::error_code(Error::inbox_too_small);
   const int64_t threads = s.device.wave_size * s.world;
-  const int64_t tile_n = threads * bytes_per_thread / e;
+  const int64_t tile_n =
+      threads *
+      kernels::primitives::common::lamport_op_bytes_per_thread(
+          static_cast<int>(bytes_per_thread)) /
+      e;
   const dim3 grid(static_cast<unsigned>(grid_x));
   const dim3 block(static_cast<unsigned>(s.device.wave_size),
                    static_cast<unsigned>(s.world));
