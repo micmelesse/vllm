@@ -404,9 +404,8 @@ class AllReduceLlInstance:
 
 # The all-reduce on Lamport: 16-byte packs, a block a wave a peer (64 by world
 # threads), so it is built at each world. A part (64 threads by
-# bytes_per_thread, 16 or 32) fits an inbox row of 2048 bytes; waves_per_eu is
-# 1; blocks_per_grid is the launch's. Its quantization is exact: its leaves
-# have no INT4 path yet, so an INT4 config is refused here.
+# bytes_per_thread, 16 or 32, INT4 64) fits an inbox row of 2048 bytes; waves_per_eu is
+# 1; blocks_per_grid is the launch's. Exact or INT4.
 @dataclass(frozen=True)
 class AllReduceLamportBuild:
     algorithm: str
@@ -453,6 +452,7 @@ class AllReduceLamportInstance:
         b = self.build
         args = (
             f"kernels::all_reduce::Algorithm::{b.algorithm}",
+            str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.waves_per_eu),
             str(self.world),
@@ -1564,13 +1564,6 @@ class GroupsNotSharedError:
     threads_per_block: int
 
 
-@dataclass(frozen=True)
-class LamportInt4NotBuiltError:
-    """The plain all-reduce on Lamport has no INT4 path yet."""
-
-    at: ConfigAt
-
-
 BuildsError = (
     ArgumentsMissingError
     | ArchNotBuiltError
@@ -1584,7 +1577,6 @@ BuildsError = (
     | TileNotWholeElementsError
     | GroupsNotSharedError
     | GroupPastLlRowError
-    | LamportInt4NotBuiltError
 )
 
 
@@ -1887,14 +1879,14 @@ def decode_all_reduce_lamport(
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
     match config["quantization"]:
-        case "exact" as quantization:
+        case "exact" | "int4" as quantization:
             pass
-        case "int4":
-            return LamportInt4NotBuiltError(at)
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)
@@ -2765,8 +2757,6 @@ def encode_builds_error(error: BuildsError) -> str:
                 f"{format_where(at)}: a group's pass of {bytes_per_group} bytes "
                 "passes an LL row at every world"
             )
-        case LamportInt4NotBuiltError(at):
-            return f"{format_where(at)}: Lamport has no INT4 build yet"
 
 
 # THE INTERFACE FUNCTION AND THE ENTRY POINT.

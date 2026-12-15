@@ -404,8 +404,8 @@ ErrorCode all_reduce_simple_pull(
 // covers the tensor with a part a peer a block, at most a block an inbox row
 // and as many blocks as are resident (a block waits on its peers, so every
 // one of them runs at once); past that, each block takes ranges b, b + grid,
-// ... (kernels/all_reduce.cuh). 16-byte packs; its quantization is exact
-// (builds.py builds no INT4 Lamport yet, so an INT4 one is not built).
+// ... (kernels/all_reduce.cuh). Exact, 16-byte packs, or INT4, a
+// group a thread.
 ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
                              torch::Tensor& output,
                              const std::string& algorithm_name,
@@ -454,8 +454,8 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   }
 
   // A thread moves whole packs; past an inbox row a part would not fit.
-  if (bytes_per_thread < kPackBytes || bytes_per_thread % kPackBytes != 0 ||
-      s.device.wave_size * bytes_per_thread > s.symmetric.lamport.slot_bytes)
+  if (!common::lamport_part_fits(s, bytes_per_thread,
+                                 quantization == Quantization::int4))
     return common::error_code(Error::not_built);
   // The grid, blocks_per_grid blocks: a block covers a range (a part a peer)
   // a step and takes ranges b, b + grid, ...; one with none idles. A block

@@ -413,8 +413,7 @@ class AllReduceAddAttnResRmsNormLLConfig:
 # part (16 or 32: a part, 64 threads of it, fits an inbox row), the compiler's
 # waves an EU (1), and the grid's blocks, any whole number from 1, each taking
 # ranges b, b + grid, ... (a grid past the inbox's rows or the resident blocks
-# is refused). Its quantization is exact: its leaves have no INT4 path yet, so
-# an INT4 one is not built.
+# is refused). Exact, or INT4 at 64 bytes a thread.
 @dataclass(frozen=True)
 class AllReduceLamportConfig:
     algorithm: AllReduceAlgorithm
@@ -1185,8 +1184,8 @@ def _decode_all_reduce_lamport(
     c: Mapping[str, int | str],
 ) -> AllReduceLamportConfig | str:
     """An all-reduce config on Lamport: its op, kernel, protocol, algorithm,
-    quantization and knobs, in order: bytes_per_thread 16 or 32, waves_per_eu
-    1, blocks_per_grid a whole number from 1; or what is wrong with it."""
+    quantization and knobs, in order: bytes_per_thread 16 or 32 (INT4 64),
+    waves_per_eu 1, blocks_per_grid a whole number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "waves_per_eu", "blocks_per_grid",
@@ -1209,10 +1208,15 @@ def _decode_all_reduce_lamport(
         case other:
             return f"no quantization {other}"
     match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread:
+        case 16 | 32 as bytes_per_thread if quantization == "exact":
+            pass
+        case 64 as bytes_per_thread if quantization == "int4":
             pass
         case other:
-            return f"Lamport's bytes_per_thread is 16 or 32, not {other}"
+            return (
+                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
+                f"{other} ({quantization})"
+            )
     match c["waves_per_eu"]:
         case 1 as waves_per_eu:
             pass
