@@ -260,7 +260,7 @@ class AllReduceSimplePullConfig:
 
 
 # The all-reduce with RMSNorm on simple_push: one-shot or two-shot, exact or
-# INT4 (the two-shot). A block is one row of threads_per_block threads, a pass
+# INT4. A block is one row of threads_per_block threads, a pass
 # threads_per_block by bytes_per_thread; the grid is blocks_per_grid blocks,
 # each a region of the Simple inbox and a band of whole rows; a step is
 # bytes_per_step of input, the stage, as many whole rows as it holds, one sync
@@ -325,10 +325,10 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
     blocks_per_grid: int
 
 
-# The all-reduce with RMSNorm on Lamport: one-shot or two-shot, exact. A
-# block is a wave a peer (64 by world threads), derived at launch; the knobs
-# are the all-reduce's Lamport's (bytes_per_thread 16 or 32, the compiler's
-# waves an EU, the grid's blocks, a band of whole rows each).
+# The all-reduce with RMSNorm on Lamport: one-shot or two-shot, exact or
+# INT4. A block is a wave a peer (64 by world threads), derived at launch; the
+# knobs are the all-reduce's Lamport's (bytes_per_thread 16 or 32, INT4's 64,
+# the compiler's waves an EU, the grid's blocks, a band of whole rows each).
 # bytes_per_step is a step's bytes of input, the stage, as many whole rows as
 # it holds, several of the protocol's exchanges.
 @dataclass(frozen=True)
@@ -341,7 +341,8 @@ class AllReduceAddRmsNormLamportConfig:
     blocks_per_grid: int
 
 
-# The all-reduce with RMSNorm on LL: the one-shot, exact. A block is
+# The all-reduce with RMSNorm on LL: the one-shot, or the two-shot
+# (peers_per_group 1), exact or INT4. A block is
 # world / peers_per_group groups (rows) of threads, each group
 # peers_per_group peers', its threads moving a pass of bytes_per_thread
 # each; the grid is blocks_per_grid blocks, a band of whole

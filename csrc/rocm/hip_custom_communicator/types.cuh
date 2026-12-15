@@ -122,7 +122,8 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
   void* kernel;
 };
 
-// The all-reduce with AttnRes and RMSNorm on LL: its one-shot, exact.
+// The all-reduce with AttnRes and RMSNorm on LL: one-shot or two-shot, exact or
+// INT4.
 struct AllReduceAddAttnResRmsNormLlInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
@@ -172,7 +173,8 @@ struct AllReduceAddRmsNormLamportInstance {
   void* kernel;
 };
 
-// The all-reduce with RMSNorm on LL: its one-shot, exact.
+// The all-reduce with RMSNorm on LL: one-shot or two-shot, exact or
+// INT4.
 struct AllReduceAddRmsNormLlInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
