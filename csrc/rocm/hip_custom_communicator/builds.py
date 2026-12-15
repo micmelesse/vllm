@@ -60,8 +60,8 @@ class Arguments:
 # the table its host reads.
 
 
-# The all-reduce on simple_push: one-shot or two-shot, exact or INT4 (the
-# two-shot). A block is one row of threads_per_block threads, a pass
+# The all-reduce on simple_push: one-shot or two-shot, exact or INT4.
+# A block is one row of threads_per_block threads, a pass
 # threads_per_block by bytes_per_thread (bytes_per_block); bytes_per_step
 # (whole passes, the decoder checks) and blocks_per_grid are the launch's.
 @dataclass(frozen=True)
@@ -82,12 +82,13 @@ class AllReduceSimplePushBuild:
     def list_instances(self) -> list["AllReduceSimplePushInstance"]:
         two_shot = self.algorithm == "two_shot"
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         return [
             AllReduceSimplePushInstance(self, world, dtype, contiguous, tail)
             for dtype in DTYPES
             for world in WORLDS
             for contiguous in ((True, False) if two_shot else (False,))
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
         ]
 
     @staticmethod
@@ -174,12 +175,13 @@ class AllReduceSimplePullBuild:
     def list_instances(self) -> list["AllReduceSimplePullInstance"]:
         two_shot = self.algorithm == "two_shot"
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         return [
             AllReduceSimplePullInstance(self, world, dtype, contiguous, tail, zero)
             for dtype in DTYPES
             for world in WORLDS
             for contiguous in ((True, False) if two_shot else (False,))
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
             for zero in ((False, True) if two_shot and not int4 else (False,))
         ]
 
@@ -525,6 +527,7 @@ class AllReduceAddRmsNormSimplePushBuild:
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePushInstance"]:
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddRmsNormSimplePushInstance(
@@ -534,7 +537,7 @@ class AllReduceAddRmsNormSimplePushBuild:
             for world in WORLDS
             for weight_dtype in (dtype, WEIGHT_DTYPE)
             for chunked in (True, False)
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
             for residual in (True, False)
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
@@ -642,6 +645,7 @@ class AllReduceAddRmsNormSimplePullBuild:
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePullInstance"]:
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddRmsNormSimplePullInstance(
@@ -651,7 +655,7 @@ class AllReduceAddRmsNormSimplePullBuild:
             for world in WORLDS
             for weight_dtype in (dtype, WEIGHT_DTYPE)
             for chunked in (True, False)
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
             for residual in (True, False)
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
@@ -1014,6 +1018,7 @@ class AllReduceAddAttnResRmsNormSimplePushBuild:
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePushInstance"]:
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddAttnResRmsNormSimplePushInstance(
@@ -1022,7 +1027,7 @@ class AllReduceAddAttnResRmsNormSimplePushBuild:
             for dtype in DTYPES
             for world in WORLDS
             for chunked in (True, False)
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
 
@@ -1126,6 +1131,7 @@ class AllReduceAddAttnResRmsNormSimplePullBuild:
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePullInstance"]:
         int4 = self.quantization == "int4"
+        int4_two_shot = int4 and self.algorithm == "two_shot"
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddAttnResRmsNormSimplePullInstance(
@@ -1134,7 +1140,7 @@ class AllReduceAddAttnResRmsNormSimplePullBuild:
             for dtype in DTYPES
             for world in WORLDS
             for chunked in (True, False)
-            for tail in ((True, False) if int4 else (False,))
+            for tail in ((True, False) if int4_two_shot else (False,))
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
 
@@ -1512,17 +1518,9 @@ class ConfigFieldRefusedError:
 
 
 @dataclass(frozen=True)
-class Int4NotTwoShotError:
-    """An INT4 Simple config is a two-shot's."""
-
-    at: ConfigAt
-    algorithm: str
-
-
-@dataclass(frozen=True)
-class TwoShotNotWholeUnitsError:
-    """A Simple two-shot thread's bytes are whole packs (exact, 16 bytes) or
-    whole INT4 groups (64 bytes): a lane's share of each tile."""
+class ThreadNotWholeUnitsError:
+    """A Simple thread's bytes are whole packs (an exact two-shot's, 16 bytes) or
+    whole INT4 groups (64 bytes)."""
 
     at: ConfigAt
     quantization: str
@@ -1579,8 +1577,7 @@ BuildsError = (
     | ConfigTypeUnknownError
     | ConfigKeysWrongError
     | ConfigFieldRefusedError
-    | Int4NotTwoShotError
-    | TwoShotNotWholeUnitsError
+    | ThreadNotWholeUnitsError
     | StepNotWholePassesError
     | BlockNotWholeWavesError
     | TileNotWholeElementsError
@@ -1725,12 +1722,10 @@ def decode_all_reduce_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -1792,12 +1787,10 @@ def decode_all_reduce_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -1959,12 +1952,10 @@ def decode_all_reduce_add_rms_norm_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -2027,12 +2018,10 @@ def decode_all_reduce_add_rms_norm_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -2103,12 +2092,10 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -2180,12 +2167,10 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
-    if quantization == "int4" and algorithm != "two_shot":
-        return Int4NotTwoShotError(at, algorithm)
-    if algorithm == "two_shot" and bytes_per_thread % (
+    if (algorithm == "two_shot" or quantization == "int4") and bytes_per_thread % (
         INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
     ):
-        return TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread)
+        return ThreadNotWholeUnitsError(at, quantization, bytes_per_thread)
     if threads_per_block % WAVE_SIZE:
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
@@ -2741,15 +2726,10 @@ def encode_builds_error(error: BuildsError) -> str:
             )
         case ConfigFieldRefusedError(at, field, value):
             return f"{format_where(at)}: {field} {value!r} is not one its build takes"
-        case Int4NotTwoShotError(at, algorithm):
-            return (
-                f"{format_where(at)}: an INT4 Simple config is a two-shot, not "
-                f"{algorithm}"
-            )
-        case TwoShotNotWholeUnitsError(at, quantization, bytes_per_thread):
+        case ThreadNotWholeUnitsError(at, quantization, bytes_per_thread):
             unit = INT4_GROUP_BYTES if quantization == "int4" else PACK_BYTES
             return (
-                f"{format_where(at)}: a Simple two-shot thread's {bytes_per_thread} "
+                f"{format_where(at)}: a Simple thread's {bytes_per_thread} "
                 f"bytes are not whole {quantization} units of {unit}"
             )
         case BlockNotWholeWavesError(at, threads):

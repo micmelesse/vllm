@@ -395,8 +395,6 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4,
-                "a simple_push pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -409,8 +407,13 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  using V = vec<DTYPE, kPackElems>;
-  using W = raw_t<sizeof(V)>;
+  constexpr int kUnitPacks = common::kSimpleUnitPacks<QUANTIZE_INT4>;
+  constexpr int kUnits = kPacks / kUnitPacks;
+  constexpr int kUnitElems = kUnitPacks * kPackElems;
+  static_assert(kUnits * kUnitPacks == kPacks &&
+                        kElemsPerBlock % (kUnitElems * kThreadsN) == 0 ||
+                    !QUANTIZE_INT4,
+                "a thread moves whole INT4 groups");
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
@@ -448,11 +451,14 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
       static_cast<int64_t>(next % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
   const int rows_per_slot = protocol_buffers.inbox.size_m;
-  const int64_t slot_offset = region + int64_t{self} *
-                                           protocol_buffers.inbox.stride_slot *
-                                           int64_t{sizeof(DTYPE)};
-  const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  const int64_t slot_bytes = common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+      int64_t{self} * protocol_buffers.inbox.stride_slot);
+  const int64_t slot_offset = region + slot_bytes;
+  const int64_t scales =
+      common::simple_scales<QUANTIZE_INT4>(protocol_buffers.inbox, slot_bytes);
+  const uint32_t row_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_m));
 
   // The phase's tiles.
   for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
@@ -465,8 +471,10 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = pass * kElemsPerBlock / kPackElems +
-                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int n =
+          pass * kElemsPerBlock / kPackElems +
+          (tid % kThreadsN + p / kUnitPacks * kThreadsN) * kUnitPacks +
+          p % kUnitPacks;
       const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
       const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
       const DTYPE* at = input_ptr + e * input_stride_n;
@@ -476,6 +484,12 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
              (e - row * size_n) * input_stride_n;
       }
       load(mine[0][p], at);
+      // A last group cut short: its packs past the end are zero.
+      if constexpr (QUANTIZE_INT4)
+        if (n >= count / kPackElems)
+#pragma unroll
+          for (int e = 0; e < kPackElems; ++e)
+            mine[0][p][e] = static_cast<DTYPE>(0.0f);
     }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
@@ -488,16 +502,20 @@ DINLINE void simple_push(const DTYPE* input_ptr, int64_t input_stride_m,
                .ptr_array)[__builtin_amdgcn_readfirstlane(owner)] +
           slot_offset;
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int col = tid % kThreadsN + p * kThreadsN;
-        if (col >= cols / kPackElems) continue;
-        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
-        common::encode_pack<DTYPE, false, kPackElems>(mine[0][p], unit);
-        static_assert(sizeof(unit) == sizeof(W), "a Simple pack is its unit");
+      for (int u = 0; u < kUnits; ++u) {
+        const int col = tid % kThreadsN + u * kThreadsN;
+        if (col * kUnitPacks >= cols / kPackElems) continue;
+        uint32_t unit[common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>];
+        common::encode_pack<DTYPE, QUANTIZE_INT4, kUnitElems>(
+            reinterpret_cast<const DTYPE(&)[kUnitElems]>(
+                mine[0][u * kUnitPacks]),
+            unit);
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
-                      static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+                      static_cast<uint32_t>(col) * common::kSimpleUnitBytes;
         asm volatile("" : "+v"(at));
-        store(unit, slot + at);
+        store<QUANTIZE_INT4>(
+            unit, slot + at,
+            slot + scales + at / common::kSimpleUnitBytesPerScaleByte);
       }
     }
   }
@@ -520,8 +538,6 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
                          int64_t input_stride_n, int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4,
-                "a simple_pull pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple send is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -534,8 +550,13 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  using V = vec<DTYPE, kPackElems>;
-  using W = raw_t<sizeof(V)>;
+  constexpr int kUnitPacks = common::kSimpleUnitPacks<QUANTIZE_INT4>;
+  constexpr int kUnits = kPacks / kUnitPacks;
+  constexpr int kUnitElems = kUnitPacks * kPackElems;
+  static_assert(kUnits * kUnitPacks == kPacks &&
+                        kElemsPerBlock % (kUnitElems * kThreadsN) == 0 ||
+                    !QUANTIZE_INT4,
+                "a thread moves whole INT4 groups");
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
@@ -573,10 +594,11 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
       static_cast<int64_t>(next % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
   const int rows_per_slot = protocol_buffers.inbox.size_m;
-  const int64_t slot_bytes =
-      protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)};
-  const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  const int64_t slot_bytes = common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+      protocol_buffers.inbox.stride_slot);
+  const uint32_t row_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_m));
   // This rank's own inbox: its address is scalar.
   char* const output =
       static_cast<char*>(
@@ -595,8 +617,10 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int n = pass * kElemsPerBlock / kPackElems +
-                    static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int n =
+          pass * kElemsPerBlock / kPackElems +
+          (tid % kThreadsN + p / kUnitPacks * kThreadsN) * kUnitPacks +
+          p % kUnitPacks;
       const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
       const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
       const DTYPE* at = input_ptr + e * input_stride_n;
@@ -606,6 +630,12 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
              (e - row * size_n) * input_stride_n;
       }
       load(mine[0][p], at);
+      // A last group cut short: its packs past the end are zero.
+      if constexpr (QUANTIZE_INT4)
+        if (n >= count / kPackElems)
+#pragma unroll
+          for (int e = 0; e < kPackElems; ++e)
+            mine[0][p][e] = static_cast<DTYPE>(0.0f);
     }
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
@@ -613,17 +643,23 @@ DINLINE void simple_pull(const DTYPE* input_ptr, int64_t input_stride_m,
 #pragma unroll
     for (int reader = 0; reader < WORLD; ++reader) {
       char* const slot = output + int64_t{reader} * slot_bytes;
+      const int64_t scales = common::simple_scales<QUANTIZE_INT4>(
+          protocol_buffers.inbox, int64_t{reader} * slot_bytes);
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        const int col = tid % kThreadsN + p * kThreadsN;
-        if (col >= cols / kPackElems) continue;
-        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
-        common::encode_pack<DTYPE, false, kPackElems>(mine[0][p], unit);
-        static_assert(sizeof(unit) == sizeof(W), "a Simple pack is its unit");
+      for (int u = 0; u < kUnits; ++u) {
+        const int col = tid % kThreadsN + u * kThreadsN;
+        if (col * kUnitPacks >= cols / kPackElems) continue;
+        uint32_t unit[common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>];
+        common::encode_pack<DTYPE, QUANTIZE_INT4, kUnitElems>(
+            reinterpret_cast<const DTYPE(&)[kUnitElems]>(
+                mine[0][u * kUnitPacks]),
+            unit);
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
-                      static_cast<uint32_t>(col) * uint32_t{sizeof(V)};
+                      static_cast<uint32_t>(col) * common::kSimpleUnitBytes;
         asm volatile("" : "+v"(at));
-        store(unit, slot + at);
+        store<QUANTIZE_INT4>(
+            unit, slot + at,
+            slot + scales + at / common::kSimpleUnitBytesPerScaleByte);
       }
     }
   }

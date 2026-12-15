@@ -109,8 +109,7 @@ ErrorCode all_reduce_simple_push(
   const bool two_shot = algorithm == kernels::all_reduce::Algorithm::two_shot;
   const bool contiguous = two_shot && input_stride_m == n * input_stride_n &&
                           output_stride_m == n * output_stride_n;
-  const bool tail = quantize_int4 &&
-                    (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
+  const bool tail = quantize_int4 && two_shot && m * n % kInt4Group != 0;
 
   // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
   // whole passes of the block. The inbox holds a step's part a bank
@@ -289,8 +288,7 @@ ErrorCode all_reduce_simple_pull(
   const bool two_shot = algorithm == kernels::all_reduce::Algorithm::two_shot;
   const bool contiguous = two_shot && input_stride_m == n * input_stride_n &&
                           output_stride_m == n * output_stride_n;
-  const bool tail = quantize_int4 &&
-                    (two_shot ? m * n % kInt4Group != 0 : n % kInt4Group != 0);
+  const bool tail = quantize_int4 && two_shot && m * n % kInt4Group != 0;
 
   // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
   // whole passes of the block. The inbox holds a step's part a bank

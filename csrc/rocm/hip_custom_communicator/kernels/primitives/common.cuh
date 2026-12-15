@@ -441,6 +441,30 @@ DINLINE void decode_pack(
   }
 }
 
+// SIMPLE'S ONE-SHOT: a thread's unit is a pack (exact) or a group of packs
+// (INT4), and either is 16 bytes of an inbox row; a group's scale is among
+// the inbox's scales, after its values, at an eighth of its words' offset.
+template <bool QUANTIZE_INT4>
+inline constexpr int kSimpleUnitPacks = QUANTIZE_INT4 ? kInt4GroupPacks : 1;
+inline constexpr int kSimpleUnitBytes = kInt4GroupPacks * kInt4WordBytes;
+inline constexpr int kSimpleUnitBytesPerScaleByte =
+    kSimpleUnitBytes / kInt4ScaleBytes;
+
+// The bytes of `elems` elements of an inbox row: INT4's are its words'.
+template <bool QUANTIZE_INT4, typename DTYPE>
+DINLINE int64_t simple_row_bytes(int64_t elems) {
+  return QUANTIZE_INT4 ? elems / 2 : elems * int64_t{sizeof(DTYPE)};
+}
+
+// From a slot, `slot` bytes into its inbox's values, to the slot's scales.
+template <bool QUANTIZE_INT4, typename INBOX>
+DINLINE int64_t simple_scales(const INBOX& inbox, int64_t slot) {
+  if constexpr (!QUANTIZE_INT4) return 0;
+  return int4_scales_offset(int64_t{inbox.size_slot} * inbox.size_m,
+                            inbox.size_n) -
+         slot + slot / kSimpleUnitBytesPerScaleByte;
+}
+
 // THE FLAGGED STORE, LL's store and its post in one: each line of the unit
 // (its next two words, the next line `half` on) with the row's step, `flag`,
 // in both 8-byte halves beside them, stored non-temporally: a reader that

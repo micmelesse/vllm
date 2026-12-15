@@ -187,7 +187,9 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
               static_cast<int>(tile_n), static_cast<int>(threads_per_block),
               static_cast<int>(kPackBytes / e));
   const bool tail =
-      quantize_int4 && (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
+      quantize_int4 &&
+      algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot &&
+      (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
 
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables
@@ -472,7 +474,9 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
               static_cast<int>(tile_n), static_cast<int>(threads_per_block),
               static_cast<int>(kPackBytes / e));
   const bool tail =
-      quantize_int4 && (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
+      quantize_int4 &&
+      algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot &&
+      (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
 
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables

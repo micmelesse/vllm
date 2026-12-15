@@ -637,8 +637,6 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
                          SimplePushBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4,
-                "a simple_push pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -651,8 +649,13 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
       (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  using V = vec<DTYPE, kPackElems>;
-  using W = raw_t<sizeof(V)>;
+  constexpr int kUnitPacks = common::kSimpleUnitPacks<QUANTIZE_INT4>;
+  constexpr int kUnits = kPacks / kUnitPacks;
+  constexpr int kUnitElems = kUnitPacks * kPackElems;
+  static_assert(kUnits * kUnitPacks == kPacks &&
+                        kElemsPerBlock % (kUnitElems * kThreadsN) == 0 ||
+                    !QUANTIZE_INT4,
+                "a thread moves whole INT4 groups");
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
@@ -684,10 +687,14 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
                      .ptr_array)[__builtin_amdgcn_readfirstlane(self)]) +
       region;
   const int rows_per_slot = protocol_buffers.inbox.size_m;
-  const uint32_t slot_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
-  const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  const uint32_t slot_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_slot));
+  const int64_t scales =
+      common::simple_scales<QUANTIZE_INT4>(protocol_buffers.inbox, 0);
+  const uint32_t row_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_m));
 
   // The phase's tiles.
   for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
@@ -698,17 +705,22 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 #pragma unroll
     for (int c = 0; c < WORLD; ++c) {
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        // A pack past the tile reads the tile's last: it goes nowhere.
-        const int n = tid % kThreadsN + p * kThreadsN;
-        const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
+      for (int u = 0; u < kUnits; ++u) {
+        // A unit past the tile reads the tile's last: it goes nowhere.
+        const int n = tid % kThreadsN + u * kThreadsN;
+        const int units = (cols / kPackElems + kUnitPacks - 1) / kUnitPacks;
+        const int col = n < units ? n : units - 1;
         uint32_t at = static_cast<uint32_t>(c) * slot_bytes +
                       static_cast<uint32_t>(k) * row_bytes +
-                      static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
+                      static_cast<uint32_t>(col) * common::kSimpleUnitBytes;
         asm volatile("" : "+v"(at));
-        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
-        load(unit, inbox + at);
-        common::decode_pack<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
+        uint32_t unit[common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>];
+        load<QUANTIZE_INT4>(
+            unit, inbox + at,
+            inbox + scales + at / common::kSimpleUnitBytesPerScaleByte);
+        common::decode_pack<DTYPE, QUANTIZE_INT4, kUnitElems>(
+            unit, reinterpret_cast<DTYPE(&)[kUnitElems]>(
+                      copies[c][0][u * kUnitPacks]));
       }
     }
     DTYPE sum[1][kPacks][kPackElems];
@@ -720,7 +732,9 @@ DINLINE void simple_push(DTYPE* output_ptr, int64_t output_stride_m,
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int col =
+          (tid % kThreadsN + p / kUnitPacks * kThreadsN) * kUnitPacks +
+          p % kUnitPacks;
       if (col >= cols / kPackElems) continue;
       const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
@@ -746,8 +760,6 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                          int64_t output_stride_n, int size_m, int size_n,
                          SimplePullBuffers& protocol_buffers, int offset,
                          int count) {
-  static_assert(!QUANTIZE_INT4,
-                "a simple_pull pass is an exact one of one row");
   static_assert(BLOCK_Y == 1, "a Simple phase is one row of threads");
   static_assert(BLOCK_X % WAVE_SIZE == 0, "a block is whole waves");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -760,8 +772,13 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       (ELEMS_PER_BLOCK + kPackElems - 1) / kPackElems * kPackElems;
   constexpr int kPacks =
       (kElemsPerBlock + kPackElems * kThreadsN - 1) / (kPackElems * kThreadsN);
-  using V = vec<DTYPE, kPackElems>;
-  using W = raw_t<sizeof(V)>;
+  constexpr int kUnitPacks = common::kSimpleUnitPacks<QUANTIZE_INT4>;
+  constexpr int kUnits = kPacks / kUnitPacks;
+  constexpr int kUnitElems = kUnitPacks * kPackElems;
+  static_assert(kUnits * kUnitPacks == kPacks &&
+                        kElemsPerBlock % (kUnitElems * kThreadsN) == 0 ||
+                    !QUANTIZE_INT4,
+                "a thread moves whole INT4 groups");
   const int self = protocol_buffers.rank;
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot))
@@ -784,10 +801,14 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
       static_cast<int64_t>(protocol_buffers.step % kSimpleBanks) *
           protocol_buffers.inbox.stride_bank;
   const int rows_per_slot = protocol_buffers.inbox.size_m;
-  const uint32_t slot_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_slot * int64_t{sizeof(DTYPE)});
-  const uint32_t row_bytes = static_cast<uint32_t>(
-      protocol_buffers.inbox.stride_m * int64_t{sizeof(DTYPE)});
+  const uint32_t slot_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_slot));
+  const int64_t scales = common::simple_scales<QUANTIZE_INT4>(
+      protocol_buffers.inbox, static_cast<int64_t>(self) * slot_bytes);
+  const uint32_t row_bytes =
+      static_cast<uint32_t>(common::simple_row_bytes<QUANTIZE_INT4, DTYPE>(
+          protocol_buffers.inbox.stride_m));
 
   // The phase's tiles.
   for (int pass = 0, k = 0; pass < passes; ++pass, ++k) {
@@ -803,16 +824,21 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
                .ptr_array)[__builtin_amdgcn_readfirstlane(c)] +
           region + static_cast<int64_t>(self) * slot_bytes;
 #pragma unroll
-      for (int p = 0; p < kPacks; ++p) {
-        // A pack past the tile reads the tile's last: it goes nowhere.
-        const int n = tid % kThreadsN + p * kThreadsN;
-        const int pack = n < cols / kPackElems ? n : cols / kPackElems - 1;
+      for (int u = 0; u < kUnits; ++u) {
+        // A unit past the tile reads the tile's last: it goes nowhere.
+        const int n = tid % kThreadsN + u * kThreadsN;
+        const int units = (cols / kPackElems + kUnitPacks - 1) / kUnitPacks;
+        const int col = n < units ? n : units - 1;
         uint32_t at = static_cast<uint32_t>(k) * row_bytes +
-                      static_cast<uint32_t>(pack) * uint32_t{sizeof(V)};
+                      static_cast<uint32_t>(col) * common::kSimpleUnitBytes;
         asm volatile("" : "+v"(at));
-        uint32_t unit[common::kPackWords<DTYPE, false, kPackElems>];
-        load(unit, from + at);
-        common::decode_pack<DTYPE, false, kPackElems>(unit, copies[c][0][p]);
+        uint32_t unit[common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>];
+        load<QUANTIZE_INT4>(
+            unit, from + at,
+            from + scales + at / common::kSimpleUnitBytesPerScaleByte);
+        common::decode_pack<DTYPE, QUANTIZE_INT4, kUnitElems>(
+            unit, reinterpret_cast<DTYPE(&)[kUnitElems]>(
+                      copies[c][0][u * kUnitPacks]));
       }
     }
     DTYPE sum[1][kPacks][kPackElems];
@@ -824,7 +850,9 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       using Raw = raw_t<sizeof(DTYPE) * kPackElems>;
-      const int col = static_cast<int>(threadIdx.x) % BLOCK_X + p * BLOCK_X;
+      const int col =
+          (tid % kThreadsN + p / kUnitPacks * kThreadsN) * kUnitPacks +
+          p % kUnitPacks;
       if (col >= cols / kPackElems) continue;
       const int n = pass * kElemsPerBlock / kPackElems + col;
       const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;

@@ -44,8 +44,8 @@ enum class Algorithm { one_shot, two_shot };
 
 // SIMPLE_PUSH, ONE-SHOT, of rows r0 to r1: to every rank, then every rank's
 // copy summed into the stage. Exact.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int WORLD,
-          typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_add_attn_res_rms_norm_simple_push_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, SimplePushBuffers& buffers, int r0,
@@ -54,10 +54,10 @@ DINLINE void all_reduce_add_attn_res_rms_norm_simple_push_one_shot(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
   const int offset = r0 * n, count = (r1 - r0) * n;
-  send_all::simple_push<false, DTYPE, WORLD, kElemsPerBlock, THREADS_PER_BLOCK,
-                        1, kWaveSize, kPackBytes>(
+  send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                        THREADS_PER_BLOCK, 1, kWaveSize, kPackBytes>(
       input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset, count);
-  recv_reduce::simple_push<false, DTYPE, WORLD, kElemsPerBlock,
+  recv_reduce::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                            THREADS_PER_BLOCK, 1, kWaveSize, kPackBytes>(
       shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
 }
@@ -151,9 +151,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
-  static_assert(ALGORITHM == Algorithm::two_shot ||
-                    (!QUANTIZE_INT4 && !TAIL && !ZERO_COPY),
-                "the one-shot is exact, its input copied");
+  static_assert(ALGORITHM == Algorithm::two_shot || (!TAIL && !ZERO_COPY),
+                "the one-shot's input is copied, its last group whole");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "an INT4 part is quantized on the send, so it is not the "
                 "source");
@@ -163,7 +162,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     const int r1 = min(row1, r0 + rows_per_step);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_attn_res_rms_norm_simple_push_one_shot<
-          BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
+          QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, r0, r1);
     else
@@ -184,8 +183,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 
 // SIMPLE_PULL, ONE-SHOT, of rows r0 to r1: to every rank, then every rank's
 // copy summed into the stage. Exact.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int WORLD,
-          typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_add_attn_res_rms_norm_simple_pull_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, SimplePullBuffers& buffers, int r0,
@@ -194,10 +193,10 @@ DINLINE void all_reduce_add_attn_res_rms_norm_simple_pull_one_shot(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
   const int offset = r0 * n, count = (r1 - r0) * n;
-  send_all::simple_pull<false, DTYPE, WORLD, kElemsPerBlock, THREADS_PER_BLOCK,
-                        1, kWaveSize, kPackBytes>(
+  send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                        THREADS_PER_BLOCK, 1, kWaveSize, kPackBytes>(
       input_ptr, input_stride_m, input_stride_n, m, n, buffers, offset, count);
-  recv_reduce::simple_pull<false, DTYPE, WORLD, kElemsPerBlock,
+  recv_reduce::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
                            THREADS_PER_BLOCK, 1, kWaveSize, kPackBytes>(
       shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
 }
@@ -289,9 +288,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
-  static_assert(ALGORITHM == Algorithm::two_shot ||
-                    (!QUANTIZE_INT4 && !TAIL && !ZERO_COPY),
-                "the one-shot is exact, its input copied");
+  static_assert(ALGORITHM == Algorithm::two_shot || (!TAIL && !ZERO_COPY),
+                "the one-shot's input is copied, its last group whole");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "an INT4 part is quantized on the send, so it is not the "
                 "source");
@@ -301,7 +299,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     const int r1 = min(row1, r0 + rows_per_step);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_attn_res_rms_norm_simple_pull_one_shot<
-          BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
+          QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, r0, r1);
     else

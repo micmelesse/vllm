@@ -230,8 +230,8 @@ class Error(IntEnum):
 # Plain LL and Lamport have no bytes_per_step: their exchange is their inbox's.
 
 
-# The all-reduce on simple_push: one-shot or two-shot, exact or INT4 (the
-# two-shot). A block is one row of threads_per_block threads, a pass of
+# The all-reduce on simple_push: one-shot or two-shot, exact or INT4.
+# A block is one row of threads_per_block threads, a pass of
 # bytes_per_thread each; a step is bytes_per_step of input, whole passes; the
 # grid is blocks_per_grid blocks, each a region of the Simple inbox and taking
 # steps b, b + grid, ...
@@ -291,7 +291,7 @@ class AllReduceAddRmsNormSimplePullConfig:
 
 
 # The all-reduce with AttnRes and RMSNorm on simple_push: one-shot or
-# two-shot, exact or INT4 (the two-shot). A block is one row of
+# two-shot, exact or INT4. A block is one row of
 # threads_per_block threads, a pass threads_per_block by bytes_per_thread; its
 # softmax takes attn_res_blocks_per_step AttnRes blocks a step
 # (add_attn_res_rms_norm.cuh); the grid is blocks_per_grid blocks, each a

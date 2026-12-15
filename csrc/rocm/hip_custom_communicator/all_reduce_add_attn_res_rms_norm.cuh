@@ -246,7 +246,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
           ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
-  const bool tail = quantization == Quantization::int4 &&
+  const bool tail = simple_two_shot && quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables
@@ -599,7 +599,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
           ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
-  const bool tail = quantization == Quantization::int4 &&
+  const bool tail = simple_two_shot && quantization == Quantization::int4 &&
                     (n % kInt4Group != 0 || n / kInt4Group % s.world != 0);
   // A captured exact two-shot's first shot is zero-copy, its build's
   // ZERO_COPY twin: its input takes the next slot of the input tables

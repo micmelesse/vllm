@@ -41,8 +41,8 @@ enum class Algorithm {
 };
 
 // SIMPLE_PUSH, ONE-SHOT, of the block's band. Exact.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int WORLD,
-          typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_simple_push_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, DTYPE* output_ptr,
@@ -59,7 +59,7 @@ DINLINE void all_reduce_simple_push_one_shot(
   const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
-  constexpr int kElemsPerUnit = kUnitN<DTYPE, false>;
+  constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   // Each step: to every rank (send_all), then every rank's copy summed
   // and stored (recv_reduce_copy).
   const primitives::common::Band band =
@@ -68,12 +68,12 @@ DINLINE void all_reduce_simple_push_one_shot(
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);
-    send_all::simple_push<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
-                          kWaveSize, kPackBytes>(
+    send_all::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock, kBlockX,
+                          1, kWaveSize, kPackBytes>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         buffers, offset, count);
-    recv_reduce_copy::simple_push<false, DTYPE, WORLD, kElemsPerBlock, kBlockX,
-                                  1, kWaveSize, kPackBytes>(
+    recv_reduce_copy::simple_push<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                                  kBlockX, 1, kWaveSize, kPackBytes>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, buffers, offset, count);
   }
@@ -145,11 +145,11 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
   const uint64_t timer_start = wall_clock64();
 #endif
-  static_assert(ALGORITHM == Algorithm::two_shot ||
-                    (!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL),
-                "the one-shot is exact");
+  static_assert(ALGORITHM == Algorithm::two_shot || (!CONTIGUOUS && !TAIL),
+                "the one-shot's last group is sent whole");
   if constexpr (ALGORITHM == Algorithm::one_shot)
-    all_reduce_simple_push_one_shot<BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
+    all_reduce_simple_push_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, WORLD>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, buffers);
   else
@@ -173,8 +173,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 }
 
 // SIMPLE_PULL, ONE-SHOT, of the block's band. Exact.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int WORLD,
-          typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_simple_pull_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, DTYPE* output_ptr,
@@ -191,7 +191,7 @@ DINLINE void all_reduce_simple_pull_one_shot(
   const int elems_per_step = passes_per_step * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
-  constexpr int kElemsPerUnit = kUnitN<DTYPE, false>;
+  constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   // Each step: to every rank (send_all), then every rank's copy summed
   // and stored (recv_reduce_copy).
   const primitives::common::Band band =
@@ -200,12 +200,12 @@ DINLINE void all_reduce_simple_pull_one_shot(
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);
-    send_all::simple_pull<false, DTYPE, WORLD, kElemsPerBlock, kBlockX, 1,
-                          kWaveSize, kPackBytes>(
+    send_all::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock, kBlockX,
+                          1, kWaveSize, kPackBytes>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         buffers, offset, count);
-    recv_reduce_copy::simple_pull<false, DTYPE, WORLD, kElemsPerBlock, kBlockX,
-                                  1, kWaveSize, kPackBytes>(
+    recv_reduce_copy::simple_pull<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerBlock,
+                                  kBlockX, 1, kWaveSize, kPackBytes>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, buffers, offset, count);
   }
@@ -276,12 +276,13 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 #if HIP_CUSTOM_COMMUNICATOR_WAIT_TIMER
   const uint64_t timer_start = wall_clock64();
 #endif
-  static_assert(ALGORITHM == Algorithm::two_shot ||
-                    (!QUANTIZE_INT4 && !CONTIGUOUS && !TAIL && !ZERO_COPY),
-                "the one-shot is exact, its input copied");
+  static_assert(
+      ALGORITHM == Algorithm::two_shot || (!CONTIGUOUS && !TAIL && !ZERO_COPY),
+      "the one-shot's input is copied, its last group whole");
   static_assert(!ZERO_COPY || !QUANTIZE_INT4, "zero-copy is exact");
   if constexpr (ALGORITHM == Algorithm::one_shot)
-    all_reduce_simple_pull_one_shot<BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
+    all_reduce_simple_pull_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
+                                    THREADS_PER_BLOCK, WORLD>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, buffers);
   else
