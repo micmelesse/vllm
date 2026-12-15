@@ -338,19 +338,37 @@ __host__ __device__ constexpr int lamport_elems_per_exchange(
   return two_shot ? world * elems_per_part : elems_per_part;
 }
 
-// LAMPORT'S INT4 UNIT. A thread takes a whole group (kInt4Group values,
-// kLamportInt4BytesPerThread input bytes), so its scale needs no other lane:
-// the group's words, then a word with its scale, 20 bytes for 64. A wave's
-// units in an inbox row: lane l's words at 16 l, its scale's word at
-// kWaveSize * 16 + 4 l. The format reserves the 2-byte 0xffff (the sentinel):
-// in a word it is four values at the highest level, and goes as 0xfffe, the
-// first of them a level lower; a scale's, a NaN, goes as 0x7fff.
-constexpr int kLamportInt4BytesPerThread = 2 * kInt4Group;
-constexpr int kLamportInt4RowBytes =
-    kWaveSize * (kInt4GroupPacks * kInt4WordBytes + kInt4WordBytes);
-struct LamportInt4Unit {
-  uint32_t words[kInt4GroupPacks + 1];
+// LAMPORT'S UNIT, what its data is seen to arrive by: an exact pack
+// (kPackBytes), or an INT4 group (kInt4Group values: a word a pack, then the
+// scale), so a thread has the whole of each of its units. A thread's unit u is
+// the part's unit lane + u * kWaveSize. A row of an inbox holds the units'
+// packs (INT4: words), 16 bytes a unit, then INT4's scales, 2 bytes a unit.
+template <bool QUANTIZE_INT4>
+inline constexpr int kLamportUnitBytes =
+    QUANTIZE_INT4 ? kInt4GroupPacks * kPackBytes : kPackBytes;
+constexpr int kLamportWordsBytes = 16;
+template <int WORDS>
+struct alignas(WORDS % 4 == 0 ? 16 : 4) LamportUnit {
+  uint32_t words[WORDS];
 };
+// A thread's units, the kernel's for this rank's own sum.
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD>
+struct LamportUnits {
+  LamportUnit<QUANTIZE_INT4 ? kInt4GroupPacks + 1 : kPackBytes / 4>
+      units[BYTES_PER_THREAD / kLamportUnitBytes<QUANTIZE_INT4>];
+};
+__host__ __device__ constexpr int lamport_row_bytes(bool quantize_int4,
+                                                    int bytes_per_thread) {
+  return kWaveSize * (quantize_int4 ? bytes_per_thread / kInt4GroupPacks +
+                                          bytes_per_thread / (2 * kInt4Group) *
+                                              kInt4ScaleBytes
+                                    : bytes_per_thread);
+}
+__host__ __device__ constexpr bool lamport_bytes_per_thread_fits(
+    bool quantize_int4, int bytes_per_thread) {
+  return quantize_int4 ? bytes_per_thread == 2 * kInt4Group
+                       : bytes_per_thread == 16 || bytes_per_thread == 32;
+}
 
 // A fused op's bytes a thread on Lamport: what its span is made of. An INT4
 // thread moves 64 bytes of the all-reduce, more than the op's trip wants.
@@ -359,137 +377,78 @@ __host__ __device__ constexpr int lamport_op_bytes_per_thread(
   return bytes_per_thread > 32 ? 32 : bytes_per_thread;
 }
 
-// A group's values, from the tensor: pack q of the group is pack
-// `first_pack + q` of the piece at `offset`, one past the piece's `packs` its
-// last. Read at 2-byte alignment, as Lamport's exact packs are.
-template <typename DTYPE>
-DINLINE void lamport_int4_load(DTYPE (&values)[kInt4GroupPacks][8],
-                               const DTYPE* input_ptr, int64_t input_stride_m,
-                               int64_t input_stride_n, int size_n, int offset,
-                               int first_pack, int packs) {
-  static_assert(sizeof(DTYPE) == 2, "a pack is 8 values of 2 bytes");
-  using Unaligned = u32x4 __attribute__((aligned(2)));
+// THE SENTINEL, the 2-byte 0xffff, is never sent: a half of a unit's words
+// that is one is changed. An exact element, a NaN, goes as 0x7fff, a NaN too,
+// and so does an INT4 scale; in an INT4 word it is four values at the highest
+// level, the first of which goes a level lower.
+template <bool QUANTIZE_INT4, int WORDS>
+DINLINE void clear_sentinel(uint32_t (&unit)[WORDS]) {
 #pragma unroll
-  for (int q = 0; q < kInt4GroupPacks; ++q) {
-    const int pack = min(first_pack + q, packs - 1);
-    const int64_t e = int64_t{offset} + int64_t{pack} * 8;
-    const DTYPE* at = input_ptr + e * input_stride_n;
-    if (input_stride_m != int64_t{size_n} * input_stride_n) {
-      const int64_t row = e / size_n;
-      at = input_ptr + row * input_stride_m +
-           (e - row * size_n) * input_stride_n;
-    }
-    const u32x4 raw = *reinterpret_cast<const Unaligned*>(at);
-    __builtin_memcpy(&values[q], &raw, sizeof(raw));
+  for (int w = 0; w < WORDS; ++w) {
+    const uint32_t flip = QUANTIZE_INT4 && w < WORDS - 1 ? 0x1u : 0x8000u;
+    uint32_t m = 0;
+    if ((unit[w] & 0xffffu) == 0xffffu) m |= flip;
+    if ((unit[w] >> 16) == 0xffffu) m |= flip << 16;
+    unit[w] ^= m;
   }
 }
 
-template <typename T>
-DINLINE void lamport_int4_encode(const T (&values)[kInt4GroupPacks][8],
-                                 LamportInt4Unit& unit) {
-  uint32_t key = 0;
-#pragma unroll
-  for (int q = 0; q < kInt4GroupPacks; ++q)
-    key = max(key, quantization_extreme(values[q]));
-  const uint32_t scale_bits = quantization_scale(key);
-#pragma unroll
-  for (int q = 0; q < kInt4GroupPacks; ++q) {
-    uint32_t word = quantize(values[q], scale_bits);
-    if ((word & 0xffffu) == 0xffffu) word ^= 0x1u;
-    if ((word >> 16) == 0xffffu) word ^= 0x10000u;
-    unit.words[q] = word;
-  }
-  unit.words[kInt4GroupPacks] = scale_bits == 0xffffu ? 0x7fffu : scale_bits;
-}
-
-template <typename U>
-DINLINE void lamport_int4_decode(const LamportInt4Unit& unit,
-                                 U (&values)[kInt4GroupPacks][8]) {
-#pragma unroll
-  for (int q = 0; q < kInt4GroupPacks; ++q)
-    dequantize(unit.words[q], unit.words[kInt4GroupPacks], values[q]);
-}
-
-// A unit to a peer's inbox row: plain stores, as Lamport's exact ones.
-DINLINE void lamport_int4_store(const LamportInt4Unit& unit, char* row,
-                                int lane) {
-  *reinterpret_cast<u32x4*>(row + lane * 16) =
-      u32x4{unit.words[0], unit.words[1], unit.words[2], unit.words[3]};
-  *reinterpret_cast<uint32_t*>(row + kWaveSize * 16 + lane * 4) =
-      unit.words[kInt4GroupPacks];
-}
-
-// A unit from this rank's inbox row, loaded until no 2-byte half of it is the
-// sentinel, then the sentinel stored there again (polled_load and rearm, the
-// exact packs'). `polls` false loads and stores nothing.
-DINLINE void lamport_int4_poll(LamportInt4Unit& unit, char* row, bool polls,
-                               int lane) {
+// THE POLL (Lamport's): a thread's units of the row at `from`, those of the
+// `units` there are, loaded again until no 2-byte half of any is the sentinel:
+// the data is the signal. No limit and no abort, as AITER's. `polls` false
+// (the wave of this rank's own part) loads nothing.
+template <bool QUANTIZE_INT4, int UNITS, int WORDS>
+DINLINE void polled_load(LamportUnit<WORDS> (&got)[UNITS], const char* from,
+                         bool polls, int units, int lane) {
   bool missing;
   do {
     asm volatile("" ::: "memory");
     missing = false;
     if (polls) {
-      const u32x4 words = __builtin_nontemporal_load(
-          reinterpret_cast<const u32x4*>(row + lane * 16));
-      const uint32_t scale = __builtin_nontemporal_load(
-          reinterpret_cast<const uint32_t*>(row + kWaveSize * 16 + lane * 4));
 #pragma unroll
-      for (int q = 0; q < kInt4GroupPacks; ++q) unit.words[q] = words[q];
-      unit.words[kInt4GroupPacks] = scale;
+      for (int u = 0; u < UNITS; ++u) {
+        const int col = lane + u * kWaveSize;
+        if (col < units) {
+          const u32x4 words = __builtin_nontemporal_load(
+              reinterpret_cast<const u32x4*>(from) + col);
+          __builtin_memcpy(got[u].words, &words, sizeof(words));
+          if constexpr (QUANTIZE_INT4)
+            got[u].words[WORDS - 1] = __builtin_nontemporal_load(
+                reinterpret_cast<const uint16_t*>(
+                    from + UNITS * kWaveSize * kLamportWordsBytes) +
+                col);
 #pragma unroll
-      for (int q = 0; q <= kInt4GroupPacks; ++q) {
-        missing |= (unit.words[q] & 0xffffu) == 0xffffu;
-        missing |= (unit.words[q] >> 16) == 0xffffu;
+          for (int w = 0; w < WORDS; ++w) {
+            missing |= (got[u].words[w] & 0xffffu) == 0xffffu;
+            missing |= (got[u].words[w] >> 16) == 0xffffu;
+          }
+        }
       }
     }
   } while (missing);
-  if (polls) {
-    const u32x4 empty{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
-    __builtin_nontemporal_store(empty,
-                                reinterpret_cast<u32x4*>(row + lane * 16));
-    __builtin_nontemporal_store(
-        0xffffffffu,
-        reinterpret_cast<uint32_t*>(row + kWaveSize * 16 + lane * 4));
-  }
 }
 
-// LAMPORT INT4's step and rows (STEPS, constants.cuh), as the exact leaves
-// spell them out. The block's step, read once a launch by its first thread.
-DINLINE void lamport_int4_read_step(const LamportBuffers& buffers,
-                                    uint32_t& last_step) {
-  if (last_step != kStepNotRead) return;
-  __shared__ uint32_t shared_held;
-  if (threadIdx.x == 0 && threadIdx.y == 0)
-    shared_held =
-        buffers.steps.ptr[int64_t{blockIdx.x} * buffers.steps.stride_block];
-  __syncthreads();
-  last_step = shared_held;
-}
-DINLINE uint32_t lamport_int4_next_step(uint32_t step) {
-  return step == kLastStep ? 3u : step + 1u;
-}
-// The block's row of writer `writer`'s slot in `inbox`, in `step`'s bank.
-DINLINE char* lamport_int4_row(const LamportBuffers& buffers, void* inbox,
-                               int writer, uint32_t step) {
-  const int bank_rows = buffers.inbox.size_m / kLamportBanks;
-  if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
-      (writer < 0 || writer >= buffers.inbox.size_slot ||
-       static_cast<int>(blockIdx.x) >= bank_rows ||
-       static_cast<int>(blockIdx.x) >= buffers.steps.size_block ||
-       buffers.steps.size_wave != kStepWaves))
-    report_error(__FILE__, __LINE__);
-  return static_cast<char*>(inbox) +
-         int64_t{writer} * buffers.inbox.stride_slot * 2 +
-         (int64_t{blockIdx.x} +
-          int64_t{step % kLamportBanks} * int64_t{bank_rows}) *
-             buffers.inbox.stride_m * 2;
-}
-// The step the launch leaves the block, in every one of its slots.
-DINLINE void lamport_int4_write_step(const LamportBuffers& buffers,
-                                     uint32_t step) {
-  if (threadIdx.y == 0 && threadIdx.x < static_cast<uint32_t>(kStepWaves))
-    buffers.steps.ptr[int64_t{blockIdx.x} * buffers.steps.stride_block +
-                      int64_t{threadIdx.x} * buffers.steps.stride_wave] = step;
+// THE RE-ARM, after a poll: what it read is the sentinel again, so the bank's
+// next use waits for new data (Lamport's slot freed: no counters).
+template <bool QUANTIZE_INT4, int UNITS>
+DINLINE void rearm(char* from, bool polls, int units, int lane) {
+  const u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+  if (polls) {
+#pragma unroll
+    for (int u = 0; u < UNITS; ++u) {
+      const int col = lane + u * kWaveSize;
+      if (col < units) {
+        __builtin_nontemporal_store(sentinel,
+                                    reinterpret_cast<u32x4*>(from) + col);
+        if constexpr (QUANTIZE_INT4)
+          __builtin_nontemporal_store(
+              uint16_t{0xffffu},
+              reinterpret_cast<uint16_t*>(from + UNITS * kWaveSize *
+                                                     kLamportWordsBytes) +
+                  col);
+      }
+    }
+  }
 }
 
 // THE STAGE'S STORE of a pack (16 bytes or less) at `at`: element e of the

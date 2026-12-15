@@ -71,7 +71,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_simple_push_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, SimplePushBuffers& buffers,
     const ZeroCopyInputs& zero_copy_inputs, int r0, int r1) {
-  constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+  constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   constexpr int kElemsPerLaneGroup =
       static_cast<int>(primitives::common::elems_per_pass(
           true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
@@ -211,7 +211,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_simple_pull_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, SimplePullBuffers& buffers,
     const ZeroCopyInputs& zero_copy_inputs, int r0, int r1) {
-  constexpr int kElemsPerUnit = kSimpleUnitN<DTYPE, QUANTIZE_INT4>;
+  constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   constexpr int kElemsPerLaneGroup =
       static_cast<int>(primitives::common::elems_per_pass(
           true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
@@ -441,20 +441,12 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
           false, WORLD, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
   for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
     const int count = min(kElemsPerExchange, r1 * n - offset);
-    if constexpr (QUANTIZE_INT4) {
-      send_all::lamport_int4(input_ptr, input_stride_m, input_stride_n, m, n,
-                             buffers, last_step, offset, count);
-      recv_reduce::lamport_int4<DTYPE, WORLD>(
-          input_ptr, input_stride_m, input_stride_n, shared_stage,
-          int64_t{r0} * n, m, n, buffers, last_step, offset, count);
-    } else {
-      send_all::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-          offset, count);
-      recv_reduce::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          input_ptr, input_stride_m, input_stride_n, shared_stage,
-          int64_t{r0} * n, m, n, buffers, last_step, offset, count);
-    }
+    send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
+        offset, count);
+    recv_reduce::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+        input_ptr, input_stride_m, input_stride_n, shared_stage,
+        int64_t{r0} * n, m, n, buffers, last_step, offset, count);
   }
 }
 
@@ -473,31 +465,17 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
           true, WORLD, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
   for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
     const int count = min(kElemsPerExchange, r1 * n - offset);
-    if constexpr (QUANTIZE_INT4) {
-      const primitives::common::Part part = primitives::common::part(
-          offset, count, kInt4Group, WORLD, kElemsPerPart);
-      send::lamport_int4(input_ptr, input_stride_m, input_stride_n, m, n,
-                         buffers, last_step, part);
-      primitives::common::LamportInt4Unit own;
-      recv_reduce_send::lamport_int4<DTYPE, WORLD>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-          part, own);
-      recv::lamport_int4(shared_stage, int64_t{r0} * n, buffers, last_step,
-                         part, own);
-    } else {
-      const primitives::common::Part part = primitives::common::part(
-          offset, count, kPackBytes / static_cast<int>(sizeof(DTYPE)), WORLD,
-          kElemsPerPart);
-      send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(input_ptr, input_stride_m,
-                                                    input_stride_n, m, n,
-                                                    buffers, last_step, part);
-      u32x4 own[BYTES_PER_THREAD / 16];
-      recv_reduce_send::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-          part, own);
-      recv::lamport<DTYPE, WORLD, BYTES_PER_THREAD>(
-          shared_stage, int64_t{r0} * n, buffers, last_step, part, own);
-    }
+    const primitives::common::Part part = primitives::common::part(
+        offset, count, kUnitN<DTYPE, QUANTIZE_INT4>, WORLD, kElemsPerPart);
+    send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
+        part);
+    primitives::common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD> own;
+    recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
+        part, own);
+    recv::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+        shared_stage, int64_t{r0} * n, buffers, last_step, part, own);
   }
 }
 
@@ -532,11 +510,9 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
         int64_t block_output_stride_n, int block_output_size_m,
         int block_output_size_n, LamportBuffers buffers, int num_blocks,
         float eps, float output_eps) {
-  static_assert(
-      QUANTIZE_INT4
-          ? BYTES_PER_THREAD == primitives::common::kLamportInt4BytesPerThread
-          : BYTES_PER_THREAD == 16 || BYTES_PER_THREAD == 32,
-      "a Lamport part is 64 threads of 16 or 32 bytes, INT4 of 64");
+  static_assert(primitives::common::lamport_bytes_per_thread_fits(
+                    QUANTIZE_INT4, BYTES_PER_THREAD),
+                "a Lamport part is 64 threads of 16 or 32 bytes, INT4 of 64");
   // The op's, the block's threads by its own bytes a thread.
   constexpr int kElemsPerBlock =
       WORLD * kWaveSize *

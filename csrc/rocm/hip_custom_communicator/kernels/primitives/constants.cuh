@@ -66,7 +66,7 @@ constexpr int kInt4GroupPacks = kInt4Group / (2 * kInt4WordBytes);
 
 // The unit a Simple range is cut in: a pack (exact) or a group (INT4).
 template <typename DTYPE, bool QUANTIZE_INT4>
-inline constexpr int kSimpleUnitN =
+inline constexpr int kUnitN =
     QUANTIZE_INT4 ? kInt4Group : kPackBytes / static_cast<int>(sizeof(DTYPE));
 
 // Whether an INT4 two-shot sums a tile in one lane group's registers, every

@@ -170,13 +170,10 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
 // packs, a wave's within an inbox row; INT4, a group, a wave's units within it.
 inline bool lamport_part_fits(const CommsState& s, int64_t bytes_per_thread,
                               bool quantize_int4) {
-  if (quantize_int4)
-    return bytes_per_thread ==
-               kernels::primitives::common::kLamportInt4BytesPerThread &&
-           kernels::primitives::common::kLamportInt4RowBytes <=
-               s.symmetric.lamport.slot_bytes;
-  return bytes_per_thread >= kPackBytes && bytes_per_thread % kPackBytes == 0 &&
-         s.device.wave_size * bytes_per_thread <=
+  const int bytes = static_cast<int>(bytes_per_thread);
+  return kernels::primitives::common::lamport_bytes_per_thread_fits(
+             quantize_int4, bytes) &&
+         kernels::primitives::common::lamport_row_bytes(quantize_int4, bytes) <=
              s.symmetric.lamport.slot_bytes;
 }
 

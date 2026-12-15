@@ -74,10 +74,10 @@ DINLINE uint32_t group_max(uint32_t value) {
 // THE INBOX'S UNIT here, held as 32-bit words: an exact pack (PACK_ELEMS
 // values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
 // pack (a word of 8 values, 4 bits each, and its group's scale: the group is
-// 4 lanes' packs).
+// 4 lanes' packs), or a Lamport INT4 group (4 words and their scale).
 template <typename DTYPE, bool QUANTIZE_INT4, int PACK_ELEMS>
 inline constexpr int kUnitWords =
-    QUANTIZE_INT4 ? 2
+    QUANTIZE_INT4 ? PACK_ELEMS / 8 + 1
     : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4 < 2
         ? 2
         : PACK_ELEMS * static_cast<int>(sizeof(DTYPE)) / 4;
@@ -93,10 +93,21 @@ DINLINE void encode(
     const T (&values)[PACK_ELEMS],
     uint32_t (&unit)[kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>]) {
   if constexpr (QUANTIZE_INT4) {
-    const uint32_t scale_bits = common::quantization_scale(
-        group_max(common::quantization_extreme(values)));
-    unit[0] = common::quantize(values, scale_bits);
-    unit[1] = scale_bits;
+    // A lane's group is its own (Lamport), or its 4 lanes' (LL).
+    constexpr int kPacks = PACK_ELEMS / 8;
+    T packs[kPacks][8];
+    __builtin_memcpy(packs, values, sizeof(packs));
+    uint32_t extreme = 0;
+#pragma unroll
+    for (int g = 0; g < kPacks; ++g)
+      extreme = max(extreme, common::quantization_extreme(packs[g]));
+    if constexpr (kPacks < kInt4GroupPacks) extreme = group_max(extreme);
+    const uint32_t scale_bits = common::quantization_scale(extreme);
+#pragma unroll
+    for (int g = 0; g < kPacks; ++g)
+      unit[g] = common::quantize(packs[g], scale_bits);
+    unit[kPacks] = scale_bits;
+    if constexpr (SENTINEL) common::clear_sentinel<QUANTIZE_INT4>(unit);
   } else {
     DTYPE rounded[PACK_ELEMS];
 #pragma unroll
@@ -108,13 +119,7 @@ DINLINE void encode(
     __builtin_memcpy(unit, rounded, sizeof(rounded));
     if constexpr (SENTINEL) {
       static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-#pragma unroll
-      for (int w = 0; w < kUnitWords<DTYPE, QUANTIZE_INT4, PACK_ELEMS>; ++w) {
-        uint32_t m = 0;
-        if ((unit[w] & 0xffffu) == 0xffffu) m |= 0x8000u;
-        if ((unit[w] >> 16) == 0xffffu) m |= 0x80000000u;
-        unit[w] ^= m;
-      }
+      common::clear_sentinel<QUANTIZE_INT4>(unit);
     }
   }
 }
@@ -342,25 +347,31 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
 // BYTES_PER_THREAD bytes of the range, whole packs, each a sentinel element
 // made 0x7fff: the data is the signal, so nothing is posted. Wave `rank` sends
 // nothing: recv_reduce_copy reads this rank's own copy from the input.
-template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int BYTES_PER_THREAD>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
                      uint32_t& last_step, int offset, int count) {
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-  static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
+  static_assert(
+      common::lamport_bytes_per_thread_fits(QUANTIZE_INT4, BYTES_PER_THREAD),
+      "a thread moves one or two packs, or an INT4 group");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize, "a wave is 64 threads");
 #endif
-  constexpr int kPacks = BYTES_PER_THREAD / 16;
+  // A thread's units (common.cuh, LAMPORT'S UNIT): an exact pack, or an INT4
+  // group of kPacks.
+  constexpr int kUnits =
+      BYTES_PER_THREAD / common::kLamportUnitBytes<QUANTIZE_INT4>;
   constexpr int kPackElems = 16 / static_cast<int>(sizeof(DTYPE));
-  constexpr int kWords = 4;
-  using Words =
-      __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
+  constexpr int kUnitElems = kUnitN<DTYPE, QUANTIZE_INT4>;
+  constexpr int kPacks = kUnitElems / kPackElems;
+  using Unit =
+      common::LamportUnit<kUnitWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
   (void)size_m;
-  // The range is a wave's packs; a thread's pack p is the range's pack
-  // lane + p * 64.
-  const int packs = min(kWaveSize * kPacks, count / kPackElems);
+  // The range is a wave's units, an INT4 range's last one cut at its end.
+  const int units =
+      min(kWaveSize * kUnits, (count + kUnitElems - kPackElems) / kUnitElems);
   const int lane = static_cast<int>(threadIdx.x);
   const int peer =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
@@ -373,27 +384,32 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
            protocol_buffers.inbox.size_m / kLamportBanks ||
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves ||
-       count > kWaveSize * kPacks * kPackElems || count % kPackElems != 0))
+       count > kWaveSize * kUnits * kUnitElems || count % kPackElems != 0))
     common::report_error(__FILE__, __LINE__);
 
   // This thread's packs of the range, read where they lie in the tensor:
   // before the step, so that the loads are on their way while the block's
   // first thread reads it.
-  Words mine[kPacks];
+  DTYPE mine[kUnits][kUnitElems] = {};
 #pragma unroll
-  for (int p = 0; p < kPacks; ++p) {
+  for (int u = 0; u < kUnits; ++u) {
+    const int col = lane + u * kWaveSize;
+    if (peer != self && col < units) {
 #pragma unroll
-    for (int j = 0; j < kWords; ++j) mine[p][j] = 0;
-    const int col = lane + p * kWaveSize;
-    if (peer != self && col < packs) {
-      const int64_t e = int64_t{offset} + int64_t{col} * kPackElems;
-      const DTYPE* at = input_ptr + e * input_stride_n;
-      if (input_stride_m != int64_t{size_n} * input_stride_n) {
-        const int64_t row = e / size_n;
-        at = input_ptr + row * input_stride_m +
-             (e - row * size_n) * input_stride_n;
+      for (int q = 0; q < kPacks; ++q) {
+        const int n = col * kPacks + q;
+        const int pack = n < count / kPackElems ? n : count / kPackElems - 1;
+        const int64_t e = int64_t{offset} + int64_t{pack} * kPackElems;
+        const DTYPE* at = input_ptr + e * input_stride_n;
+        if (input_stride_m != int64_t{size_n} * input_stride_n) {
+          const int64_t row = e / size_n;
+          at = input_ptr + row * input_stride_m +
+               (e - row * size_n) * input_stride_n;
+        }
+        unaligned_load(
+            reinterpret_cast<DTYPE(&)[kPackElems]>(mine[u][q * kPackElems]),
+            at);
       }
-      unaligned_load(mine[p], at);
     }
   }
 
@@ -425,51 +441,22 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
 
   // The range to the peer, at this rank's slot of its inbox.
   if (peer == self) return;
-  Words* const to = reinterpret_cast<Words*>(
-      protocol_buffers.inbox.ptrs[peer] + int64_t{self} * slot_bytes + in_slot);
+  char* const to = reinterpret_cast<char*>(protocol_buffers.inbox.ptrs[peer]) +
+                   int64_t{self} * slot_bytes + in_slot;
 #pragma unroll
-  for (int p = 0; p < kPacks; ++p) {
-    const int col = lane + p * kWaveSize;
-    if (col < packs) {
+  for (int u = 0; u < kUnits; ++u) {
+    const int col = lane + u * kWaveSize;
+    if (col < units) {
       // Encoded (no sentinel), then a plain store, not a non-temporal one:
       // 0.35 to 0.5 us a call.
-      DTYPE values[kPackElems];
-      __builtin_memcpy(values, &mine[p], sizeof(values));
-      uint32_t unit[kUnitWords<DTYPE, false, kPackElems>];
-      encode<DTYPE, false, kPackElems, true>(values, unit);
-      store(unit, to + col);
+      Unit unit;
+      encode<DTYPE, QUANTIZE_INT4, kUnitElems, true>(mine[u], unit.words);
+      store<QUANTIZE_INT4>(unit.words, to + col * common::kLamportWordsBytes,
+                           to +
+                               kUnits * kWaveSize * common::kLamportWordsBytes +
+                               col * kInt4ScaleBytes);
     }
   }
-}
-
-// The same in INT4: a thread a group (LAMPORT'S INT4 UNIT, common.cuh).
-template <typename DTYPE>
-DINLINE void lamport_int4(const DTYPE* input_ptr, int64_t input_stride_m,
-                          int64_t input_stride_n, int size_m, int size_n,
-                          const LamportBuffers& protocol_buffers,
-                          uint32_t& last_step, int offset, int count) {
-  static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-  (void)size_m;
-  const int lane = static_cast<int>(threadIdx.x);
-  const int peer =
-      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
-  const int self = protocol_buffers.rank;
-  const bool sends = peer != self && lane * kInt4Group < count;
-  DTYPE values[kInt4GroupPacks][8] = {};
-  if (sends)
-    common::lamport_int4_load(values, input_ptr, input_stride_m, input_stride_n,
-                              size_n, offset, lane * kInt4GroupPacks,
-                              count / 8);
-  common::lamport_int4_read_step(protocol_buffers, last_step);
-  if (!sends) return;
-  common::LamportInt4Unit unit;
-  common::lamport_int4_encode(values, unit);
-  common::lamport_int4_store(
-      unit,
-      common::lamport_int4_row(protocol_buffers,
-                               protocol_buffers.inbox.ptrs[peer], self,
-                               common::lamport_int4_next_step(last_step)),
-      lane);
 }
 
 // A simple_push one-shot send_all: each of the phase's tiles, loaded from the

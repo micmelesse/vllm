@@ -87,54 +87,6 @@ DINLINE void store(const U& unit, void* at, void* scale_at = nullptr,
   }
 }
 
-// THE POLLED LOAD, Lamport's load and its wait in one: this lane's packs at
-// `from` (pack p at lane + p * 64, those of the `packs` there are), loaded
-// again until no 2-byte half of any is the sentinel (0xffff): the data is the
-// signal. No limit and no abort, as AITER's. POLLS false (the wave of this
-// rank's own part) loads nothing.
-template <int PACKS, typename WORDS>
-DINLINE void polled_load(WORDS (&got)[PACKS], const WORDS* from, bool polls,
-                         int packs, int lane) {
-  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
-  bool missing;
-  do {
-    asm volatile("" ::: "memory");
-    missing = false;
-    if (polls) {
-#pragma unroll
-      for (int p = 0; p < PACKS; ++p) {
-        const int col = lane + p * kWaveSize;
-        if (col < packs) {
-          got[p] = __builtin_nontemporal_load(from + col);
-#pragma unroll
-          for (int j = 0; j < kWords; ++j) {
-            const uint32_t w = got[p][j];
-            missing |= (w & 0xffffu) == 0xffffu;
-            missing |= (w >> 16) == 0xffffu;
-          }
-        }
-      }
-    }
-  } while (missing);
-}
-
-// THE RE-ARM, after a polled load: what it read is the sentinel again, so the
-// bank's next use waits for new data (Lamport's slot freed: no counters).
-template <int PACKS, typename WORDS>
-DINLINE void rearm(WORDS* from, bool polls, int packs, int lane) {
-  constexpr int kWords = sizeof(WORDS) / sizeof(uint32_t);
-  WORDS sentinel;
-#pragma unroll
-  for (int j = 0; j < kWords; ++j) sentinel[j] = 0xffffffffu;
-  if (polls) {
-#pragma unroll
-    for (int p = 0; p < PACKS; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) __builtin_nontemporal_store(sentinel, from + col);
-    }
-  }
-}
-
 // THE UNALIGNED STORE, of a pack to the user's tensor: Lamport writes it at
 // 2-byte alignment.
 template <typename U>
@@ -778,31 +730,35 @@ DINLINE void simple_pull(DTYPE* output_ptr, int64_t output_stride_m,
 // element is the sentinel, then re-arms it, and stores it into the output at
 // part w. Wave `rank` polls nothing: its part is this rank's own sum, `own`,
 // recv_reduce_send's.
-template <typename DTYPE, int WORLD, int BYTES_PER_THREAD>
-DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
-                     int64_t output_stride_n, int size_m, int size_n,
-                     const LamportBuffers& protocol_buffers,
-                     uint32_t& last_step, const common::Part& part,
-                     const u32x4 (&own)[BYTES_PER_THREAD / 16]) {
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int BYTES_PER_THREAD>
+DINLINE void lamport(
+    DTYPE* output_ptr, int64_t output_stride_m, int64_t output_stride_n,
+    int size_m, int size_n, const LamportBuffers& protocol_buffers,
+    uint32_t& last_step, const common::Part& part,
+    const common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD>& own) {
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
-  static_assert(BYTES_PER_THREAD % 16 == 0, "a thread moves whole packs");
+  static_assert(
+      common::lamport_bytes_per_thread_fits(QUANTIZE_INT4, BYTES_PER_THREAD),
+      "a thread moves one or two packs, or an INT4 group");
   static_assert(kWaveSize >= kStepWaves, "a wave writes the block's steps");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize, "a wave is 64 threads");
 #endif
-  constexpr int kPacks = BYTES_PER_THREAD / 16;
+  // A thread's units (common.cuh, LAMPORT'S UNIT): an exact pack, or an INT4
+  // group of kPacks.
+  constexpr int kUnits =
+      BYTES_PER_THREAD / common::kLamportUnitBytes<QUANTIZE_INT4>;
   constexpr int kPackElems = 16 / static_cast<int>(sizeof(DTYPE));
-  constexpr int kWords = 4;
-  using Words =
-      __attribute__((__vector_size__(kWords * sizeof(uint32_t)))) uint32_t;
+  constexpr int kUnitElems = kUnitN<DTYPE, QUANTIZE_INT4>;
+  constexpr int kPacks = kUnitElems / kPackElems;
+  using Unit = common::LamportUnit<kUnitWords<QUANTIZE_INT4>>;
   (void)size_m;
   // THE STEP'S PARTS (common.cuh, PART), the kernel's: part w is peer w's,
-  // elems_per_part long, whole packs, the last cut at the step's end. A wave
-  // moves a part's first `packs` packs; a thread's pack p is the part's pack
-  // lane + p * 64.
+  // elems_per_part long, whole units, the last cut at the step's end. A wave
+  // moves a part's first `units` units.
   const int offset = part.offset, count = part.count;
   const int elems_per_part = part.elems_per_part;
-  const int packs = min(kWaveSize * kPacks, elems_per_part / kPackElems);
+  const int units = min(kWaveSize * kUnits, elems_per_part / kUnitElems);
   const int lane = static_cast<int>(threadIdx.x);
   const int peer =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
@@ -815,7 +771,7 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
            protocol_buffers.inbox.size_m / kLamportBanks ||
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves ||
-       elems_per_part > kWaveSize * kPacks * kPackElems ||
+       elems_per_part > kWaveSize * kUnits * kUnitElems ||
        count % kPackElems != 0))
     common::report_error(__FILE__, __LINE__);
 
@@ -850,36 +806,37 @@ DINLINE void lamport(DTYPE* output_ptr, int64_t output_stride_m,
   // No limit and no abort, as AITER's. The wave of this rank's own part
   // polls nothing: recv_reduce_send wrote it. (The old leaves' shape, three
   // blocks each gated on the peer, as in recv_reduce_send.)
-  Words got[kPacks];
-#pragma unroll
-  for (int p = 0; p < kPacks; ++p)
-#pragma unroll
-    for (int j = 0; j < kWords; ++j) got[p][j] = 0;
-  Words* const from = reinterpret_cast<Words*>(
-      protocol_buffers.inbox.own + int64_t{peer} * slot_bytes + in_slot);
-  polled_load(got, from, peer != self, packs, lane);
-  rearm<kPacks>(from, peer != self, packs, lane);
+  Unit got[kUnits] = {};
+  char* const from = reinterpret_cast<char*>(protocol_buffers.inbox.own) +
+                     int64_t{peer} * slot_bytes + in_slot;
+  common::polled_load<QUANTIZE_INT4>(got, from, peer != self, units, lane);
+  common::rearm<QUANTIZE_INT4, kUnits>(from, peer != self, units, lane);
 
   // Peer w's sum is part w of the range, written where it lies in the tensor.
   if (peer == self) {
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) __builtin_memcpy(&got[p], &own[p], 16);
+    for (int u = 0; u < kUnits; ++u) got[u] = own.units[u];
   }
   {
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int col = lane + p * kWaveSize;
-      if (col < packs) {
-        const int n = peer * (elems_per_part / kPackElems) + col;
-        if (n < count / kPackElems) {
-          const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
-          DTYPE* to = output_ptr + e * output_stride_n;
-          if (output_stride_m != int64_t{size_n} * output_stride_n) {
-            const int64_t row = e / size_n;
-            to = output_ptr + row * output_stride_m +
-                 (e - row * size_n) * output_stride_n;
+    for (int u = 0; u < kUnits; ++u) {
+      const int col = lane + u * kWaveSize;
+      if (col < units) {
+        DTYPE values[kPacks][kPackElems];
+        decode<DTYPE, QUANTIZE_INT4>(got[u].words, values);
+#pragma unroll
+        for (int q = 0; q < kPacks; ++q) {
+          const int n = peer * (elems_per_part / kPackElems) + col * kPacks + q;
+          if (n < count / kPackElems) {
+            const int64_t e = int64_t{offset} + int64_t{n} * kPackElems;
+            DTYPE* to = output_ptr + e * output_stride_n;
+            if (output_stride_m != int64_t{size_n} * output_stride_n) {
+              const int64_t row = e / size_n;
+              to = output_ptr + row * output_stride_m +
+                   (e - row * size_n) * output_stride_n;
+            }
+            unaligned_store(values[q], to);
           }
-          unaligned_store(got[p], to);
         }
       }
     }
