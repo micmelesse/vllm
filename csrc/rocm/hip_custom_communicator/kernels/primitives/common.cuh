@@ -344,6 +344,22 @@ __host__ __device__ constexpr int lamport_elems_per_exchange(
   return two_shot ? world * elems_per_part : elems_per_part;
 }
 
+// THE SENTINEL, the 2-byte 0xffff, is never sent: a half of a unit's words
+// that is one is changed. An exact element, a NaN, goes as 0x7fff, a NaN too,
+// and so does an INT4 scale; in an INT4 word it is four values at the highest
+// level, the first of which goes a level lower.
+template <bool QUANTIZE_INT4, int WORDS>
+DINLINE void clear_sentinel(uint32_t (&unit)[WORDS]) {
+#pragma unroll
+  for (int w = 0; w < WORDS; ++w) {
+    const uint32_t flip = QUANTIZE_INT4 && w < WORDS - 1 ? 0x1u : 0x8000u;
+    uint32_t m = 0;
+    if ((unit[w] & 0xffffu) == 0xffffu) m |= flip;
+    if ((unit[w] >> 16) == 0xffffu) m |= flip << 16;
+    unit[w] ^= m;
+  }
+}
+
 // A PACK'S UNIT, held as 32-bit words: an exact pack (PACK_ELEMS
 // values; an LL pack is a line's payload, 8 bytes or less) or an LL INT4
 // pack (a word of 8 values, 4 bits each, and its group's scale: the group is
@@ -712,22 +728,6 @@ __host__ __device__ constexpr bool lamport_bytes_per_thread_fits(
 __host__ __device__ constexpr int lamport_op_bytes_per_thread(
     int bytes_per_thread) {
   return bytes_per_thread > 32 ? 32 : bytes_per_thread;
-}
-
-// THE SENTINEL, the 2-byte 0xffff, is never sent: a half of a unit's words
-// that is one is changed. An exact element, a NaN, goes as 0x7fff, a NaN too,
-// and so does an INT4 scale; in an INT4 word it is four values at the highest
-// level, the first of which goes a level lower.
-template <bool QUANTIZE_INT4, int WORDS>
-DINLINE void clear_sentinel(uint32_t (&unit)[WORDS]) {
-#pragma unroll
-  for (int w = 0; w < WORDS; ++w) {
-    const uint32_t flip = QUANTIZE_INT4 && w < WORDS - 1 ? 0x1u : 0x8000u;
-    uint32_t m = 0;
-    if ((unit[w] & 0xffffu) == 0xffffu) m |= flip;
-    if ((unit[w] >> 16) == 0xffffu) m |= flip << 16;
-    unit[w] ^= m;
-  }
 }
 
 // THE POLL (Lamport's): a thread's units of the row at `from`, those of the
