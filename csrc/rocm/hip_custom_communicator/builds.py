@@ -846,8 +846,8 @@ class AllReduceAddRmsNormLamportInstance:
 
 # The all-reduce with RMSNorm on LL: its one-shot, as the all-reduce's, a block
 # groups of threads (LL'S GROUPS), a group's pass its threads by
-# bytes_per_thread; the op's span is the block's threads. Exact: the fused
-# one-shot is.
+# bytes_per_thread; the op's span is the block's threads. Exact or
+# INT4.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLlBuild:
     algorithm: str
@@ -918,6 +918,7 @@ class AllReduceAddRmsNormLlInstance:
     def format_template(self) -> str:
         b = self.build
         args = (
+            str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.peers_per_group),
@@ -1309,8 +1310,8 @@ class AllReduceAddAttnResRmsNormLamportInstance:
 
 # The all-reduce with AttnRes and RMSNorm on LL: its one-shot, as the
 # all-reduce's, a block groups of threads (LL'S GROUPS), a group's pass its
-# threads by bytes_per_thread; the op's span is the block's threads. Exact:
-# the fused one-shot is.
+# threads by bytes_per_thread; the op's span is the block's threads. Exact
+# or INT4.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLlBuild:
     algorithm: str
@@ -1376,6 +1377,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
     def format_template(self) -> str:
         b = self.build
         args = (
+            str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.peers_per_group),
@@ -2258,10 +2260,8 @@ def decode_all_reduce_add_rms_norm_ll(
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
     match config["quantization"]:
-        case "exact" as quantization:
+        case "exact" | "int4" as quantization:
             pass
-        case "int4":
-            return Int4NotTwoShotError(at, algorithm)
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
@@ -2388,10 +2388,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
         case value:
             return ConfigFieldRefusedError(at, "algorithm", value)
     match config["quantization"]:
-        case "exact" as quantization:
+        case "exact" | "int4" as quantization:
             pass
-        case "int4":
-            return Int4NotTwoShotError(at, algorithm)
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:

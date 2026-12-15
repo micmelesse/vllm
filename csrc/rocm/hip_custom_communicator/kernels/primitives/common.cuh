@@ -317,17 +317,20 @@ __host__ __device__ constexpr int rows_per_step(int bytes_per_step,
 }
 
 // AN EXCHANGE, in elements: what LL's or Lamport's round moves. LL: a
-// group's pass, whole packs; Lamport: a wave's part (one-shot), a part a peer
-// (two-shot).
-__host__ __device__ constexpr int ll_elems_per_exchange(int threads_per_group,
+// group's pass, whole packs (INT4: whole groups); Lamport: a wave's part
+// (one-shot), a part a peer (two-shot).
+__host__ __device__ constexpr int ll_elems_per_exchange(bool quantize_int4,
+                                                        int threads_per_group,
                                                         int bytes_per_thread,
                                                         int elem_bytes) {
-  const int elems_per_pack =
-      (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
-      elem_bytes;
-  return (threads_per_group * bytes_per_thread / elem_bytes + elems_per_pack -
+  const int elems_per_unit =
+      quantize_int4
+          ? kInt4Group
+          : (kPackBytes < kLinePayloadBytes ? kPackBytes : kLinePayloadBytes) /
+                elem_bytes;
+  return (threads_per_group * bytes_per_thread / elem_bytes + elems_per_unit -
           1) /
-         elems_per_pack * elems_per_pack;
+         elems_per_unit * elems_per_unit;
 }
 __host__ __device__ constexpr int lamport_elems_per_exchange(
     bool two_shot, int world, int bytes_per_thread, int elem_bytes) {

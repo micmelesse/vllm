@@ -241,14 +241,14 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   }
 }
 
-// LL: the one-shot, exact. A block is WORLD / PEERS_PER_GROUP groups (rows)
-// of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
+// LL: the one-shot, exact or INT4. A block is WORLD / PEERS_PER_GROUP groups
+// (rows) of threads, each group PEERS_PER_GROUP peers'; a group's pass is its
 // threads by bytes_per_thread. An LL line is half data,
 // so a pack is no wider than a line's payload. The op's step takes the
 // block's threads flat.
-template <int BYTES_PER_THREAD, int THREADS_PER_BLOCK, int PEERS_PER_GROUP,
-          int WAVES_PER_EU, int BYTES_PER_STEP, int WORLD, typename DTYPE,
-          typename WEIGHT_DTYPE, bool RESIDUAL, bool CHUNKED>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int PEERS_PER_GROUP, int WAVES_PER_EU, int BYTES_PER_STEP, int WORLD,
+          typename DTYPE, typename WEIGHT_DTYPE, bool RESIDUAL, bool CHUNKED>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_rms_norm_ll(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -289,18 +289,19 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   // A step: as many of LL's exchanges (a group's pass: LL's inbox holds a
   // row a block) as cover the step's rows, then the op on them.
   constexpr int kElemsPerExchange = primitives::common::ll_elems_per_exchange(
-      kBlockX, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
+      QUANTIZE_INT4, kBlockX, BYTES_PER_THREAD,
+      static_cast<int>(sizeof(DTYPE)));
   for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
     const int r1 = min(row1, r0 + rows_per_step);
     for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
       const int count = min(kElemsPerExchange, r1 * n - offset);
-      send_all::ll<false, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
-                   kWaveSize, kPackBytes>(input_ptr, input_stride_m,
-                                          input_stride_n, m, n, buffers, offset,
-                                          count);
-      recv_reduce::ll<false, DTYPE, WORLD, kElemsPerGroup, kBlockX, kBlockY,
-                      kWaveSize, kPackBytes>(shared_stage, int64_t{r0} * n, m,
-                                             n, buffers, offset, count);
+      send_all::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
+                   kBlockY, kWaveSize, kPackBytes>(input_ptr, input_stride_m,
+                                                   input_stride_n, m, n,
+                                                   buffers, offset, count);
+      recv_reduce::ll<QUANTIZE_INT4, DTYPE, WORLD, kElemsPerGroup, kBlockX,
+                      kBlockY, kWaveSize, kPackBytes>(
+          shared_stage, int64_t{r0} * n, m, n, buffers, offset, count);
     }
     // THE OP, on the step's rows, their sums in the stage.
     add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerGroup,

@@ -826,7 +826,7 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   return std::nullopt;
 }
 
-// The op on LL: its one-shot, quantization (exact: the fused one-shot is) and
+// The op on LL: its one-shot, quantization (exact or INT4) and
 // knobs, as the all-reduce's: a block groups of threads, peers_per_group
 // peers each, a group's pass its threads by bytes_per_thread; the grid
 // blocks_per_grid blocks, a band of whole rows each, every block resident.
@@ -1032,8 +1032,9 @@ ErrorCode all_reduce_add_rms_norm_ll(
   // LL's buffers, as the all-reduce's: fixed lines, a row a block in each
   // bank (the arrival signal is in the data); none when a tile's lines pass a
   // row or the grid the rows.
-  const std::optional<LlBuffers> ll = common::layout_ll_buffers(
-      s, grid_x, elems_per_group, e, kPackBytes, false);
+  const std::optional<LlBuffers> ll =
+      common::layout_ll_buffers(s, grid_x, elems_per_group, e, kPackBytes,
+                                quantization == Quantization::int4);
   if (!ll) return common::error_code(Error::inbox_too_small);
   const auto launch = [&]<typename T, typename W>() {
     const auto typed =
