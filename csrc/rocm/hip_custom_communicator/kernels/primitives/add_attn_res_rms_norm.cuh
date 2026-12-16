@@ -485,12 +485,16 @@ DINLINE void row_in_registers(
         }
       }
     };
-    const int full = num_blocks / TILE_K * TILE_K;
+    // A shared row's last step holds up to TILE_K blocks beside the prefix, so
+    // a multiple of TILE_K blocks takes no step more for the prefix alone.
+    constexpr int kLast = SHARED_ROW ? TILE_K + 1 : TILE_K;
+    const int full =
+        (SHARED_ROW ? num_blocks - 1 : num_blocks) / TILE_K * TILE_K;
     for (int src0 = 0; src0 < full; src0 += TILE_K)
       softmax_step(src0, std::integral_constant<int, TILE_K>{},
                    std::false_type{});
-    // The blocks left over, fewer than TILE_K, go with the prefix.
-    one_below<TILE_K>(num_blocks - full, [&](auto left) {
+    // The blocks left over go with the prefix.
+    one_below<kLast>(num_blocks - full, [&](auto left) {
       softmax_step(full, left, std::true_type{});
     });
     float inv_den[ROWS];
@@ -1344,11 +1348,189 @@ DINLINE void add_attn_res_rms_norm(
   __syncthreads();
 }
 
+// A shared row of 1 to this many earlier blocks is FEW_BLOCKS: a kernel of its
+// own, which the host picks. In one kernel, each way costs the other registers.
+inline constexpr int kFewBlocks = 5;
+
+// The op on this block's part of a shared row with BLOCKS earlier blocks, few:
+// the row's one message holds each source's sum of squares and its product with
+// the weight, and the product of every two sources. The output is the sources'
+// weighted sum, so its sum of squares is theirs, weighted, and needs no second
+// message. Of more blocks the products cost more than that message.
+template <int BLOCKS, int THREADS, int WAVE_SIZE, typename DTYPE, int K, int P>
+DINLINE void shared_row_of_few_blocks(
+    const DTYPE (&sum)[K][P], int row_m, RowPart& row, int thread,
+    const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
+    int64_t blocks_stride_m, int64_t blocks_stride_r,
+    const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
+    const DTYPE* output_norm_weight_ptr, DTYPE* prefix_output_ptr,
+    int64_t prefix_output_stride_m, DTYPE* output_ptr, int64_t output_stride_m,
+    DTYPE* block_output_ptr, int64_t block_output_stride_m, int size_n,
+    float eps, float output_eps) {
+  using Pack = vec<DTYPE, P>;
+  constexpr int N = BLOCKS + 1;  // the sources: the blocks, then the prefix
+  const int packs = (row.last - row.first) / P;
+  // This thread's packs of a row; one past the part reads the part's last, and
+  // is neither summed nor stored.
+  const auto load = [&](DTYPE(&to)[K][P], const DTYPE* from) {
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = thread + q * THREADS;
+      int64_t at = row.first / P + (column < packs ? column : packs - 1);
+      asm volatile("" : "+v"(at));
+      const Pack* const pack = reinterpret_cast<const Pack*>(from) + at;
+      Pack loaded;
+      if constexpr (sizeof(Pack) == 16) {
+        const u32x4 raw = *(const global_u32x4*)(pack);
+        __builtin_memcpy(&loaded, &raw, 16);
+      } else {
+        loaded = *pack;
+      }
+      __builtin_memcpy(to[q], &loaded, sizeof(loaded));
+    }
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+  };
+  const auto store = [&](DTYPE* to, const DTYPE(&from)[K][P]) {
+#pragma unroll
+    for (int q = 0; q < K; ++q) {
+      const int column = thread + q * THREADS;
+      if (column >= packs) continue;
+      Pack stored;
+      __builtin_memcpy(&stored, from[q], sizeof(stored));
+      reinterpret_cast<Pack*>(to + row.first)[column] = stored;
+    }
+  };
+
+  DTYPE source[N][K][P];
+  DTYPE(&prefix)[K][P] = source[BLOCKS];
+  if (prefix_ptr != nullptr) {
+    load(prefix, prefix_ptr + row_m * prefix_stride_m);
+#pragma unroll
+    for (int k = 0; k < K; ++k)
+#pragma unroll
+      for (int j = 0; j < P; ++j)
+        prefix[k][j] = static_cast<DTYPE>(static_cast<float>(prefix[k][j]) +
+                                          static_cast<float>(sum[k][j]));
+  } else {
+    __builtin_memcpy(prefix, sum, sizeof(sum));
+  }
+  store(prefix_output_ptr + row_m * prefix_output_stride_m, prefix);
+  if (block_output_ptr != nullptr)
+    store(block_output_ptr + row_m * block_output_stride_m, prefix);
+  DTYPE norm_weight[K][P], qk_weight[K][P];
+  load(norm_weight, norm_weight_ptr);
+  load(qk_weight, qk_weight_ptr);
+#pragma unroll
+  for (int s = 0; s < BLOCKS; ++s)
+    load(source[s], blocks_ptr + s * blocks_stride_r + row_m * blocks_stride_m);
+
+  // For each source, its squares, then its product with the weight; then the
+  // product of each two.
+  float sums[2 * N + N * (N - 1) / 2];
+#pragma unroll
+  for (float& value : sums) value = 0.0f;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const bool in_row = thread + k * THREADS < packs;
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      const float weight = static_cast<float>(norm_weight[k][j]) *
+                           static_cast<float>(qk_weight[k][j]);
+      int pair = 2 * N;
+#pragma unroll
+      for (int s = 0; s < N; ++s) {
+        // Selected, never multiplied: a pack past the row may not be finite.
+        const float x = in_row ? static_cast<float>(source[s][k][j]) : 0.0f;
+        sums[2 * s] = fmaf(x, x, sums[2 * s]);
+        sums[2 * s + 1] = fmaf(x, in_row ? weight : 0.0f, sums[2 * s + 1]);
+#pragma unroll
+        for (int t = 0; t < s; ++t, ++pair)
+          sums[pair] =
+              fmaf(x, in_row ? static_cast<float>(source[t][k][j]) : 0.0f,
+                   sums[pair]);
+      }
+    }
+  }
+  shared_row_sum<WAVE_SIZE, THREADS>(sums, row, thread);
+
+  // The softmax's share of each source.
+  const float inv_hidden = 1.0f / static_cast<float>(size_n);
+  float share[N], most = -INFINITY, shares = 0.0f;
+#pragma unroll
+  for (int s = 0; s < N; ++s) {
+    share[s] = sums[2 * s + 1] * rsqrtf(sums[2 * s] * inv_hidden + eps);
+    most = fmaxf(most, share[s]);
+  }
+#pragma unroll
+  for (int s = 0; s < N; ++s) {
+    share[s] = __expf(share[s] - most);
+    shares += share[s];
+  }
+  const float inv_shares = 1.0f / shares;
+#pragma unroll
+  for (int s = 0; s < N; ++s) share[s] *= inv_shares;
+  float mixed[K][P];
+#pragma unroll
+  for (int k = 0; k < K; ++k)
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      mixed[k][j] = 0.0f;
+#pragma unroll
+      for (int s = 0; s < N; ++s)
+        mixed[k][j] =
+            fmaf(static_cast<float>(source[s][k][j]), share[s], mixed[k][j]);
+    }
+
+  DTYPE output[K][P];
+  if (output_norm_weight_ptr != nullptr) {
+    DTYPE output_norm_weight[K][P];
+    load(output_norm_weight, output_norm_weight_ptr);
+    float squares[1] = {0.0f}, alone = 0.0f;
+    int pair = 2 * N;
+#pragma unroll
+    for (int s = 0; s < N; ++s) {
+      float with = share[s] * sums[2 * s];
+      alone = fmaf(share[s], with, alone);
+#pragma unroll
+      for (int t = 0; t < s; ++t) with += 2.0f * share[t] * sums[pair++];
+      squares[0] = fmaf(share[s], with, squares[0]);
+    }
+    // Sources that cancel leave the rounding of what cancelled: their output is
+    // summed itself. Every block of the row holds these same sums, so all of
+    // them choose alike.
+    if (!(squares[0] > alone * 0x1p-6f)) {
+      squares[0] = 0.0f;
+#pragma unroll
+      for (int k = 0; k < K; ++k)
+        if (thread + k * THREADS < packs)
+#pragma unroll
+          for (int j = 0; j < P; ++j)
+            squares[0] = fmaf(mixed[k][j], mixed[k][j], squares[0]);
+      shared_row_sum<WAVE_SIZE, THREADS>(squares, row, thread);
+    }
+    const float scale = rsqrtf(squares[0] * inv_hidden + output_eps);
+#pragma unroll
+    for (int k = 0; k < K; ++k)
+#pragma unroll
+      for (int j = 0; j < P; ++j)
+        output[k][j] = static_cast<DTYPE>(
+            mixed[k][j] * scale * static_cast<float>(output_norm_weight[k][j]));
+  } else {
+#pragma unroll
+    for (int k = 0; k < K; ++k)
+#pragma unroll
+      for (int j = 0; j < P; ++j)
+        output[k][j] = static_cast<DTYPE>(mixed[k][j]);
+  }
+  store(output_ptr + row_m * output_stride_m, output);
+}
+
 // The op on this block's part of row `row_m`, whose sums are in the stage from
 // its start: the part is in the block's registers (the host checks it), and the
 // row's sums are the row's blocks' (A SHARED ROW).
-template <int TILE_K, typename DTYPE, int ELEMS_PER_BLOCK, int BLOCK_X,
-          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+template <bool FEW_BLOCKS, int TILE_K, typename DTYPE, int ELEMS_PER_BLOCK,
+          int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
 DINLINE void add_attn_res_rms_norm_shared_row(
     int row_m, RowPart& row, const DTYPE* shared_stage, const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -1374,12 +1556,23 @@ DINLINE void add_attn_res_rms_norm_shared_row(
         shared_stage)[column < packs ? column : packs - 1];
     __builtin_memcpy(sum[0][q], &loaded, sizeof(loaded));
   }
-  row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, true>(
-      sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
-      blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
-      prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
-      block_output_ptr, block_output_stride_m, size_m, size_n, row_m,
-      num_blocks, eps, output_eps, row);
+  if constexpr (FEW_BLOCKS) {
+    one_below<kFewBlocks>(num_blocks - 1, [&](auto below) {
+      shared_row_of_few_blocks<decltype(below)::value + 1, kThreads, WAVE_SIZE>(
+          sum[0], row_m, row, thread, prefix_ptr, prefix_stride_m, blocks_ptr,
+          blocks_stride_m, blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
+          output_norm_weight_ptr, prefix_output_ptr, prefix_output_stride_m,
+          output_ptr, output_stride_m, block_output_ptr, block_output_stride_m,
+          size_n, eps, output_eps);
+    });
+  } else {
+    row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, true>(
+        sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+        blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
+        block_output_ptr, block_output_stride_m, size_m, size_n, row_m,
+        num_blocks, eps, output_eps, row);
+  }
   // Every thread's reads of the stage done: the next row may store into it.
   __syncthreads();
 }

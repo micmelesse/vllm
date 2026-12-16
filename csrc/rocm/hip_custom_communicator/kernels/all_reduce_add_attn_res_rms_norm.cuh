@@ -543,7 +543,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU,
           int BYTES_PER_STEP, int WORLD, typename DTYPE, bool CHUNKED,
-          bool SHARED_ROW>
+          bool SHARED_ROW, bool FEW_BLOCKS>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_lamport(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -614,7 +614,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
             input_ptr, input_stride_m, input_stride_n, m, n, shared_part,
             buffers, last_step, r * n + row.first, r * n + row.last);
       add_attn_res_rms_norm_shared_row<
-          ATTN_RES_BLOCKS_PER_STEP, DTYPE, kElemsPerBlock,
+          FEW_BLOCKS, ATTN_RES_BLOCKS_PER_STEP, DTYPE, kElemsPerBlock,
           THREADS_PER_BLOCK / WORLD, WORLD, kWaveSize, kPackBytes>(
           r, row, shared_part, prefix_ptr, prefix_stride_m, blocks_ptr,
           blocks_stride_m, blocks_stride_r, norm_weight_ptr, qk_weight_ptr,

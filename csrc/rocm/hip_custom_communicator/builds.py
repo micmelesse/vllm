@@ -1299,7 +1299,7 @@ class AllReduceAddAttnResRmsNormLamportBuild:
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
         return [
             AllReduceAddAttnResRmsNormLamportInstance(
-                self, world, dtype, chunked, shared_row
+                self, world, dtype, chunked, shared_row, few_blocks
             )
             for dtype in DTYPES
             for world in WORLDS
@@ -1309,7 +1309,12 @@ class AllReduceAddAttnResRmsNormLamportBuild:
                 self.threads_per_block,
                 self.quantization == "int4",
             )
-            for chunked, shared_row in ((True, False), (False, False), (False, True))
+            for chunked, shared_row, few_blocks in (
+                (True, False, False),
+                (False, False, False),
+                (False, True, False),
+                (False, True, True),
+            )
         ]
 
     @staticmethod
@@ -1341,6 +1346,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
     dtype: str
     chunked: bool
     shared_row: bool
+    few_blocks: bool
 
     def format_template(self) -> str:
         b = self.build
@@ -1356,6 +1362,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             format_cpp_type(self.dtype),
             str(self.chunked).lower(),
             str(self.shared_row).lower(),
+            str(self.few_blocks).lower(),
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
@@ -1379,7 +1386,8 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             f".chunked = {str(self.chunked).lower()}, "
-            f".shared_row = {str(self.shared_row).lower()},\n"
+            f".shared_row = {str(self.shared_row).lower()}, "
+            f".few_blocks = {str(self.few_blocks).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
             f"             &{self.format_template()}))}},"

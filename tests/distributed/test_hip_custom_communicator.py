@@ -424,7 +424,7 @@ def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
                     want = rms_norm(summed, out_weight, EPS)
                     check(got, want, config, (rows,))
                     continue
-                for num_blocks in (0, 1, 3, 4, 5, 8):
+                for num_blocks in (0, 1, 2, 3, 4, 5, 8):
                     for with_prefix in (True, False):
                         write_index = -1 if with_prefix else num_blocks
                         got_blocks, want_blocks = blocks.clone(), blocks.clone()
@@ -443,6 +443,24 @@ def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
                         check(got, want, config, where)
                         check(got_prefix, want_prefix, config, where)
                         check(got_blocks, want_blocks, config, where)
+                # Sources that cancel but for two elements a row, weighed alike: the
+                # output's norm is those elements', below the rounding of theirs.
+                g = torch.Generator(device=device).manual_seed(5)
+                alone = torch.randn(rows, HIDDEN, generator=g, device=device)
+                alone = (alone * 50).to(dtype)
+                against = blocks.clone()
+                against[:, 0] = -alone
+                against[:, 0, 5::4000] += 4
+                still, even = torch.zeros_like(x), torch.zeros_like(qk_weight)
+                _, got = comm.all_reduce_add_attn_res_rms_norm(
+                    still, alone, against.clone(), norm_weight, even, out_weight, 1,
+                    -1, ATTN_RES_EPS, EPS, config=config,
+                )  # fmt: skip
+                want = attn_res(
+                    alone.clone(), still, against.clone(), norm_weight, even,
+                    out_weight, 1, -1, ATTN_RES_EPS, EPS,
+                )  # fmt: skip
+                check(got, want, config, (rows, "sources that cancel"))
                 _check_state(comm, group, (rows, config))
 
     _on_ranks(monkeypatch, tp_size, "exact", body)

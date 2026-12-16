@@ -964,6 +964,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
                      static_cast<int>(kPackBytes / e)))
       return common::error_code(Error::row_past_step);
   }
+  // A shared row of few earlier blocks has a kernel of its own.
+  const bool few_blocks =
+      shared_row && num_blocks > 0 &&
+      num_blocks <= kernels::primitives::add_attn_res_rms_norm::kFewBlocks;
   const bool chunked =
       !shared_row &&
       n > kernels::primitives::common::elems_per_span(
@@ -983,7 +987,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
         i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked && i.shared_row == shared_row)
+        i.dtype == dtype && i.chunked == chunked &&
+        i.shared_row == shared_row && i.few_blocks == few_blocks)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
