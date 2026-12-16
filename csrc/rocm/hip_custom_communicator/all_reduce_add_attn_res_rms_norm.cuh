@@ -956,8 +956,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     const int64_t step_n = bytes_per_step / e;
     const int64_t parts = (n + step_n - 1) / step_n;
     const int64_t part_n = ((n + parts - 1) / parts + unit - 1) / unit * unit;
-    if (parts >
-            kernels::primitives::add_attn_res_rms_norm::RowPart::kMaxParts ||
+    if (parts > kernels::primitives::common::RowPart::kMaxParts ||
         part_n > step_n || part_n * (parts - 1) >= n || grid_x < parts ||
         part_n > kernels::primitives::common::elems_per_span(
                      static_cast<int>(tile_n), static_cast<int>(threads),

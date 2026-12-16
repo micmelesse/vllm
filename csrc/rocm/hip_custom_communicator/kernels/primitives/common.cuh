@@ -829,4 +829,184 @@ DINLINE void stage_store(const U& unit, void* at) {
   *static_cast<Raw*>(at) = raw;
 }
 
+// The sum of a value over a wave's lanes, in every lane. Six rounds, each
+// adding a lane's partner's partial sum to its own: its pair's, its four's,
+// its eight's, its row of sixteen's, then the row before's, then the half
+// before's. The wave's last lane then holds the whole sum, and every lane
+// reads it.
+DINLINE float wave_sum(float value) {
+  float total = value;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x142, 0xa, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x143, 0xc, 0xf, false)) +
+          total;
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+}
+
+// A SHARED ROW: a row of `parts` blocks, a part each, taken in step. Columns
+// [first, last) are this block's; the row's sums are every part's, added in the
+// parts' order, so the blocks of a row (and every rank) hold the same bits.
+// A part's sums go to the row's other blocks through `mailbox`, this rank's own
+// slot of its own Lamport inbox, which no exchange uses: a row a block, armed
+// with the sentinel, a column a sender, kSlots messages of kWords each.
+// A whole row is one part (whole_row).
+struct RowPart {
+  static constexpr int kMaxParts = 4, kSlots = 8, kWords = 32;
+  int first, last;
+  int part, parts, first_block;
+  char* mailbox;
+  int64_t row_bytes;
+  int sums;
+};
+
+// The block's columns are the whole row.
+DINLINE RowPart whole_row(int elems_per_row) {
+  RowPart row{};
+  row.last = elems_per_row;
+  row.parts = 1;
+  return row;
+}
+
+// The part of a shared row that is `block`'s: `parts` blocks in a row share
+// one, a step at most each, whole units.
+template <typename DTYPE>
+DINLINE RowPart row_part(int elems_per_row, int elems_per_step,
+                         int elems_per_unit, int block,
+                         const LamportBuffers& buffers) {
+  RowPart row{};
+  row.parts = (elems_per_row + elems_per_step - 1) / elems_per_step;
+  const int part_n =
+      ((elems_per_row + row.parts - 1) / row.parts + elems_per_unit - 1) /
+      elems_per_unit * elems_per_unit;
+  row.part = block % row.parts;
+  row.first = min(elems_per_row, row.part * part_n);
+  row.last = min(elems_per_row, row.first + part_n);
+  row.first_block = block - row.part;
+  row.row_bytes = buffers.inbox.stride_m * int64_t{sizeof(DTYPE)};
+  row.mailbox = buffers.inbox.own + int64_t{buffers.rank} *
+                                        buffers.inbox.stride_slot *
+                                        int64_t{sizeof(DTYPE)};
+  return row;
+}
+
+// THE BLOCK'S SUM of each of these values: within each wave (lane to lane, then
+// the wave's last lane holds it), then across the waves through the block's
+// shared memory.
+template <int WAVE_SIZE, int THREADS, int VALUES>
+DINLINE void block_sum(float (&values)[VALUES], int thread) {
+  constexpr int kSumWaves = (THREADS + WAVE_SIZE - 1) / WAVE_SIZE;
+  __shared__ float shared_partial[VALUES][kSumWaves];
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = wave_sum(values[value]);
+  if (thread % WAVE_SIZE == 0) {
+#pragma unroll
+    for (int value = 0; value < VALUES; ++value)
+      shared_partial[value][thread / WAVE_SIZE] = values[value];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value) {
+    float total = shared_partial[value][0];
+#pragma unroll
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      total = total + shared_partial[value][wave];
+    values[value] = total;
+  }
+  __syncthreads();
+}
+
+// The row's sum of each of these values: the block's (wave by wave, then the
+// waves' through shared memory), then the parts'. A thread of the first wave a
+// value. A message is freed by its reader, and a sender is at most one message
+// ahead of it, so kSlots are never all in use.
+template <int WAVE_SIZE, int THREADS, int VALUES>
+DINLINE void shared_row_sum(float (&values)[VALUES], RowPart& row, int thread) {
+  static_assert(VALUES <= RowPart::kWords && VALUES <= WAVE_SIZE,
+                "a message holds the values, a thread each");
+  constexpr int kSumWaves = (THREADS + WAVE_SIZE - 1) / WAVE_SIZE;
+  constexpr uint32_t kEmpty = 0xffffffffu;
+  __shared__ float shared_partial[VALUES][kSumWaves];
+  __shared__ float shared_total[VALUES];
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = wave_sum(values[value]);
+  if (thread % WAVE_SIZE == 0) {
+#pragma unroll
+    for (int value = 0; value < VALUES; ++value)
+      shared_partial[value][thread / WAVE_SIZE] = values[value];
+  }
+  __syncthreads();
+  if (thread < VALUES) {
+    float own = shared_partial[thread][0];
+#pragma unroll
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      own = own + shared_partial[thread][wave];
+    uint32_t bits = __builtin_bit_cast(uint32_t, own);
+    if (bits == kEmpty) bits = 0x7fc00000u;  // a NaN still
+    const auto word = [&](int block, int sender) {
+      return reinterpret_cast<uint32_t*>(row.mailbox +
+                                         int64_t{row.first_block + block} *
+                                             row.row_bytes) +
+             (sender * RowPart::kSlots + row.sums % RowPart::kSlots) *
+                 RowPart::kWords +
+             thread;
+    };
+    for (int other = 0; other < row.parts; ++other)
+      if (other != row.part)
+        __builtin_nontemporal_store(bits, word(other, row.part));
+    float total = 0.0f;
+    for (int other = 0; other < row.parts; ++other) {
+      uint32_t got = bits;
+      if (other != row.part) {
+        uint32_t* const from = word(row.part, other);
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(from);
+        } while (got == kEmpty);
+        __builtin_nontemporal_store(kEmpty, from);
+      }
+      const float theirs = __builtin_bit_cast(float, got);
+      total = other == 0 ? theirs : total + theirs;
+    }
+    shared_total[thread] = total;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = shared_total[value];
+  ++row.sums;
+}
+
+// THE ROW'S SUM of each of these values: the block's own, or, of a shared row,
+// every part's.
+template <int WAVE_SIZE, int THREADS, bool SHARED_ROW, int VALUES>
+DINLINE void row_sum(float (&values)[VALUES], RowPart& row, int thread) {
+  if constexpr (SHARED_ROW)
+    shared_row_sum<WAVE_SIZE, THREADS>(values, row, thread);
+  else
+    block_sum<WAVE_SIZE, THREADS>(values, thread);
+}
+
 }  // namespace hip_custom_communicator::kernels::primitives::common
