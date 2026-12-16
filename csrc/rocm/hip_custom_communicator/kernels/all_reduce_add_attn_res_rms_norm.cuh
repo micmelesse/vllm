@@ -34,6 +34,9 @@ namespace hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm;
+using primitives::add_attn_res_rms_norm::kEarly;
+using primitives::add_attn_res_rms_norm::load_sources;
+using primitives::add_attn_res_rms_norm::Sources;
 namespace recv = primitives::recv;
 namespace recv_reduce = primitives::recv_reduce;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -497,11 +500,12 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
 // LAMPORT, TWO-SHOT, of rows r0 to r1, an exchange (a part a peer) at a time:
 // every rank its part, the parts that came summed and the sum to every rank,
 // the sums into the stage. Exact or INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE,
+          typename AFTER_SEND>
 DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, const LamportBuffers& buffers,
-    uint32_t& last_step, int r0, int r1) {
+    uint32_t& last_step, int r0, int r1, const AFTER_SEND& after_send) {
   constexpr int kElemsPerPart =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kElemsPerExchange =
@@ -514,6 +518,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
     send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
         part);
+    if (offset == r0 * n) after_send();
     primitives::common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD> own;
     recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
@@ -595,6 +600,25 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   // on them.
   for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
     const int r1 = min(row1, r0 + rows_per_step);
+    // The first row's own reads, on their way during the exchange.
+    constexpr bool kHeld = kEarly != 0 && !CHUNKED;
+    constexpr int P = traits<DTYPE, kPackBytes>::N;
+    constexpr int kOpThreads = kWaveSize * WORLD;
+    constexpr int K =
+        primitives::common::elems_per_span(kElemsPerBlock, kOpThreads, P) /
+        (P * kOpThreads);
+    Sources<ATTN_RES_BLOCKS_PER_STEP, K, P, DTYPE> first;
+    const auto load_first = [&] {
+      if constexpr (kHeld)
+        load_sources<kOpThreads>(first, r0,
+                                 static_cast<int>(threadIdx.x) +
+                                     static_cast<int>(threadIdx.y) * kWaveSize,
+                                 prefix_ptr, prefix_stride_m, blocks_ptr,
+                                 blocks_stride_m, blocks_stride_r,
+                                 norm_weight_ptr, qk_weight_ptr,
+                                 output_norm_weight_ptr, n, num_blocks);
+    };
+    if constexpr (kEarly == 2) load_first();
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_attn_res_rms_norm_lamport_one_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
@@ -604,16 +628,19 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
       all_reduce_add_attn_res_rms_norm_lamport_two_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
-          buffers, last_step, r0, r1);
+          buffers, last_step, r0, r1, [&] {
+            if constexpr (kEarly == 1) load_first();
+          });
     // THE OP, on the step's rows, their sums in the stage.
-    add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
-                          kElemsPerBlock, kWaveSize, WORLD, kWaveSize,
-                          kPackBytes>(
+    add_attn_res_rms_norm<
+        ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE, kElemsPerBlock, kWaveSize,
+        WORLD, kWaveSize, kPackBytes,
+        kHeld && (kEarly == 2 || ALGORITHM == Algorithm::two_shot)>(
         r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
         prefix_output_stride_m, output_ptr, output_stride_m, block_output_ptr,
-        block_output_stride_m, m, n, num_blocks, eps, output_eps);
+        block_output_stride_m, m, n, num_blocks, eps, output_eps, first);
   }
 }
 
