@@ -16,13 +16,14 @@ using namespace constants;
 // The all-reduce on simple_push: its algorithm, quantization and knobs. A
 // block is threads_per_block threads in one row, a tile threads_per_block by
 // bytes_per_thread; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
-// holds one a bank).
+// Simple inbox; a step is bytes_per_inbox_tile bytes of input (REGIONS: the
+// inbox holds one a bank).
 ErrorCode all_reduce_simple_push(
     int64_t state, torch::Tensor& input, torch::Tensor& output,
     const std::string& algorithm_name, const std::string& quantization_name,
-    int64_t bytes_per_thread, int64_t threads_per_block, int64_t bytes_per_step,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t bytes_per_thread, int64_t threads_per_block,
+    int64_t bytes_per_inbox_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -33,8 +34,8 @@ ErrorCode all_reduce_simple_push(
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v : {bytes_per_thread, threads_per_block, bytes_per_step,
-                          waves_per_eu, blocks_per_grid})
+  for (const int64_t v : {bytes_per_thread, threads_per_block,
+                          bytes_per_inbox_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -111,13 +112,14 @@ ErrorCode all_reduce_simple_push(
                           output_stride_m == n * output_stride_n;
   const bool tail = quantize_int4 && two_shot && m * n % kInt4Group != 0;
 
-  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
+  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_inbox_tile
   // whole passes of the block. The inbox holds a step's part a bank
   // (REGIONS), a pass a row: the two-shot's a lane group's, no longer than
   // the call's part.
   const int64_t bytes_per_block = kernels::primitives::common::bytes_per_block(
       threads_per_block, bytes_per_thread);
-  if (bytes_per_step < bytes_per_block || bytes_per_step % bytes_per_block != 0)
+  if (bytes_per_inbox_tile < bytes_per_block ||
+      bytes_per_inbox_tile % bytes_per_block != 0)
     return common::error_code(Error::field_out_of_range);
   const int elems_per_unit =
       static_cast<int>(quantize_int4 ? kInt4Group : pack_bytes / e);
@@ -126,8 +128,9 @@ ErrorCode all_reduce_simple_push(
       static_cast<int>(kernels::primitives::common::elems_per_pass(
           two_shot, s.world, block_x, bytes_per_thread, e));
   const int64_t passes_per_part =
-      kernels::primitives::common::part(0, static_cast<int>(bytes_per_step / e),
-                                        elems_per_unit, parts, elems_per_pass)
+      kernels::primitives::common::part(
+          0, static_cast<int>(bytes_per_inbox_tile / e), elems_per_unit, parts,
+          elems_per_pass)
           .passes_per_part;
   const int64_t elems_per_row =
       two_shot ? std::min<int64_t>(elems_per_pass,
@@ -200,8 +203,9 @@ ErrorCode all_reduce_simple_push(
 ErrorCode all_reduce_simple_pull(
     int64_t state, torch::Tensor& input, torch::Tensor& output,
     const std::string& algorithm_name, const std::string& quantization_name,
-    int64_t bytes_per_thread, int64_t threads_per_block, int64_t bytes_per_step,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t bytes_per_thread, int64_t threads_per_block,
+    int64_t bytes_per_inbox_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !output.is_cuda())
@@ -212,8 +216,8 @@ ErrorCode all_reduce_simple_pull(
     return common::error_code(Error::shape_mismatch);
   if (output.scalar_type() != input.scalar_type())
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v : {bytes_per_thread, threads_per_block, bytes_per_step,
-                          waves_per_eu, blocks_per_grid})
+  for (const int64_t v : {bytes_per_thread, threads_per_block,
+                          bytes_per_inbox_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -290,13 +294,14 @@ ErrorCode all_reduce_simple_pull(
                           output_stride_m == n * output_stride_n;
   const bool tail = quantize_int4 && two_shot && m * n % kInt4Group != 0;
 
-  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_step
+  // THE STEP (kernels/primitives/common.cuh, THE SPLIT): passes_per_inbox_tile
   // whole passes of the block. The inbox holds a step's part a bank
   // (REGIONS), a pass a row: the two-shot's a lane group's, no longer than
   // the call's part.
   const int64_t bytes_per_block = kernels::primitives::common::bytes_per_block(
       threads_per_block, bytes_per_thread);
-  if (bytes_per_step < bytes_per_block || bytes_per_step % bytes_per_block != 0)
+  if (bytes_per_inbox_tile < bytes_per_block ||
+      bytes_per_inbox_tile % bytes_per_block != 0)
     return common::error_code(Error::field_out_of_range);
   const int elems_per_unit =
       static_cast<int>(quantize_int4 ? kInt4Group : pack_bytes / e);
@@ -305,8 +310,9 @@ ErrorCode all_reduce_simple_pull(
       static_cast<int>(kernels::primitives::common::elems_per_pass(
           two_shot, s.world, block_x, bytes_per_thread, e));
   const int64_t passes_per_part =
-      kernels::primitives::common::part(0, static_cast<int>(bytes_per_step / e),
-                                        elems_per_unit, parts, elems_per_pass)
+      kernels::primitives::common::part(
+          0, static_cast<int>(bytes_per_inbox_tile / e), elems_per_unit, parts,
+          elems_per_pass)
           .passes_per_part;
   const int64_t elems_per_row =
       two_shot ? std::min<int64_t>(elems_per_pass,

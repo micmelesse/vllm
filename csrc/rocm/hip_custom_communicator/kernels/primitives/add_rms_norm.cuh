@@ -59,11 +59,11 @@ DINLINE float wave_sum(float value) {
 
 // A row: the residual added and written, the row's norm, the output written.
 // The norm needs the whole row's sum of squares before any element is scaled,
-// so a row is two passes, a span a trip (a span: as many packs as the block's
-// registers hold), with the block's sum between them. CHUNKED: the row is
-// more spans than one, so the second pass reads each span again; else what the
+// so a row is two passes, a tile a trip (a tile: as many packs as the block's
+// registers hold), with the block's sum between them. TILED_N: the row is
+// more tiles than one, so the second pass reads each tile again; else what the
 // first pass read is still held.
-template <bool CHUNKED, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
+template <bool TILED_N, bool RESIDUAL, typename DTYPE, typename WEIGHT_DTYPE,
           int ELEMS_PER_BLOCK, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE,
           int PACK_BYTES>
 DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
@@ -82,14 +82,14 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
   asm volatile("" : "+v"(thread));
   static_assert(WAVE_SIZE == 64, "the DPP sequence is for 64-lane waves");
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  // The op's span (common.cuh): K packs a thread, the block's threads.
-  constexpr int kElemsPerSpan =
-      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P);
-  constexpr int K = kElemsPerSpan / (P * kThreads);
+  // The op's register tile (common.cuh): K packs a thread, the block's threads.
+  constexpr int kElemsPerRegisterTile =
+      common::elems_per_register_tile(ELEMS_PER_BLOCK, kThreads, P);
+  constexpr int K = kElemsPerRegisterTile / (P * kThreads);
   constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
   __shared__ float shared_partial[kSumWaves];
   const int lane = thread;
-  const int spans_end = CHUNKED ? size_n : 1;
+  const int tiles_end = TILED_N ? size_n : 1;
   // The rows' sums were stored into the stage by the block's threads: every
   // thread sees them.
   __syncthreads();
@@ -99,8 +99,8 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
 
     // PASS 1: the row's sum of squares, this thread's part of it.
     float total = 0.0f;
-    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
-      // This thread's packs of the span, from the stage...
+    for (int c = 0; c < tiles_end; c += kElemsPerRegisterTile) {
+      // This thread's packs of the tile, from the stage...
       {
         using Pack = vec<DTYPE, P>;
         const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
@@ -170,9 +170,9 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
     // and the output written.
     const float scale =
         rsqrtf(total * (1.0f / static_cast<float>(size_n)) + eps);
-    for (int c = 0; c < spans_end; c += kElemsPerSpan) {
-      if constexpr (CHUNKED) {
-        // This thread's packs of the span again, from the stage...
+    for (int c = 0; c < tiles_end; c += kElemsPerRegisterTile) {
+      if constexpr (TILED_N) {
+        // This thread's packs of the tile again, from the stage...
         {
           using Pack = vec<DTYPE, P>;
           const Pack* const from = reinterpret_cast<const Pack*>(shared_stage) +
@@ -212,7 +212,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
           }
         }
       }
-      // The weight's packs of the span.
+      // The weight's packs of the tile.
       WEIGHT_DTYPE weight[1][K][P];
       {
         using Pack = vec<WEIGHT_DTYPE, P>;

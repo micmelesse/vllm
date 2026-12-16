@@ -241,7 +241,9 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
                 isinstance(c, AllReduceSimplePushConfig | AllReduceSimplePullConfig)
                 and c.quantization == q
             ):
-                builds.setdefault(replace(c, blocks_per_grid=1, bytes_per_step=1), c)
+                builds.setdefault(
+                    replace(c, blocks_per_grid=1, bytes_per_inbox_tile=1), c
+                )
         for rows in NUM_TOKENS:
             for dtype in DTYPES:
                 xs = [
@@ -383,7 +385,7 @@ def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
                 builds.setdefault(replace(c, blocks_per_grid=1), c)
         configs = list(builds.values())
         for c in builds.values():
-            if c.bytes_per_step < HIDDEN * 2:
+            if c.bytes_per_shared_memory_tile < HIDDEN * 2:
                 configs += [replace(c, blocks_per_grid=g) for g in (4, 5)]
         assert configs, "no fused Lamport build at this world"
 

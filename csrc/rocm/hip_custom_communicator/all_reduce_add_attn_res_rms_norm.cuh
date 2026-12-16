@@ -21,10 +21,11 @@ using namespace constants;
 
 // The op on simple_push: its algorithm, quantization and knobs. A block is one
 // row of threads_per_block threads, a tile threads_per_block by
-// bytes_per_thread of a row; the softmax takes attn_res_blocks_per_step AttnRes
-// blocks a step; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
-// holds one a bank).
+// bytes_per_thread of a row; the softmax takes
+// attn_res_blocks_per_register_tile AttnRes blocks a step; the grid is
+// blocks_per_grid blocks, each a region of the Simple inbox; a step is
+// bytes_per_shared_memory_tile bytes of input (REGIONS: the inbox holds one a
+// bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     int64_t state, torch::Tensor& input,
     const std::optional<torch::Tensor>& prefix, torch::Tensor& blocks,
@@ -34,8 +35,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t attn_res_blocks_per_step,
-    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
+    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -120,8 +122,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
         return common::error_code(Error::inputs_overlap_outputs);
     }
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        bytes_per_step, waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -192,7 +194,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_register_tile;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -231,18 +233,18 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     return common::error_code(Error::row_stride_not_packs);
 
   // The Simple protocols' columns two-shot always normalizes the row
-  // chunked, from the output.
+  // tiled_n, from the output.
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
-  const bool chunked =
-      n > kernels::primitives::common::elems_per_span(
+  // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
+  const bool tiled_n =
+      n > kernels::primitives::common::elems_per_register_tile(
               static_cast<int>(tile_n), static_cast<int>(threads_per_block),
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked || simple_two_shot
+      tiled_n || simple_two_shot
           ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
@@ -272,10 +274,12 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.attn_res_blocks_per_register_tile ==
+            attn_res_blocks_per_register_tile &&
+        i.waves_per_eu == waves_per_eu &&
+        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked && i.tail == tail &&
+        i.dtype == dtype && i.tiled_n == tiled_n && i.tail == tail &&
         i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
@@ -295,12 +299,13 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_step(
-          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+  if (kernels::primitives::common::rows_per_shared_memory_tile(
+          static_cast<int>(bytes_per_shared_memory_tile),
+          static_cast<int>(n * e)) < 1)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_step / e),
+          0, static_cast<int>(bytes_per_shared_memory_tile / e),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm ==
@@ -374,10 +379,11 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
 
 // The op on simple_pull: its algorithm, quantization and knobs. A block is one
 // row of threads_per_block threads, a tile threads_per_block by
-// bytes_per_thread of a row; the softmax takes attn_res_blocks_per_step AttnRes
-// blocks a step; the grid is blocks_per_grid blocks, each a region of the
-// Simple inbox; a step is bytes_per_step bytes of input (REGIONS: the inbox
-// holds one a bank).
+// bytes_per_thread of a row; the softmax takes
+// attn_res_blocks_per_register_tile AttnRes blocks a step; the grid is
+// blocks_per_grid blocks, each a region of the Simple inbox; a step is
+// bytes_per_shared_memory_tile bytes of input (REGIONS: the inbox holds one a
+// bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     int64_t state, torch::Tensor& input,
     const std::optional<torch::Tensor>& prefix, torch::Tensor& blocks,
@@ -387,8 +393,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t attn_res_blocks_per_step,
-    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
+    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -473,8 +480,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
         return common::error_code(Error::inputs_overlap_outputs);
     }
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        bytes_per_step, waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -545,7 +552,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // threads_per_block by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks. Packs are kPackBytes.
   const int64_t pack = kPackBytes;
-  const int64_t tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_register_tile;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -584,18 +591,18 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     return common::error_code(Error::row_stride_not_packs);
 
   // The Simple protocols' columns two-shot always normalizes the row
-  // chunked, from the output.
+  // tiled_n, from the output.
   const bool simple_two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
-  const bool chunked =
-      n > kernels::primitives::common::elems_per_span(
+  // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
+  const bool tiled_n =
+      n > kernels::primitives::common::elems_per_register_tile(
               static_cast<int>(tile_n), static_cast<int>(threads_per_block),
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked || simple_two_shot
+      tiled_n || simple_two_shot
           ? static_cast<int>((num_blocks + 1) * sizeof(float))
           : 0;
 
@@ -625,10 +632,12 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.attn_res_blocks_per_register_tile ==
+            attn_res_blocks_per_register_tile &&
+        i.waves_per_eu == waves_per_eu &&
+        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked && i.tail == tail &&
+        i.dtype == dtype && i.tiled_n == tiled_n && i.tail == tail &&
         i.zero_copy == zero_copy)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
@@ -648,12 +657,13 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_step(
-          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+  if (kernels::primitives::common::rows_per_shared_memory_tile(
+          static_cast<int>(bytes_per_shared_memory_tile),
+          static_cast<int>(n * e)) < 1)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_step / e),
+          0, static_cast<int>(bytes_per_shared_memory_tile / e),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm ==
@@ -738,8 +748,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     const std::optional<torch::Tensor>& block_output, int64_t num_blocks,
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t attn_res_blocks_per_step,
-    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
+    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -824,8 +835,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         return common::error_code(Error::inputs_overlap_outputs);
     }
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-        bytes_per_step, waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -893,7 +904,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_register_tile;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -904,7 +915,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
                                   quantization == Quantization::int4))
     return common::error_code(Error::not_built);
   // The block, threads_per_block / world threads a peer, whole waves; the op's
-  // span, the block's threads by bytes_per_thread (tile_n elements); the grid,
+  // tile, the block's threads by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks, a band of rows each, at most a block an inbox
   // row.
   if (blocks_per_grid < 1) return common::error_code(Error::not_built);
@@ -938,43 +949,43 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   if (block_output_ptr != nullptr && block_output_stride_m * e % pack != 0)
     return common::error_code(Error::row_stride_not_packs);
 
-  // The two-shot always normalizes the row chunked, from the output.
+  // The two-shot always normalizes the row in tiles, from the output.
   const bool two_shot =
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
-  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
   // SHARED: a row past a step is several blocks', a part each (the kernel's A
   // SHARED ROW); a part is in the block's registers.
-  if (bytes_per_step < pack || bytes_per_step % pack != 0)
+  if (bytes_per_shared_memory_tile < pack ||
+      bytes_per_shared_memory_tile % pack != 0)
     return common::error_code(Error::row_past_step);
-  const bool shared_row = bytes_per_step < n * e;
+  const bool shared_row = bytes_per_shared_memory_tile < n * e;
   if (shared_row) {
     const int64_t unit =
         quantization == Quantization::int4
             ? kernels::primitives::constants::kUnitN<c10::Half, true>
             : kernels::primitives::constants::kUnitN<c10::Half, false>;
-    const int64_t step_n = bytes_per_step / e;
+    const int64_t step_n = bytes_per_shared_memory_tile / e;
     const int64_t parts = (n + step_n - 1) / step_n;
     const int64_t part_n = ((n + parts - 1) / parts + unit - 1) / unit * unit;
     if (parts > kernels::primitives::common::RowPart::kMaxParts ||
         part_n > step_n || part_n * (parts - 1) >= n || grid_x < parts ||
-        part_n > kernels::primitives::common::elems_per_span(
+        part_n > kernels::primitives::common::elems_per_register_tile(
                      static_cast<int>(tile_n), static_cast<int>(threads),
                      static_cast<int>(kPackBytes / e)))
       return common::error_code(Error::row_past_step);
   }
-  // A shared row of few earlier blocks has a kernel of its own.
-  const bool few_blocks =
-      shared_row && num_blocks > 0 &&
-      num_blocks <= kernels::primitives::add_attn_res_rms_norm::kFewBlocks;
-  const bool chunked =
+  // !TILED_K: a shared row whose AttnRes blocks are one register tile.
+  const bool tiled_k = !(shared_row && num_blocks > 0 &&
+                         num_blocks <= attn_res_blocks_per_register_tile);
+  const bool tiled_n =
       !shared_row &&
-      n > kernels::primitives::common::elems_per_span(
+      n > kernels::primitives::common::elems_per_register_tile(
               static_cast<int>(tile_n), static_cast<int>(threads),
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked || two_shot ? static_cast<int>((num_blocks + 1) * sizeof(float))
+      tiled_n || two_shot ? static_cast<int>((num_blocks + 1) * sizeof(float))
                           : 0;
 
   void* kernel = nullptr;
@@ -983,11 +994,13 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
-        i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.attn_res_blocks_per_register_tile ==
+            attn_res_blocks_per_register_tile &&
+        i.waves_per_eu == waves_per_eu &&
+        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked &&
-        i.shared_row == shared_row && i.few_blocks == few_blocks)
+        i.dtype == dtype && i.tiled_n == tiled_n &&
+        i.shared_row == shared_row && i.tiled_k == tiled_k)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
@@ -1071,8 +1084,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t peers_per_group,
-    int64_t attn_res_blocks_per_step, int64_t bytes_per_step,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t attn_res_blocks_per_register_tile,
+    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -1156,9 +1170,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
       if (meets(at, a.width, bt) || meets(bt, b.width, at))
         return common::error_code(Error::inputs_overlap_outputs);
     }
-  for (const int64_t v : {bytes_per_thread, threads_per_block, peers_per_group,
-                          attn_res_blocks_per_step, bytes_per_step,
-                          waves_per_eu, blocks_per_grid})
+  for (const int64_t v :
+       {bytes_per_thread, threads_per_block, peers_per_group,
+        attn_res_blocks_per_register_tile, bytes_per_shared_memory_tile,
+        waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -1226,7 +1241,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   const int64_t n = input_size_n;
   const int64_t e = input.element_size();
   const int64_t pack = kPackBytes;
-  const int64_t tile_k = attn_res_blocks_per_step;
+  const int64_t tile_k = attn_res_blocks_per_register_tile;
 
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -1275,9 +1290,9 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
   if (block_output_ptr != nullptr && block_output_stride_m * e % pack != 0)
     return common::error_code(Error::row_stride_not_packs);
 
-  // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
-  const bool chunked =
-      n > kernels::primitives::common::elems_per_span(
+  // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
+  const bool tiled_n =
+      n > kernels::primitives::common::elems_per_register_tile(
               kernels::primitives::common::ll_elems_per_op(
                   algorithm == kernels::all_reduce_add_attn_res_rms_norm::
                                    Algorithm::two_shot,
@@ -1286,7 +1301,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
               static_cast<int>(kPackBytes / e));
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
-      chunked ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
+      tiled_n ? static_cast<int>((num_blocks + 1) * sizeof(float)) : 0;
 
   void* kernel = nullptr;
 
@@ -1295,17 +1310,20 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
         i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.peers_per_group == peers_per_group &&
-        i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
-        i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
+        i.attn_res_blocks_per_register_tile ==
+            attn_res_blocks_per_register_tile &&
+        i.waves_per_eu == waves_per_eu &&
+        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked)
+        i.dtype == dtype && i.tiled_n == tiled_n)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it.
-  if (kernels::primitives::common::rows_per_step(
-          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
+  if (kernels::primitives::common::rows_per_shared_memory_tile(
+          static_cast<int>(bytes_per_shared_memory_tile),
+          static_cast<int>(n * e)) < 1)
     return common::error_code(Error::row_past_step);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;

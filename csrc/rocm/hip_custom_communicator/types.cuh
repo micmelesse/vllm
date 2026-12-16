@@ -89,11 +89,11 @@ enum class Error : int {
 struct AllReduceAddAttnResRmsNormSimplePushInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+      waves_per_eu, bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
-  bool chunked, tail, zero_copy;
+  bool tiled_n, tail, zero_copy;
   void* kernel;
 };
 
@@ -103,11 +103,11 @@ struct AllReduceAddAttnResRmsNormSimplePushInstance {
 struct AllReduceAddAttnResRmsNormSimplePullInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+      waves_per_eu, bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
-  bool chunked, tail, zero_copy;
+  bool tiled_n, tail, zero_copy;
   void* kernel;
 };
 
@@ -115,11 +115,11 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
 struct AllReduceAddAttnResRmsNormLamportInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
-      waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
+      waves_per_eu, bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
-  bool chunked, shared_row, few_blocks;
+  bool tiled_n, shared_row, tiled_k;
   void* kernel;
 };
 
@@ -129,10 +129,11 @@ struct AllReduceAddAttnResRmsNormLlInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group,
-      attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
+      attn_res_blocks_per_register_tile, waves_per_eu,
+      bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
-  bool chunked;
+  bool tiled_n;
   void* kernel;
 };
 
@@ -144,10 +145,11 @@ struct AllReduceAddAttnResRmsNormLlInstance {
 struct AllReduceAddRmsNormSimplePushInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, waves_per_eu,
+      bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
-  bool chunked, tail, residual, zero_copy;
+  bool tiled_n, tail, residual, zero_copy;
   void* kernel;
 };
 
@@ -156,10 +158,11 @@ struct AllReduceAddRmsNormSimplePushInstance {
 struct AllReduceAddRmsNormSimplePullInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, waves_per_eu,
+      bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
-  bool chunked, tail, residual, zero_copy;
+  bool tiled_n, tail, residual, zero_copy;
   void* kernel;
 };
 
@@ -167,10 +170,11 @@ struct AllReduceAddRmsNormSimplePullInstance {
 struct AllReduceAddRmsNormLamportInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, waves_per_eu,
+      bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
-  bool chunked, residual;
+  bool tiled_n, residual;
   void* kernel;
 };
 
@@ -180,10 +184,10 @@ struct AllReduceAddRmsNormLlInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu,
-      bytes_per_step;
+      bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
-  bool chunked, residual;
+  bool tiled_n, residual;
   void* kernel;
 };
 

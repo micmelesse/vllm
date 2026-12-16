@@ -62,7 +62,7 @@ class Arguments:
 
 # The all-reduce on simple_push: one-shot or two-shot, exact or INT4.
 # A block is one row of threads_per_block threads, a pass
-# threads_per_block by bytes_per_thread (bytes_per_block); bytes_per_step
+# threads_per_block by bytes_per_thread (bytes_per_block); bytes_per_inbox_tile
 # (whole passes, the decoder checks) and blocks_per_grid are the launch's.
 @dataclass(frozen=True)
 class AllReduceSimplePushBuild:
@@ -543,13 +543,12 @@ AllReduceInstance = (
 
 # THE ALL-REDUCE WITH RMSNORM: a build class a protocol, as the all-reduce's.
 # A block is one row of threads_per_block threads, a tile threads_per_block by
-# bytes_per_thread of a row; blocks_per_grid is the launch's, bytes_per_step (a
-# step's bytes, the stage, a static array: kernels/primitives/common.cuh) the
-# build's.
-# Each instance takes a residual or not, and a weight of the input's dtype or
-# f32. An exact two-shot's first shot reads its peers' registered inputs where
-# they are when captured (ZERO_COPY), so it has a zero-copy twin; the host
-# picks it, the table does not.
+# bytes_per_thread of a row; blocks_per_grid is the launch's,
+# bytes_per_shared_memory_tile (a step's bytes, the stage, a static array:
+# kernels/primitives/common.cuh) the build's. Each instance takes a residual or
+# not, and a weight of the input's dtype or f32. An exact two-shot's first shot
+# reads its peers' registered inputs where they are when captured (ZERO_COPY),
+# so it has a zero-copy twin; the host picks it, the table does not.
 
 
 # The all-reduce with RMSNorm on simple_push.
@@ -560,13 +559,13 @@ class AllReduceAddRmsNormSimplePushBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_simple_push_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePushInstance"]:
@@ -575,12 +574,12 @@ class AllReduceAddRmsNormSimplePushBuild:
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddRmsNormSimplePushInstance(
-                self, world, dtype, weight_dtype, chunked, tail, residual, zero_copy
+                self, world, dtype, weight_dtype, tiled_n, tail, residual, zero_copy
             )
             for dtype in DTYPES
             for world in WORLDS
             for weight_dtype in (dtype, WEIGHT_DTYPE)
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for tail in ((True, False) if int4_two_shot else (False,))
             for residual in (True, False)
             for zero_copy in ((False, True) if two_shot_exact else (False,))
@@ -613,7 +612,7 @@ class AllReduceAddRmsNormSimplePushInstance:
     world: int
     dtype: str
     weight_dtype: str
-    chunked: bool
+    tiled_n: bool
     tail: bool
     residual: bool
     zero_copy: bool
@@ -626,12 +625,12 @@ class AllReduceAddRmsNormSimplePushInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
             str(self.residual).lower(),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
         )
@@ -654,13 +653,14 @@ class AllReduceAddRmsNormSimplePushInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             ".weight_dtype = "
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".residual = {str(self.residual).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
@@ -678,13 +678,13 @@ class AllReduceAddRmsNormSimplePullBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_simple_pull_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePullInstance"]:
@@ -693,12 +693,12 @@ class AllReduceAddRmsNormSimplePullBuild:
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddRmsNormSimplePullInstance(
-                self, world, dtype, weight_dtype, chunked, tail, residual, zero_copy
+                self, world, dtype, weight_dtype, tiled_n, tail, residual, zero_copy
             )
             for dtype in DTYPES
             for world in WORLDS
             for weight_dtype in (dtype, WEIGHT_DTYPE)
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for tail in ((True, False) if int4_two_shot else (False,))
             for residual in (True, False)
             for zero_copy in ((False, True) if two_shot_exact else (False,))
@@ -731,7 +731,7 @@ class AllReduceAddRmsNormSimplePullInstance:
     world: int
     dtype: str
     weight_dtype: str
-    chunked: bool
+    tiled_n: bool
     tail: bool
     residual: bool
     zero_copy: bool
@@ -744,12 +744,12 @@ class AllReduceAddRmsNormSimplePullInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
             str(self.residual).lower(),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
         )
@@ -772,13 +772,14 @@ class AllReduceAddRmsNormSimplePullInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             ".weight_dtype = "
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".residual = {str(self.residual).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
@@ -790,7 +791,7 @@ class AllReduceAddRmsNormSimplePullInstance:
 
 # The all-reduce with RMSNorm on Lamport: as the all-reduce's, 16-byte packs, a
 # block of threads_per_block threads, whole waves a peer (LAMPORT'S BLOCK); the
-# op's span is the block's threads by bytes_per_thread. Exact or INT4.
+# op's register tile is the block's threads by bytes_per_thread. Exact or INT4.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLamportBuild:
     algorithm: str
@@ -798,19 +799,19 @@ class AllReduceAddRmsNormLamportBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormLamportInstance"]:
         return [
             AllReduceAddRmsNormLamportInstance(
-                self, world, dtype, weight_dtype, chunked, residual
+                self, world, dtype, weight_dtype, tiled_n, residual
             )
             for dtype in DTYPES
             for world in WORLDS
@@ -821,7 +822,7 @@ class AllReduceAddRmsNormLamportBuild:
                 self.quantization == "int4",
             )
             for weight_dtype in (dtype, WEIGHT_DTYPE)
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for residual in (True, False)
         ]
 
@@ -852,7 +853,7 @@ class AllReduceAddRmsNormLamportInstance:
     world: int
     dtype: str
     weight_dtype: str
-    chunked: bool
+    tiled_n: bool
     residual: bool
 
     def format_template(self) -> str:
@@ -863,12 +864,12 @@ class AllReduceAddRmsNormLamportInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
             str(self.residual).lower(),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
         )
         return (
             "kernels::all_reduce_add_rms_norm::"
@@ -889,13 +890,14 @@ class AllReduceAddRmsNormLamportInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             ".weight_dtype = "
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".residual = {str(self.residual).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
@@ -905,7 +907,7 @@ class AllReduceAddRmsNormLamportInstance:
 
 # The all-reduce with RMSNorm on LL: its one-shot, as the all-reduce's, a block
 # groups of threads (LL'S GROUPS), a group's pass its threads by
-# bytes_per_thread; the op's span is the block's threads. Exact or
+# bytes_per_thread; the op's register tile is the block's threads. Exact or
 # INT4.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLlBuild:
@@ -915,20 +917,20 @@ class AllReduceAddRmsNormLlBuild:
     threads_per_block: int
     peers_per_group: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_p{self.peers_per_group}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormLlInstance"]:
         return [
             AllReduceAddRmsNormLlInstance(
-                self, world, dtype, weight_dtype, chunked, residual
+                self, world, dtype, weight_dtype, tiled_n, residual
             )
             for dtype in DTYPES
             for world in WORLDS
@@ -940,7 +942,7 @@ class AllReduceAddRmsNormLlBuild:
                 self.quantization == "int4",
             )
             for weight_dtype in (dtype, WEIGHT_DTYPE)
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for residual in (True, False)
         ]
 
@@ -971,7 +973,7 @@ class AllReduceAddRmsNormLlInstance:
     world: int
     dtype: str
     weight_dtype: str
-    chunked: bool
+    tiled_n: bool
     residual: bool
 
     def format_template(self) -> str:
@@ -983,12 +985,12 @@ class AllReduceAddRmsNormLlInstance:
             str(b.threads_per_block),
             str(b.peers_per_group),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
             str(self.residual).lower(),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
         )
         return (
             "kernels::all_reduce_add_rms_norm::"
@@ -1010,13 +1012,14 @@ class AllReduceAddRmsNormLlInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             ".weight_dtype = "
             f"at::ScalarType::{format_scalar_type(self.weight_dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".residual = {str(self.residual).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
@@ -1041,8 +1044,8 @@ AllReduceAddRmsNormInstance = (
 # THE ALL-REDUCE WITH ATTNRES AND RMSNORM: a build class a protocol, as the
 # all-reduce's. A block is one row of threads_per_block threads, a tile
 # threads_per_block by bytes_per_thread of a row; its softmax takes
-# attn_res_blocks_per_step AttnRes blocks a step; blocks_per_grid is the
-# launch's, bytes_per_step (the stage) the build's. Its weights are the
+# attn_res_blocks_per_register_tile AttnRes blocks a step; blocks_per_grid is the
+# launch's, bytes_per_shared_memory_tile (the stage) the build's. Its weights are the
 # input's dtype. An exact two-shot's first shot reads its peers' registered
 # inputs where they are when captured (ZERO_COPY), so it has a zero-copy
 # twin; the host picks it, the table does not.
@@ -1055,16 +1058,16 @@ class AllReduceAddAttnResRmsNormSimplePushBuild:
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    attn_res_blocks_per_step: int
+    attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_"
+            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePushInstance"]:
@@ -1073,11 +1076,11 @@ class AllReduceAddAttnResRmsNormSimplePushBuild:
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddAttnResRmsNormSimplePushInstance(
-                self, world, dtype, chunked, tail, zero_copy
+                self, world, dtype, tiled_n, tail, zero_copy
             )
             for dtype in DTYPES
             for world in WORLDS
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for tail in ((True, False) if int4_two_shot else (False,))
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
@@ -1109,7 +1112,7 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
     build: AllReduceAddAttnResRmsNormSimplePushBuild
     world: int
     dtype: str
-    chunked: bool
+    tiled_n: bool
     tail: bool
     zero_copy: bool
 
@@ -1120,12 +1123,12 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.attn_res_blocks_per_step),
+            str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
         )
@@ -1147,12 +1150,14 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            ".attn_res_blocks_per_register_tile = "
+            f"{b.attn_res_blocks_per_register_tile}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
@@ -1168,16 +1173,16 @@ class AllReduceAddAttnResRmsNormSimplePullBuild:
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    attn_res_blocks_per_step: int
+    attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_"
+            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePullInstance"]:
@@ -1186,11 +1191,11 @@ class AllReduceAddAttnResRmsNormSimplePullBuild:
         two_shot_exact = self.algorithm == "two_shot" and not int4
         return [
             AllReduceAddAttnResRmsNormSimplePullInstance(
-                self, world, dtype, chunked, tail, zero_copy
+                self, world, dtype, tiled_n, tail, zero_copy
             )
             for dtype in DTYPES
             for world in WORLDS
-            for chunked in (True, False)
+            for tiled_n in (True, False)
             for tail in ((True, False) if int4_two_shot else (False,))
             for zero_copy in ((False, True) if two_shot_exact else (False,))
         ]
@@ -1222,7 +1227,7 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
     build: AllReduceAddAttnResRmsNormSimplePullBuild
     world: int
     dtype: str
-    chunked: bool
+    tiled_n: bool
     tail: bool
     zero_copy: bool
 
@@ -1233,12 +1238,12 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.attn_res_blocks_per_step),
+            str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
             str(self.tail).lower(),
             str(self.zero_copy).lower(),
         )
@@ -1260,12 +1265,14 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            ".attn_res_blocks_per_register_tile = "
+            f"{b.attn_res_blocks_per_register_tile}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".tail = {str(self.tail).lower()}, "
             f".zero_copy = {str(self.zero_copy).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
@@ -1276,8 +1283,8 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: as the all-reduce's,
 # 16-byte packs, a block of threads_per_block threads, whole waves a peer
-# (LAMPORT'S BLOCK); the op's span is the block's threads by bytes_per_thread;
-# its softmax takes attn_res_blocks_per_step AttnRes blocks a step. Exact or
+# (LAMPORT'S BLOCK); the op's register tile is the block's threads by bytes_per_thread;
+# its softmax takes attn_res_blocks_per_register_tile AttnRes blocks a step. Exact or
 # INT4.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLamportBuild:
@@ -1285,21 +1292,21 @@ class AllReduceAddAttnResRmsNormLamportBuild:
     quantization: str
     bytes_per_thread: int
     threads_per_block: int
-    attn_res_blocks_per_step: int
+    attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
         return [
             AllReduceAddAttnResRmsNormLamportInstance(
-                self, world, dtype, chunked, shared_row, few_blocks
+                self, world, dtype, tiled_n, shared_row, tiled_k
             )
             for dtype in DTYPES
             for world in WORLDS
@@ -1309,11 +1316,11 @@ class AllReduceAddAttnResRmsNormLamportBuild:
                 self.threads_per_block,
                 self.quantization == "int4",
             )
-            for chunked, shared_row, few_blocks in (
-                (True, False, False),
-                (False, False, False),
-                (False, True, False),
+            for tiled_n, shared_row, tiled_k in (
+                (True, False, True),
+                (False, False, True),
                 (False, True, True),
+                (False, True, False),
             )
         ]
 
@@ -1344,9 +1351,9 @@ class AllReduceAddAttnResRmsNormLamportInstance:
     build: AllReduceAddAttnResRmsNormLamportBuild
     world: int
     dtype: str
-    chunked: bool
+    tiled_n: bool
     shared_row: bool
-    few_blocks: bool
+    tiled_k: bool
 
     def format_template(self) -> str:
         b = self.build
@@ -1355,14 +1362,14 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
             str(b.threads_per_block),
-            str(b.attn_res_blocks_per_step),
+            str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
             str(self.shared_row).lower(),
-            str(self.few_blocks).lower(),
+            str(self.tiled_k).lower(),
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
@@ -1380,14 +1387,16 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
-            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            ".attn_res_blocks_per_register_tile = "
+            f"{b.attn_res_blocks_per_register_tile}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".chunked = {str(self.chunked).lower()}, "
+            f".tiled_n = {str(self.tiled_n).lower()}, "
             f".shared_row = {str(self.shared_row).lower()}, "
-            f".few_blocks = {str(self.few_blocks).lower()},\n"
+            f".tiled_k = {str(self.tiled_k).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
             f"             &{self.format_template()}))}},"
@@ -1396,7 +1405,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
 
 # The all-reduce with AttnRes and RMSNorm on LL: its one-shot, as the
 # all-reduce's, a block groups of threads (LL'S GROUPS), a group's pass its
-# threads by bytes_per_thread; the op's span is the block's threads. Exact
+# threads by bytes_per_thread; the op's register tile is the block's threads. Exact
 # or INT4.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLlBuild:
@@ -1405,21 +1414,21 @@ class AllReduceAddAttnResRmsNormLlBuild:
     bytes_per_thread: int
     threads_per_block: int
     peers_per_group: int
-    attn_res_blocks_per_step: int
+    attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_step: int
+    bytes_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_p{self.peers_per_group}_"
-            f"s{self.attn_res_blocks_per_step}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLlInstance"]:
         return [
-            AllReduceAddAttnResRmsNormLlInstance(self, world, dtype, chunked)
+            AllReduceAddAttnResRmsNormLlInstance(self, world, dtype, tiled_n)
             for dtype in DTYPES
             for world in WORLDS
             if ll_groups_fit(
@@ -1429,7 +1438,7 @@ class AllReduceAddAttnResRmsNormLlBuild:
                 self.bytes_per_thread,
                 self.quantization == "int4",
             )
-            for chunked in (True, False)
+            for tiled_n in (True, False)
         ]
 
     @staticmethod
@@ -1458,7 +1467,7 @@ class AllReduceAddAttnResRmsNormLlInstance:
     build: AllReduceAddAttnResRmsNormLlBuild
     world: int
     dtype: str
-    chunked: bool
+    tiled_n: bool
 
     def format_template(self) -> str:
         b = self.build
@@ -1468,12 +1477,12 @@ class AllReduceAddAttnResRmsNormLlInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.peers_per_group),
-            str(b.attn_res_blocks_per_step),
+            str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_step),
+            str(b.bytes_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
-            str(self.chunked).lower(),
+            str(self.tiled_n).lower(),
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
@@ -1492,12 +1501,14 @@ class AllReduceAddAttnResRmsNormLlInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
-            f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
-            f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
+            ".attn_res_blocks_per_register_tile = "
+            f"{b.attn_res_blocks_per_register_tile}, "
+            f".waves_per_eu = {b.waves_per_eu}, "
+            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".chunked = {str(self.chunked).lower()},\n"
+            f".tiled_n = {str(self.tiled_n).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
             f"             &{self.format_template()}))}},"
@@ -1600,12 +1611,12 @@ class ThreadNotWholeUnitsError:
 
 
 @dataclass(frozen=True)
-class StepNotWholePassesError:
-    """A plain Simple step is whole passes of the block: bytes_per_step a
+class TileNotWholePassesError:
+    """A plain Simple step is whole passes of the block: bytes_per_inbox_tile a
     multiple of bytes_per_block (bytes_per_thread x threads_per_block)."""
 
     at: ConfigAt
-    bytes_per_step: int
+    bytes_per_inbox_tile: int
     bytes_per_block: int
 
 
@@ -1650,7 +1661,7 @@ BuildsError = (
     | ConfigKeysWrongError
     | ConfigFieldRefusedError
     | ThreadNotWholeUnitsError
-    | StepNotWholePassesError
+    | TileNotWholePassesError
     | BlockNotWholeWavesError
     | TileNotWholeElementsError
     | GroupsNotSharedError
@@ -1751,7 +1762,7 @@ def decode_all_reduce_simple_push(
 ) -> AllReduceSimplePushBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_inbox_tile", "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -1780,13 +1791,13 @@ def decode_all_reduce_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_inbox_tile"]:
+        case int(bytes_per_inbox_tile) if (
+            not isinstance(bytes_per_inbox_tile, bool) and bytes_per_inbox_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_inbox_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -1802,9 +1813,9 @@ def decode_all_reduce_simple_push(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    if bytes_per_step % (bytes_per_thread * threads_per_block):
-        return StepNotWholePassesError(
-            at, bytes_per_step, bytes_per_thread * threads_per_block
+    if bytes_per_inbox_tile % (bytes_per_thread * threads_per_block):
+        return TileNotWholePassesError(
+            at, bytes_per_inbox_tile, bytes_per_thread * threads_per_block
         )
     return AllReduceSimplePushBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block, waves_per_eu
@@ -1816,7 +1827,7 @@ def decode_all_reduce_simple_pull(
 ) -> AllReduceSimplePullBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_inbox_tile", "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -1845,13 +1856,13 @@ def decode_all_reduce_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_inbox_tile"]:
+        case int(bytes_per_inbox_tile) if (
+            not isinstance(bytes_per_inbox_tile, bool) and bytes_per_inbox_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_inbox_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -1867,9 +1878,9 @@ def decode_all_reduce_simple_pull(
         return BlockNotWholeWavesError(at, threads_per_block)
     if threads_per_block * bytes_per_thread % 2:
         return TileNotWholeElementsError(at, threads_per_block, bytes_per_thread)
-    if bytes_per_step % (bytes_per_thread * threads_per_block):
-        return StepNotWholePassesError(
-            at, bytes_per_step, bytes_per_thread * threads_per_block
+    if bytes_per_inbox_tile % (bytes_per_thread * threads_per_block):
+        return TileNotWholePassesError(
+            at, bytes_per_inbox_tile, bytes_per_thread * threads_per_block
         )
     return AllReduceSimplePullBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block, waves_per_eu
@@ -1995,7 +2006,8 @@ def decode_all_reduce_add_rms_norm_simple_push(
 ) -> AllReduceAddRmsNormSimplePushBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2024,13 +2036,14 @@ def decode_all_reduce_add_rms_norm_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2052,7 +2065,7 @@ def decode_all_reduce_add_rms_norm_simple_push(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2061,7 +2074,8 @@ def decode_all_reduce_add_rms_norm_simple_pull(
 ) -> AllReduceAddRmsNormSimplePullBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_step", "waves_per_eu",
+        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2090,13 +2104,14 @@ def decode_all_reduce_add_rms_norm_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2118,7 +2133,7 @@ def decode_all_reduce_add_rms_norm_simple_pull(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2127,8 +2142,8 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
 ) -> AllReduceAddAttnResRmsNormSimplePushBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
-        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
+        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2156,21 +2171,24 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["attn_res_blocks_per_step"]:
-        case int(attn_res_blocks_per_step) if (
-            not isinstance(attn_res_blocks_per_step, bool)
-            and attn_res_blocks_per_step >= 1
+    match config["attn_res_blocks_per_register_tile"]:
+        case int(attn_res_blocks_per_register_tile) if (
+            not isinstance(attn_res_blocks_per_register_tile, bool)
+            and attn_res_blocks_per_register_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "attn_res_blocks_per_step", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+            return ConfigFieldRefusedError(
+                at, "attn_res_blocks_per_register_tile", value
+            )
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2191,9 +2209,9 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
         quantization,
         bytes_per_thread,
         threads_per_block,
-        attn_res_blocks_per_step,
+        attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2202,8 +2220,8 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
 ) -> AllReduceAddAttnResRmsNormSimplePullBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
-        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
+        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2231,21 +2249,24 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["attn_res_blocks_per_step"]:
-        case int(attn_res_blocks_per_step) if (
-            not isinstance(attn_res_blocks_per_step, bool)
-            and attn_res_blocks_per_step >= 1
+    match config["attn_res_blocks_per_register_tile"]:
+        case int(attn_res_blocks_per_register_tile) if (
+            not isinstance(attn_res_blocks_per_register_tile, bool)
+            and attn_res_blocks_per_register_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "attn_res_blocks_per_step", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+            return ConfigFieldRefusedError(
+                at, "attn_res_blocks_per_register_tile", value
+            )
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2266,9 +2287,9 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         quantization,
         bytes_per_thread,
         threads_per_block,
-        attn_res_blocks_per_step,
+        attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2280,7 +2301,7 @@ def decode_all_reduce_add_rms_norm_lamport(
 ) -> AllReduceAddRmsNormLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_step",
+        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2314,13 +2335,14 @@ def decode_all_reduce_add_rms_norm_lamport(
     )
     if block_error is not None:
         return block_error
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2334,7 +2356,7 @@ def decode_all_reduce_add_rms_norm_lamport(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2344,7 +2366,7 @@ def decode_all_reduce_add_rms_norm_ll(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2379,13 +2401,14 @@ def decode_all_reduce_add_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "peers_per_group", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2405,7 +2428,7 @@ def decode_all_reduce_add_rms_norm_ll(
         return error
     return AllReduceAddRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        peers_per_group, waves_per_eu, bytes_per_step,
+        peers_per_group, waves_per_eu, bytes_per_shared_memory_tile,
     )  # fmt: skip
 
 
@@ -2414,8 +2437,8 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
 ) -> AllReduceAddAttnResRmsNormLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
-        "bytes_per_step",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
+        "bytes_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2449,21 +2472,24 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
     )
     if block_error is not None:
         return block_error
-    match config["attn_res_blocks_per_step"]:
-        case int(attn_res_blocks_per_step) if (
-            not isinstance(attn_res_blocks_per_step, bool)
-            and attn_res_blocks_per_step >= 1
+    match config["attn_res_blocks_per_register_tile"]:
+        case int(attn_res_blocks_per_register_tile) if (
+            not isinstance(attn_res_blocks_per_register_tile, bool)
+            and attn_res_blocks_per_register_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "attn_res_blocks_per_step", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+            return ConfigFieldRefusedError(
+                at, "attn_res_blocks_per_register_tile", value
+            )
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2476,9 +2502,9 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
         quantization,
         bytes_per_thread,
         threads_per_block,
-        attn_res_blocks_per_step,
+        attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_step,
+        bytes_per_shared_memory_tile,
     )
 
 
@@ -2488,7 +2514,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "attn_res_blocks_per_step", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "attn_res_blocks_per_register_tile", "bytes_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2523,21 +2550,24 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "peers_per_group", value)
-    match config["attn_res_blocks_per_step"]:
-        case int(attn_res_blocks_per_step) if (
-            not isinstance(attn_res_blocks_per_step, bool)
-            and attn_res_blocks_per_step >= 1
+    match config["attn_res_blocks_per_register_tile"]:
+        case int(attn_res_blocks_per_register_tile) if (
+            not isinstance(attn_res_blocks_per_register_tile, bool)
+            and attn_res_blocks_per_register_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "attn_res_blocks_per_step", value)
-    match config["bytes_per_step"]:
-        case int(bytes_per_step) if (
-            not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
+            return ConfigFieldRefusedError(
+                at, "attn_res_blocks_per_register_tile", value
+            )
+    match config["bytes_per_shared_memory_tile"]:
+        case int(bytes_per_shared_memory_tile) if (
+            not isinstance(bytes_per_shared_memory_tile, bool)
+            and bytes_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_step", value)
+            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2557,7 +2587,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
         return error
     return AllReduceAddAttnResRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        peers_per_group, attn_res_blocks_per_step, waves_per_eu, bytes_per_step,
+        peers_per_group, attn_res_blocks_per_register_tile, waves_per_eu,
+        bytes_per_shared_memory_tile,
     )  # fmt: skip
 
 

@@ -184,15 +184,23 @@ __host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
 
 // THE SPLIT, the chain from thread to call (hip_custom_communicator.py,
 // the configs), a level a knob, the host and the kernels by these functions
-// alone. Bytes are input bytes at every level, INT4 included:
-//   bytes_per_block = bytes_per_thread x threads_per_block   one pass
-//   passes_per_step = bytes_per_step / bytes_per_block       plain Simple:
-//   whole bytes_per_round = bytes_per_step x blocks_per_grid       a step each
-//   block two-shot: bytes_per_part = bytes_per_step / world        a rank's
-//   part
-//             bytes_per_lane_group = bytes_per_block / world a pass of a part
-//   fused:    rows_per_step = floor(bytes_per_step / bytes_per_row)
-//             rows_per_band = ceil(rows_per_call / blocks_per_grid)
+// alone. Bytes are input bytes at every level, INT4 included.
+// THE TILES. A tile is a piece of a loop sized to fit a memory, and is named
+// for it, <memory>_tile. Its size is the control; the count is derived.
+//   register tile        one pass, bytes_per_block = bytes_per_thread x
+//                        threads_per_block; of the AttnRes blocks,
+//                        attn_res_blocks_per_register_tile
+//   shared memory tile   bytes_per_shared_memory_tile (the fused ops'): whole
+//                        rows, or a part of one that its blocks share (Lamport)
+//   inbox tile           bytes_per_inbox_tile (plain Simple's): whole passes
+// and, derived:
+//   passes_per_inbox_tile = bytes_per_inbox_tile / bytes_per_block
+//   bytes_per_round = bytes_per_inbox_tile x blocks_per_grid
+//   rows_per_shared_memory_tile =
+//       floor(bytes_per_shared_memory_tile / bytes_per_row)
+//   rows_per_band = ceil(rows_per_call / blocks_per_grid)
+//   two-shot: bytes_per_part = bytes_per_inbox_tile / world, a rank's part;
+//       bytes_per_lane_group = bytes_per_block / world, a pass of a part
 // A step: one round of the protocol over a piece of the block's data
 // (Simple: one sync round). Block b takes steps b, b + grid, ... (plain) or
 // its band's rows a step at a time (fused).
@@ -230,13 +238,13 @@ struct Band {
 };
 __host__ __device__ constexpr Band band(int block, int grid, int elems_per_call,
                                         int elems_per_unit,
-                                        int max_elems_per_step) {
+                                        int elems_per_inbox_tile) {
   const int units_per_call =
       (elems_per_call + elems_per_unit - 1) / elems_per_unit;
   const int units_per_band = (units_per_call + grid - 1) / grid;
-  const int max_units_per_step = max_elems_per_step / elems_per_unit;
+  const int units_per_inbox_tile = elems_per_inbox_tile / elems_per_unit;
   const int steps_per_band =
-      (units_per_band + max_units_per_step - 1) / max_units_per_step;
+      (units_per_band + units_per_inbox_tile - 1) / units_per_inbox_tile;
   const int units_per_step =
       steps_per_band > 0
           ? (units_per_band + steps_per_band - 1) / steps_per_band
@@ -289,13 +297,13 @@ __host__ __device__ constexpr int64_t inbox_bytes_per_peer(
   return bytes > payload ? bytes : payload;
 }
 
-// THE OP'S SPAN, in elements: what a fused op's block holds in registers a
+// THE REGISTER TILE, in elements: what a fused op's block holds in registers a
 // trip, whole packs a thread (as many as the block's pass needs), the
-// block's threads. A row longer than a span is CHUNKED: the op takes it a
-// span a trip.
-__host__ __device__ constexpr int elems_per_span(int elems_per_block,
-                                                 int threads_per_block,
-                                                 int elems_per_pack) {
+// block's threads. A row longer than one is TILED_N: the op takes it a
+// tile a trip.
+__host__ __device__ constexpr int elems_per_register_tile(int elems_per_block,
+                                                          int threads_per_block,
+                                                          int elems_per_pack) {
   return (elems_per_block + elems_per_pack * threads_per_block - 1) /
          (elems_per_pack * threads_per_block) * elems_per_pack *
          threads_per_block;
@@ -304,16 +312,16 @@ __host__ __device__ constexpr int elems_per_span(int elems_per_block,
 // THE STAGE: a fused op's sums on chip, one step. A fused leaf's last
 // primitive (recv, the two-shot's; recv_reduce, the one-shot's) stores a
 // step's sums into the block's stage, and the op reads its rows there. The
-// stage is a static array of bytes_per_step (a template argument of the
-// kernel), every protocol's; a step is as many whole rows of the block's
-// band as it holds (rows_per_step; the host refuses a row longer than a
-// step: row_past_step). Simple: a step is one sync round, its parts the
+// stage is a static array of bytes_per_shared_memory_tile (a template argument
+// of the kernel), every protocol's; a step is as many whole rows of the block's
+// band as it holds (rows_per_shared_memory_tile; the host refuses a row longer
+// than a step: row_past_step). Simple: a step is one sync round, its parts the
 // rows' (PART), the inbox's rows a whole step's passes. LL and Lamport: a
 // step is as many of their exchanges as cover its rows (their inboxes hold
 // one, the flag in the data).
-__host__ __device__ constexpr int rows_per_step(int bytes_per_step,
-                                                int bytes_per_row) {
-  return bytes_per_step / bytes_per_row;
+__host__ __device__ constexpr int rows_per_shared_memory_tile(
+    int bytes_per_shared_memory_tile, int bytes_per_row) {
+  return bytes_per_shared_memory_tile / bytes_per_row;
 }
 
 // AN EXCHANGE, in elements: what LL's or Lamport's round moves. LL: a
@@ -332,8 +340,8 @@ __host__ __device__ constexpr int ll_elems_per_exchange(bool quantize_int4,
           1) /
          elems_per_unit * elems_per_unit;
 }
-// A fused op's elements on LL, what its span is made of: a group's pass; in
-// the two-shot, whose groups hold a part each, the block's.
+// A fused op's elements on LL, what its register tile is made of: a group's
+// pass; in the two-shot, whose groups hold a part each, the block's.
 __host__ __device__ constexpr int ll_elems_per_op(bool two_shot, int world,
                                                   int elems_per_group) {
   return two_shot ? world * elems_per_group : elems_per_group;
@@ -891,11 +899,12 @@ DINLINE RowPart whole_row(int elems_per_row) {
 // The part of a shared row that is `block`'s: `parts` blocks in a row share
 // one, a step at most each, whole units.
 template <typename DTYPE>
-DINLINE RowPart row_part(int elems_per_row, int elems_per_step,
+DINLINE RowPart row_part(int elems_per_row, int elems_per_shared_memory_tile,
                          int elems_per_unit, int block,
                          const LamportBuffers& buffers) {
   RowPart row{};
-  row.parts = (elems_per_row + elems_per_step - 1) / elems_per_step;
+  row.parts = (elems_per_row + elems_per_shared_memory_tile - 1) /
+              elems_per_shared_memory_tile;
   const int part_n =
       ((elems_per_row + row.parts - 1) / row.parts + elems_per_unit - 1) /
       elems_per_unit * elems_per_unit;

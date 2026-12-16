@@ -73,7 +73,7 @@ DINLINE void row_in_registers(
   if (prefix_ptr != nullptr) {
     DTYPE old_prefix[ROWS][K][P];
     {
-      // This thread's packs of the row's span, into registers (a pack past the
+      // This thread's packs of the row's tile, into registers (a pack past the
       // row reads the row's last).
       using Pack = vec<DTYPE, P>;
       const Pack* const row_from = reinterpret_cast<const Pack*>(prefix_ptr);
@@ -113,7 +113,7 @@ DINLINE void row_in_registers(
         for (int j = 0; j < P; ++j) new_prefix[i][k][j] = sum[i][k][j];
   }
   {
-    // This thread's packs of the row's span, from registers (a pack past the
+    // This thread's packs of the row's tile, from registers (a pack past the
     // row is not written).
     using Pack = vec<DTYPE, P>;
     Pack* const row_to = reinterpret_cast<Pack*>(prefix_output_ptr) +
@@ -138,7 +138,7 @@ DINLINE void row_in_registers(
     }
   }
   if (block_output_ptr != nullptr) {
-    // This thread's packs of the row's span, from registers (a pack past the
+    // This thread's packs of the row's tile, from registers (a pack past the
     // row is not written).
     using Pack = vec<DTYPE, P>;
     Pack* const row_to = reinterpret_cast<Pack*>(block_output_ptr) +
@@ -174,7 +174,7 @@ DINLINE void row_in_registers(
   if (num_blocks != 0) {
     DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
     {
-      // This thread's packs of the row's span, into registers (a pack past the
+      // This thread's packs of the row's tile, into registers (a pack past the
       // row reads the row's last).
       using Pack = vec<DTYPE, P>;
       const Pack* const row_from =
@@ -198,7 +198,7 @@ DINLINE void row_in_registers(
       __builtin_amdgcn_sched_barrier(0);
     }
     {
-      // This thread's packs of the row's span, into registers (a pack past the
+      // This thread's packs of the row's tile, into registers (a pack past the
       // row reads the row's last).
       using Pack = vec<DTYPE, P>;
       const Pack* const row_from = reinterpret_cast<const Pack*>(qk_weight_ptr);
@@ -253,7 +253,7 @@ DINLINE void row_in_registers(
       DTYPE v[N][ROWS][K][P];
 #pragma unroll
       for (int s = 0; s < BLOCKS; ++s) {
-        // This thread's packs of the row's span, into registers (a pack past
+        // This thread's packs of the row's tile, into registers (a pack past
         // the row reads the row's last).
         using Pack = vec<DTYPE, P>;
         const Pack* const row_from = reinterpret_cast<const Pack*>(
@@ -374,7 +374,7 @@ DINLINE void row_in_registers(
   if (output_norm_weight_ptr != nullptr) {
     DTYPE output_norm_weight[1][K][P];
     {
-      // This thread's packs of the row's span, into registers (a pack past the
+      // This thread's packs of the row's tile, into registers (a pack past the
       // row reads the row's last).
       using Pack = vec<DTYPE, P>;
       const Pack* const row_from =
@@ -427,7 +427,7 @@ DINLINE void row_in_registers(
           result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
   }
   {
-    // This thread's packs of the row's span, from registers (a pack past the
+    // This thread's packs of the row's tile, from registers (a pack past the
     // row is not written).
     using Pack = vec<DTYPE, P>;
     Pack* const row_to = reinterpret_cast<Pack*>(output_ptr) +
@@ -453,18 +453,17 @@ DINLINE void row_in_registers(
   }
 }
 
-// A shared row of 1 to this many earlier blocks is FEW_BLOCKS: a kernel of its
-// own, which the host picks. In one kernel, each way costs the other registers.
-inline constexpr int kFewBlocks = 8;
-
-// The op on this block's part of a shared row with BLOCKS earlier blocks, few:
-// all in registers, one softmax step. The row's message holds each source's sum
-// of squares and its product with the weight. With kProducts it also holds the
-// product of every two sources: the output is their weighted sum, so its sum of
-// squares is theirs, weighted, and needs no second message. Of more blocks the
-// products cost more than that message.
+// !TILED_K: the AttnRes blocks are one register tile, 1 to TILE_K of them. It
+// is a kernel of its own, which the host picks: in one kernel, each way costs
+// the other registers. Built for a shared row alone. The op on this block's
+// part of a shared row with BLOCKS earlier blocks, few: all in registers, one
+// softmax step. The row's message holds each source's sum of squares and its
+// product with the weight. With kProducts it also holds the product of every
+// two sources: the output is their weighted sum, so its sum of squares is
+// theirs, weighted, and needs no second message. Of more blocks the products
+// cost more than that message.
 template <int BLOCKS, int THREADS, int WAVE_SIZE, typename DTYPE, int K, int P>
-DINLINE void shared_row_of_few_blocks(
+DINLINE void row_of_one_k_tile(
     const DTYPE (&sum)[K][P], int row_m, RowPart& row, int thread,
     const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
     int64_t blocks_stride_m, int64_t blocks_stride_r,
@@ -639,11 +638,11 @@ DINLINE void shared_row_of_few_blocks(
 // THE OP'S STEP on a row whose sums are in the stage, at shared_row
 // (shared_logits: the block's shared memory for a wide row's logits, num_blocks
 // + 1 floats, after the stage). A row the
-// block's registers hold is read and taken there; a wider one a span a trip:
-// the prefix, the softmax's logits over the spans (kept in the block's
-// shared memory), the output's norm over the spans, the output.
+// block's registers hold is read and taken there; a wider one a tile a trip:
+// the prefix, the softmax's logits over the tiles (kept in the block's
+// shared memory), the output's norm over the tiles, the output.
 template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int K, int P,
-          bool CHUNKED, bool SHARED_ROW, bool FEW_BLOCKS, typename DTYPE>
+          bool TILED_N, bool SHARED_ROW, bool TILED_K, typename DTYPE>
 DINLINE void row_staged(
     const DTYPE* shared_row, float* shared_logits, const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -664,12 +663,12 @@ DINLINE void row_staged(
   const int lane = thread;
   constexpr int tile_n = K * P * kThreads;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
-  if constexpr (CHUNKED) {
+  if constexpr (TILED_N) {
     const int n_all = input_size_n;
     for (int c = 0; c < n_all; c += tile_n) {
       DTYPE d[ROWS][K][P];
       {
-        // This thread's packs of the row's span, into registers (a pack past
+        // This thread's packs of the row's tile, into registers (a pack past
         // the row reads the row's last).
         using Pack = vec<DTYPE, P>;
         const Pack* const row_from = reinterpret_cast<const Pack*>(shared_row);
@@ -687,7 +686,7 @@ DINLINE void row_staged(
       if (prefix_ptr != nullptr) {
         DTYPE old_prefix[ROWS][K][P];
         {
-          // This thread's packs of the row's span, into registers (a pack past
+          // This thread's packs of the row's tile, into registers (a pack past
           // the row reads the row's last).
           using Pack = vec<DTYPE, P>;
           const Pack* const row_from =
@@ -729,7 +728,7 @@ DINLINE void row_staged(
             for (int j = 0; j < P; ++j) new_prefix[i][k][j] = d[i][k][j];
       }
       {
-        // This thread's packs of the row's span, from registers (a pack past
+        // This thread's packs of the row's tile, from registers (a pack past
         // the row is not written).
         using Pack = vec<DTYPE, P>;
         Pack* const row_to = reinterpret_cast<Pack*>(prefix_output_ptr) +
@@ -755,7 +754,7 @@ DINLINE void row_staged(
         }
       }
       if (block_output_ptr != nullptr) {
-        // This thread's packs of the row's span, from registers (a pack past
+        // This thread's packs of the row's tile, from registers (a pack past
         // the row is not written).
         using Pack = vec<DTYPE, P>;
         Pack* const row_to = reinterpret_cast<Pack*>(block_output_ptr) +
@@ -797,7 +796,7 @@ DINLINE void row_staged(
         for (int c = 0; c < n_all; c += tile_n) {
           DTYPE norm_weight[1][K][P], qk_weight[1][K][P];
           {
-            // This thread's packs of the row's span, into registers (a pack
+            // This thread's packs of the row's tile, into registers (a pack
             // past the row reads the row's last).
             using Pack = vec<DTYPE, P>;
             const Pack* const row_from =
@@ -822,7 +821,7 @@ DINLINE void row_staged(
             __builtin_amdgcn_sched_barrier(0);
           }
           {
-            // This thread's packs of the row's span, into registers (a pack
+            // This thread's packs of the row's tile, into registers (a pack
             // past the row reads the row's last).
             using Pack = vec<DTYPE, P>;
             const Pack* const row_from =
@@ -846,7 +845,7 @@ DINLINE void row_staged(
             asm volatile("" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
           }
-          // The step's TILE_K sources' spans, every load issued before any
+          // The step's TILE_K sources' tiles, every load issued before any
           // is used; a source past the last is neither loaded nor counted.
           DTYPE v[TILE_K][K][P];
 #pragma unroll
@@ -856,7 +855,7 @@ DINLINE void row_staged(
             {
               // Source src of the mix: an earlier block's row, or (the last)
               // the new prefix, read back from the prefix output; this thread's
-              // packs of the row's span (a pack past the row reads the row's
+              // packs of the row's tile (a pack past the row reads the row's
               // last).
               const bool is_block = src < num_blocks;
               using Pack = vec<DTYPE, P>;
@@ -929,7 +928,7 @@ DINLINE void row_staged(
       __syncthreads();
     }
 
-    // The output's norm: the row's sum of squares over the spans (a pack past
+    // The output's norm: the row's sum of squares over the tiles (a pack past
     // the row is selected out), every thread's summed.
     float scale = 0.0f;
     if (output_norm_weight_ptr != nullptr) {
@@ -937,7 +936,7 @@ DINLINE void row_staged(
       for (int c = 0; c < n_all; c += tile_n) {
         float acc[ROWS][K][P];
         {
-          // THE MIX of the span at c: the sources weighted by their softmax
+          // THE MIX of the tile at c: the sources weighted by their softmax
           // (their logits are in the block's shared memory); with no earlier
           // block, the new prefix.
           if (num_blocks == 0) {
@@ -952,7 +951,7 @@ DINLINE void row_staged(
               const int64_t source_stride_m =
                   is_block ? blocks_stride_m : prefix_output_stride_m;
               {
-                // This thread's packs of the row's span, into registers (a pack
+                // This thread's packs of the row's tile, into registers (a pack
                 // past the row reads the row's last).
                 using Pack = vec<DTYPE, P>;
                 const Pack* const row_from =
@@ -990,7 +989,7 @@ DINLINE void row_staged(
 #pragma unroll
               for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
             for (int src0 = 0; src0 < sources; src0 += TILE_K) {
-              // The trip's TILE_K sources' spans, every load issued before any
+              // The trip's TILE_K sources' tiles, every load issued before any
               // is used; then each weighted by its softmax and added, in order.
               DTYPE v[TILE_K][K][P];
 #pragma unroll
@@ -1000,7 +999,7 @@ DINLINE void row_staged(
                 {
                   // Source src of the mix: an earlier block's row, or (the
                   // last) the new prefix, read back from the prefix output;
-                  // this thread's packs of the row's span (a pack past the row
+                  // this thread's packs of the row's tile (a pack past the row
                   // reads the row's last).
                   const bool is_block = src < num_blocks;
                   using Pack = vec<DTYPE, P>;
@@ -1063,7 +1062,7 @@ DINLINE void row_staged(
     for (int c = 0; c < n_all; c += tile_n) {
       float acc[ROWS][K][P];
       {
-        // THE MIX of the span at c: the sources weighted by their softmax
+        // THE MIX of the tile at c: the sources weighted by their softmax
         // (their logits are in the block's shared memory); with no earlier
         // block, the new prefix.
         if (num_blocks == 0) {
@@ -1078,7 +1077,7 @@ DINLINE void row_staged(
             const int64_t source_stride_m =
                 is_block ? blocks_stride_m : prefix_output_stride_m;
             {
-              // This thread's packs of the row's span, into registers (a pack
+              // This thread's packs of the row's tile, into registers (a pack
               // past the row reads the row's last).
               using Pack = vec<DTYPE, P>;
               const Pack* const row_from =
@@ -1115,7 +1114,7 @@ DINLINE void row_staged(
 #pragma unroll
             for (int j = 0; j < P; ++j) acc[0][k][j] = 0.0f;
           for (int src0 = 0; src0 < sources; src0 += TILE_K) {
-            // The trip's TILE_K sources' spans, every load issued before any
+            // The trip's TILE_K sources' tiles, every load issued before any
             // is used; then each weighted by its softmax and added, in order.
             DTYPE v[TILE_K][K][P];
 #pragma unroll
@@ -1125,7 +1124,7 @@ DINLINE void row_staged(
               {
                 // Source src of the mix: an earlier block's row, or (the last)
                 // the new prefix, read back from the prefix output; this
-                // thread's packs of the row's span (a pack past the row reads
+                // thread's packs of the row's tile (a pack past the row reads
                 // the row's last).
                 const bool is_block = src < num_blocks;
                 using Pack = vec<DTYPE, P>;
@@ -1176,7 +1175,7 @@ DINLINE void row_staged(
       if (output_norm_weight_ptr != nullptr) {
         DTYPE output_norm_weight[1][K][P];
         {
-          // This thread's packs of the row's span, into registers (a pack past
+          // This thread's packs of the row's tile, into registers (a pack past
           // the row reads the row's last).
           using Pack = vec<DTYPE, P>;
           const Pack* const row_from =
@@ -1217,7 +1216,7 @@ DINLINE void row_staged(
               result[i][k][j] = static_cast<DTYPE>(acc[i][k][j]);
       }
       {
-        // This thread's packs of the row's span, from registers (a pack past
+        // This thread's packs of the row's tile, from registers (a pack past
         // the row is not written).
         using Pack = vec<DTYPE, P>;
         Pack* const row_to = reinterpret_cast<Pack*>(output_ptr) +
@@ -1263,10 +1262,9 @@ DINLINE void row_staged(
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
     }
-    if constexpr (FEW_BLOCKS)
-      one_below<kFewBlocks>(num_blocks - 1, [&](auto below) {
-        shared_row_of_few_blocks<decltype(below)::value + 1, kThreads,
-                                 WAVE_SIZE>(
+    if constexpr (!TILED_K)
+      one_below<TILE_K>(num_blocks - 1, [&](auto below) {
+        row_of_one_k_tile<decltype(below)::value + 1, kThreads, WAVE_SIZE>(
             sum[0], offs_m, row, thread, prefix_ptr, prefix_stride_m,
             blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
             qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,
@@ -1284,9 +1282,9 @@ DINLINE void row_staged(
   }
 }
 
-template <int TILE_K, bool CHUNKED, typename DTYPE, int ELEMS_PER_BLOCK,
+template <int TILE_K, bool TILED_N, typename DTYPE, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool SHARED_ROW = false, bool FEW_BLOCKS = false>
+          bool SHARED_ROW = false, bool TILED_K = true>
 DINLINE void add_attn_res_rms_norm(
     int row0, int row1, RowPart& row_part, const DTYPE* shared_stage,
     float* shared_logits, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
@@ -1300,16 +1298,16 @@ DINLINE void add_attn_res_rms_norm(
   // block waves a peer, an LL block a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
-  // The op's span (common.cuh): K packs a thread, the block's threads.
-  constexpr int kElemsPerSpan =
-      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P);
-  constexpr int K = kElemsPerSpan / (P * kThreads);
+  // The op's register tile (common.cuh): K packs a thread, the block's threads.
+  constexpr int kElemsPerRegisterTile =
+      common::elems_per_register_tile(ELEMS_PER_BLOCK, kThreads, P);
+  constexpr int K = kElemsPerRegisterTile / (P * kThreads);
   // The rows' sums were stored into the stage by the block's threads: every
   // thread sees them.
   __syncthreads();
   for (int row = row0; row < row1; ++row)
-    row_staged<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, CHUNKED, SHARED_ROW,
-               FEW_BLOCKS, DTYPE>(
+    row_staged<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, TILED_N, SHARED_ROW,
+               TILED_K, DTYPE>(
         shared_stage + (row - row0) * size_n, shared_logits, prefix_ptr,
         prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
         norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,

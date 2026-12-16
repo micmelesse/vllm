@@ -52,19 +52,19 @@ DINLINE void all_reduce_simple_push_one_shot(
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
-  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_inbox_tile passes of
+  // the block, the inbox's rows (it holds one step a bank, REGIONS). Block b
   // takes its band of the tensor, row-major, in equal steps (BAND).
-  const int passes_per_step = buffers.inbox.size_m;
-  const int elems_per_step = passes_per_step * kElemsPerBlock;
+  const int passes_per_inbox_tile = buffers.inbox.size_m;
+  const int elems_per_inbox_tile = passes_per_inbox_tile * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
   constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   // Each step: to every rank (send_all), then every rank's copy summed
   // and stored (recv_reduce_copy).
-  const primitives::common::Band band =
-      primitives::common::band(static_cast<int>(blockIdx.x), grid,
-                               elems_per_call, kElemsPerUnit, elems_per_step);
+  const primitives::common::Band band = primitives::common::band(
+      static_cast<int>(blockIdx.x), grid, elems_per_call, kElemsPerUnit,
+      elems_per_inbox_tile);
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);
@@ -90,11 +90,11 @@ DINLINE void all_reduce_simple_push_two_shot(
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
-  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_inbox_tile passes of
+  // the block, the inbox's rows (it holds one step a bank, REGIONS). Block b
   // takes its band of the tensor, row-major, in equal steps (BAND).
-  const int passes_per_step = buffers.inbox.size_m;
-  const int elems_per_step = passes_per_step * kElemsPerBlock;
+  const int passes_per_inbox_tile = buffers.inbox.size_m;
+  const int elems_per_inbox_tile = passes_per_inbox_tile * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
   constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
@@ -103,9 +103,9 @@ DINLINE void all_reduce_simple_push_two_shot(
           true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
   // Each step: every rank its part (send), the parts that came summed and
   // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
-  const primitives::common::Band band =
-      primitives::common::band(static_cast<int>(blockIdx.x), grid,
-                               elems_per_call, kElemsPerUnit, elems_per_step);
+  const primitives::common::Band band = primitives::common::band(
+      static_cast<int>(blockIdx.x), grid, elems_per_call, kElemsPerUnit,
+      elems_per_inbox_tile);
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);
@@ -184,19 +184,19 @@ DINLINE void all_reduce_simple_pull_one_shot(
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
-  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_inbox_tile passes of
+  // the block, the inbox's rows (it holds one step a bank, REGIONS). Block b
   // takes its band of the tensor, row-major, in equal steps (BAND).
-  const int passes_per_step = buffers.inbox.size_m;
-  const int elems_per_step = passes_per_step * kElemsPerBlock;
+  const int passes_per_inbox_tile = buffers.inbox.size_m;
+  const int elems_per_inbox_tile = passes_per_inbox_tile * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
   constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
   // Each step: to every rank (send_all), then every rank's copy summed
   // and stored (recv_reduce_copy).
-  const primitives::common::Band band =
-      primitives::common::band(static_cast<int>(blockIdx.x), grid,
-                               elems_per_call, kElemsPerUnit, elems_per_step);
+  const primitives::common::Band band = primitives::common::band(
+      static_cast<int>(blockIdx.x), grid, elems_per_call, kElemsPerUnit,
+      elems_per_inbox_tile);
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);
@@ -222,11 +222,11 @@ DINLINE void all_reduce_simple_pull_two_shot(
   constexpr int kElemsPerBlock = static_cast<int>(
       primitives::common::bytes_per_block(THREADS_PER_BLOCK, BYTES_PER_THREAD) /
       sizeof(DTYPE));
-  // THE STEP (common.cuh, THE SPLIT): at most passes_per_step passes of the
-  // block, the inbox's rows (it holds one step a bank, REGIONS). Block b
+  // THE STEP (common.cuh, THE SPLIT): at most passes_per_inbox_tile passes of
+  // the block, the inbox's rows (it holds one step a bank, REGIONS). Block b
   // takes its band of the tensor, row-major, in equal steps (BAND).
-  const int passes_per_step = buffers.inbox.size_m;
-  const int elems_per_step = passes_per_step * kElemsPerBlock;
+  const int passes_per_inbox_tile = buffers.inbox.size_m;
+  const int elems_per_inbox_tile = passes_per_inbox_tile * kElemsPerBlock;
   const int grid = static_cast<int>(gridDim.x);
   const int elems_per_call = input_size_m * input_size_n;
   constexpr int kElemsPerUnit = kUnitN<DTYPE, QUANTIZE_INT4>;
@@ -235,9 +235,9 @@ DINLINE void all_reduce_simple_pull_two_shot(
           true, WORLD, THREADS_PER_BLOCK, BYTES_PER_THREAD, sizeof(DTYPE)));
   // Each step: every rank its part (send), the parts that came summed and
   // the sum to every rank (recv_reduce_send), the sums stored (recv_copy).
-  const primitives::common::Band band =
-      primitives::common::band(static_cast<int>(blockIdx.x), grid,
-                               elems_per_call, kElemsPerUnit, elems_per_step);
+  const primitives::common::Band band = primitives::common::band(
+      static_cast<int>(blockIdx.x), grid, elems_per_call, kElemsPerUnit,
+      elems_per_inbox_tile);
   for (int offset = band.begin; offset < band.end;
        offset += band.elems_per_step) {
     const int count = min(band.elems_per_step, band.end - offset);

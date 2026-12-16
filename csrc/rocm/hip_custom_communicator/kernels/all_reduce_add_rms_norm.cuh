@@ -4,7 +4,7 @@
 // protocol. A kernel's template parameters are its config's fields, in the
 // config's order (hip_custom_communicator.json), then the instance's world
 // and dtypes, then the variants the host picks a call: RESIDUAL (a residual
-// is added), CHUNKED (a row is more than the block's tile), TAIL (INT4: a row
+// is added), TILED_N (a row is more than the block's tile), TAIL (INT4: a row
 // ends in a partial group), ZERO_COPY (the input is registered). Everything
 // else a kernel needs is derived at its top, from those alone.
 //
@@ -94,9 +94,10 @@ DINLINE void all_reduce_add_rms_norm_simple_push_two_shot(
 // threads_per_block by bytes_per_thread of a row. One-shot: exact. Two-shot:
 // exact or INT4.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
-          int THREADS_PER_BLOCK, int WAVES_PER_EU, int BYTES_PER_STEP,
-          int WORLD, typename DTYPE, typename WEIGHT_DTYPE, bool RESIDUAL,
-          bool CHUNKED, bool TAIL, bool ZERO_COPY>
+          int THREADS_PER_BLOCK, int WAVES_PER_EU,
+          int BYTES_PER_SHARED_MEMORY_TILE, int WORLD, typename DTYPE,
+          typename WEIGHT_DTYPE, bool RESIDUAL, bool TILED_N, bool TAIL,
+          bool ZERO_COPY>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_rms_norm_simple_push(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -122,15 +123,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
   const int row1 = min(m, row0 + rows_per_band);
   // THE STAGE (common.cuh): one step's sums, as many whole rows of the
-  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
-  // a step: row_past_step).
-  constexpr int kElemsPerStep =
-      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
-  static_assert(kElemsPerStep > 0, "a step holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
-  const int rows_per_step = min(
-      rows_per_band, primitives::common::rows_per_step(
-                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
+  // band as bytes_per_shared_memory_tile holds (rows_per_shared_memory_tile;
+  // the host refuses a row past a step: row_past_step).
+  constexpr int kElemsPerSharedMemoryTile =
+      BYTES_PER_SHARED_MEMORY_TILE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerSharedMemoryTile > 0, "a step holds an element");
+  __shared__ __attribute__((
+      aligned(16))) DTYPE shared_stage[kElemsPerSharedMemoryTile];
+  const int rows_per_shared_memory_tile = min(
+      rows_per_band,
+      primitives::common::rows_per_shared_memory_tile(
+          BYTES_PER_SHARED_MEMORY_TILE, n * static_cast<int>(sizeof(DTYPE))));
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -141,8 +144,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                 "source");
   // A step: the exchange of its rows, their sums into the stage, one sync
   // round; then the op on them.
-  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
-    const int r1 = min(row1, r0 + rows_per_step);
+  for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
+    const int r1 = min(row1, r0 + rows_per_shared_memory_tile);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_rms_norm_simple_push_one_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
@@ -154,7 +157,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           TAIL, ZERO_COPY>(input_ptr, input_stride_m, input_stride_n, m, n,
                            shared_stage, buffers, zero_copy_inputs, r0, r1);
     // THE OP, on the step's rows, their sums in the stage.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
+    add_rms_norm<TILED_N, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
                  kBlockX, 1, kWaveSize, kPackBytes>(
         r0, r1, shared_stage, output_ptr, output_stride_m, n, residual_ptr,
         residual_stride_m, weight_ptr, residual_output_ptr,
@@ -212,9 +215,10 @@ DINLINE void all_reduce_add_rms_norm_simple_pull_two_shot(
 
 // SIMPLE_PULL: simple_push's, the peers' data read from them.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
-          int THREADS_PER_BLOCK, int WAVES_PER_EU, int BYTES_PER_STEP,
-          int WORLD, typename DTYPE, typename WEIGHT_DTYPE, bool RESIDUAL,
-          bool CHUNKED, bool TAIL, bool ZERO_COPY>
+          int THREADS_PER_BLOCK, int WAVES_PER_EU,
+          int BYTES_PER_SHARED_MEMORY_TILE, int WORLD, typename DTYPE,
+          typename WEIGHT_DTYPE, bool RESIDUAL, bool TILED_N, bool TAIL,
+          bool ZERO_COPY>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_rms_norm_simple_pull(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -240,15 +244,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
   const int row1 = min(m, row0 + rows_per_band);
   // THE STAGE (common.cuh): one step's sums, as many whole rows of the
-  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
-  // a step: row_past_step).
-  constexpr int kElemsPerStep =
-      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
-  static_assert(kElemsPerStep > 0, "a step holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
-  const int rows_per_step = min(
-      rows_per_band, primitives::common::rows_per_step(
-                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
+  // band as bytes_per_shared_memory_tile holds (rows_per_shared_memory_tile;
+  // the host refuses a row past a step: row_past_step).
+  constexpr int kElemsPerSharedMemoryTile =
+      BYTES_PER_SHARED_MEMORY_TILE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerSharedMemoryTile > 0, "a step holds an element");
+  __shared__ __attribute__((
+      aligned(16))) DTYPE shared_stage[kElemsPerSharedMemoryTile];
+  const int rows_per_shared_memory_tile = min(
+      rows_per_band,
+      primitives::common::rows_per_shared_memory_tile(
+          BYTES_PER_SHARED_MEMORY_TILE, n * static_cast<int>(sizeof(DTYPE))));
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -259,8 +265,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
                 "source");
   // A step: the exchange of its rows, their sums into the stage, one sync
   // round; then the op on them.
-  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
-    const int r1 = min(row1, r0 + rows_per_step);
+  for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
+    const int r1 = min(row1, r0 + rows_per_shared_memory_tile);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_rms_norm_simple_pull_one_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
@@ -272,7 +278,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           TAIL, ZERO_COPY>(input_ptr, input_stride_m, input_stride_n, m, n,
                            shared_stage, buffers, zero_copy_inputs, r0, r1);
     // THE OP, on the step's rows, their sums in the stage.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
+    add_rms_norm<TILED_N, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
                  kBlockX, 1, kWaveSize, kPackBytes>(
         r0, r1, shared_stage, output_ptr, output_stride_m, n, residual_ptr,
         residual_stride_m, weight_ptr, residual_output_ptr,
@@ -346,8 +352,8 @@ DINLINE void all_reduce_add_rms_norm_ll_two_shot(
 // step takes the block's threads flat.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, int PEERS_PER_GROUP, int WAVES_PER_EU,
-          int BYTES_PER_STEP, int WORLD, typename DTYPE, typename WEIGHT_DTYPE,
-          bool RESIDUAL, bool CHUNKED>
+          int BYTES_PER_SHARED_MEMORY_TILE, int WORLD, typename DTYPE,
+          typename WEIGHT_DTYPE, bool RESIDUAL, bool TILED_N>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_rms_norm_ll(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -365,7 +371,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   constexpr int kBlockY = kGroupsPerBlock;
   constexpr int kElemsPerGroup =
       kBlockX * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
-  // The op's, what its span is made of.
+  // The op's, what its tile is made of.
   constexpr int kElemsPerOp = primitives::common::ll_elems_per_op(
       ALGORITHM == Algorithm::two_shot, WORLD, kElemsPerGroup);
   const int m = input_size_m, n = input_size_n;
@@ -376,15 +382,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
   const int row1 = min(m, row0 + rows_per_band);
   // THE STAGE (common.cuh): one step's sums, as many whole rows of the
-  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
-  // a step: row_past_step).
-  constexpr int kElemsPerStep =
-      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
-  static_assert(kElemsPerStep > 0, "a step holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
-  const int rows_per_step = min(
-      rows_per_band, primitives::common::rows_per_step(
-                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
+  // band as bytes_per_shared_memory_tile holds (rows_per_shared_memory_tile;
+  // the host refuses a row past a step: row_past_step).
+  constexpr int kElemsPerSharedMemoryTile =
+      BYTES_PER_SHARED_MEMORY_TILE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerSharedMemoryTile > 0, "a step holds an element");
+  __shared__ __attribute__((
+      aligned(16))) DTYPE shared_stage[kElemsPerSharedMemoryTile];
+  const int rows_per_shared_memory_tile = min(
+      rows_per_band,
+      primitives::common::rows_per_shared_memory_tile(
+          BYTES_PER_SHARED_MEMORY_TILE, n * static_cast<int>(sizeof(DTYPE))));
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -395,8 +403,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   [[maybe_unused]] uint32_t last_step = kStepNotRead;
   // A step: the exchanges of its rows, their sums into the stage; then the op
   // on them.
-  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
-    const int r1 = min(row1, r0 + rows_per_step);
+  for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
+    const int r1 = min(row1, r0 + rows_per_shared_memory_tile);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_rms_norm_ll_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
                                           THREADS_PER_BLOCK, PEERS_PER_GROUP,
@@ -409,7 +417,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, last_step, r0, r1);
     // THE OP, on the step's rows, their sums in the stage.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerOp, kBlockX,
+    add_rms_norm<TILED_N, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerOp, kBlockX,
                  kBlockY, kWaveSize, kPackBytes>(
         r0, r1, shared_stage, output_ptr, output_stride_m, n, residual_ptr,
         residual_stride_m, weight_ptr, residual_output_ptr,
@@ -482,9 +490,9 @@ DINLINE void all_reduce_add_rms_norm_lamport_two_shot(
 // The op's step takes the block's threads flat, a tile of
 // THREADS_PER_BLOCK threads by bytes_per_thread.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
-          int THREADS_PER_BLOCK, int WAVES_PER_EU, int BYTES_PER_STEP,
-          int WORLD, typename DTYPE, typename WEIGHT_DTYPE, bool RESIDUAL,
-          bool CHUNKED>
+          int THREADS_PER_BLOCK, int WAVES_PER_EU,
+          int BYTES_PER_SHARED_MEMORY_TILE, int WORLD, typename DTYPE,
+          typename WEIGHT_DTYPE, bool RESIDUAL, bool TILED_N>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_rms_norm_lamport(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -514,15 +522,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   const int row0 = min(m, static_cast<int>(blockIdx.x) * rows_per_band);
   const int row1 = min(m, row0 + rows_per_band);
   // THE STAGE (common.cuh): one step's sums, as many whole rows of the
-  // band as bytes_per_step holds (rows_per_step; the host refuses a row past
-  // a step: row_past_step).
-  constexpr int kElemsPerStep =
-      BYTES_PER_STEP / static_cast<int>(sizeof(DTYPE));
-  static_assert(kElemsPerStep > 0, "a step holds an element");
-  __shared__ __attribute__((aligned(16))) DTYPE shared_stage[kElemsPerStep];
-  const int rows_per_step = min(
-      rows_per_band, primitives::common::rows_per_step(
-                         BYTES_PER_STEP, n * static_cast<int>(sizeof(DTYPE))));
+  // band as bytes_per_shared_memory_tile holds (rows_per_shared_memory_tile;
+  // the host refuses a row past a step: row_past_step).
+  constexpr int kElemsPerSharedMemoryTile =
+      BYTES_PER_SHARED_MEMORY_TILE / static_cast<int>(sizeof(DTYPE));
+  static_assert(kElemsPerSharedMemoryTile > 0, "a step holds an element");
+  __shared__ __attribute__((
+      aligned(16))) DTYPE shared_stage[kElemsPerSharedMemoryTile];
+  const int rows_per_shared_memory_tile = min(
+      rows_per_band,
+      primitives::common::rows_per_shared_memory_tile(
+          BYTES_PER_SHARED_MEMORY_TILE, n * static_cast<int>(sizeof(DTYPE))));
   (void)residual_stride_n;
   (void)weight_stride_n;
   (void)residual_output_stride_n;
@@ -530,8 +540,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   uint32_t last_step = kStepNotRead;
   // A step: the exchanges of its rows, their sums into the stage; then the op
   // on them.
-  for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
-    const int r1 = min(row1, r0 + rows_per_step);
+  for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
+    const int r1 = min(row1, r0 + rows_per_shared_memory_tile);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_rms_norm_lamport_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
                                                THREADS_PER_BLOCK, WORLD>(
@@ -543,7 +553,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, last_step, r0, r1);
     // THE OP, on the step's rows, their sums in the stage.
-    add_rms_norm<CHUNKED, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
+    add_rms_norm<TILED_N, RESIDUAL, DTYPE, WEIGHT_DTYPE, kElemsPerBlock,
                  THREADS_PER_BLOCK / WORLD, WORLD, kWaveSize, kPackBytes>(
         r0, r1, shared_stage, output_ptr, output_stride_m, n, residual_ptr,
         residual_stride_m, weight_ptr, residual_output_ptr,
