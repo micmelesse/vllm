@@ -954,8 +954,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
   // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
-  // SHARED: a row past a step is several blocks', a part each (the kernel's A
-  // SHARED ROW); a part is in the block's registers.
+  // A row past the shared memory tile is several blocks', a part each (the
+  // primitive's A ROW'S PARTS); a part is in the block's registers.
   if (bytes_per_shared_memory_tile < pack ||
       bytes_per_shared_memory_tile % pack != 0)
     return common::error_code(Error::row_past_step);
@@ -968,21 +968,22 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     const int64_t step_n = bytes_per_shared_memory_tile / e;
     const int64_t parts = (n + step_n - 1) / step_n;
     const int64_t part_n = ((n + parts - 1) / parts + unit - 1) / unit * unit;
-    if (parts > kernels::primitives::common::RowPart::kMaxParts ||
+    if (parts >
+            kernels::primitives::add_attn_res_rms_norm::RowPart::kMaxParts ||
         part_n > step_n || part_n * (parts - 1) >= n || grid_x < parts ||
         part_n > kernels::primitives::common::elems_per_register_tile(
                      static_cast<int>(tile_n), static_cast<int>(threads),
                      static_cast<int>(kPackBytes / e)))
       return common::error_code(Error::row_past_step);
   }
-  // !TILED_K: a shared row whose AttnRes blocks are one register tile.
-  const bool tiled_k = !(shared_row && num_blocks > 0 &&
-                         num_blocks <= attn_res_blocks_per_register_tile);
   const bool tiled_n =
       !shared_row &&
       n > kernels::primitives::common::elems_per_register_tile(
               static_cast<int>(tile_n), static_cast<int>(threads),
               static_cast<int>(kPackBytes / e));
+  // !TILED_K: the AttnRes blocks are one register tile.
+  const bool tiled_k = tiled_n || num_blocks < 1 ||
+                       num_blocks > attn_res_blocks_per_register_tile;
   // A wide row's logits (the op's): the launch's dynamic shared memory.
   const int logits_bytes =
       tiled_n || two_shot ? static_cast<int>((num_blocks + 1) * sizeof(float))
@@ -999,8 +1000,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         i.waves_per_eu == waves_per_eu &&
         i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.tiled_n == tiled_n &&
-        i.shared_row == shared_row && i.tiled_k == tiled_k)
+        i.dtype == dtype && i.tiled_n == tiled_n && i.tiled_k == tiled_k)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 

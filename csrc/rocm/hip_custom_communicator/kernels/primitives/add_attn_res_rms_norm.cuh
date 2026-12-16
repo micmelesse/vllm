@@ -21,13 +21,177 @@ namespace hip_custom_communicator::kernels::primitives::add_attn_res_rms_norm {
 
 using namespace types;
 using namespace constants;
-using common::block_sum;
-using common::row_sum;
-using common::RowPart;
-using common::shared_row_sum;
 
 // THIS FILE'S OWN (nothing here is shared with another file): a row of a
 // tensor of this rank's to and from a thread's registers, and a block's sum.
+
+// The sum of a value over a wave's lanes, in every lane. Six rounds, each
+// adding a lane's partner's partial sum to its own: its pair's, its four's,
+// its eight's, its row of sixteen's, then the row before's, then the half
+// before's. The wave's last lane then holds the whole sum, and every lane
+// reads it.
+DINLINE float wave_sum(float value) {
+  float total = value;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0xb1, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x4e, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x141, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(
+              float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, total),
+                                              0x140, 0xf, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x142, 0xa, 0xf, false)) +
+          total;
+  total = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+                                        0, __builtin_bit_cast(int, total),
+                                        0x143, 0xc, 0xf, false)) +
+          total;
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, total), 63));
+}
+
+// HOW N IS SPLIT OVER THE GRID is the type of a kernel's row, fixed when it is
+// compiled: a WholeRow is one block's (Simple, LL), a RowPart one of the parts
+// its blocks share (Lamport). Each has its row_sum.
+struct WholeRow {
+  int first, last;
+};
+
+// A ROW'S PARTS: the shared memory tiles of a row, a block each, taken in step.
+// A row of one tile is one part, its block's alone. Columns [first, last) are
+// this block's; the row's sums are every part's, added in the parts' order, so
+// the blocks of a row (and every rank) hold the same bits.
+// A part's sums go to the row's other blocks through `mailbox`, this rank's own
+// slot of its own Lamport inbox, which no exchange uses: a row a block, armed
+// with the sentinel, a column a sender, kSlots messages of kWords each.
+struct RowPart {
+  static constexpr int kMaxParts = 4, kSlots = 8, kWords = 32;
+  int first, last;
+  int part, parts, first_block;
+  char* mailbox;
+  int64_t row_bytes;
+  int sums;
+};
+
+// The part of a row that is `block`'s: a shared memory tile at most, whole
+// units.
+template <typename DTYPE>
+DINLINE RowPart row_part(int elems_per_row, int elems_per_shared_memory_tile,
+                         int elems_per_unit, int block,
+                         const LamportBuffers& buffers) {
+  RowPart row{};
+  row.parts = (elems_per_row + elems_per_shared_memory_tile - 1) /
+              elems_per_shared_memory_tile;
+  const int part_n =
+      ((elems_per_row + row.parts - 1) / row.parts + elems_per_unit - 1) /
+      elems_per_unit * elems_per_unit;
+  row.part = block % row.parts;
+  row.first = min(elems_per_row, row.part * part_n);
+  row.last = min(elems_per_row, row.first + part_n);
+  row.first_block = block - row.part;
+  row.row_bytes = buffers.inbox.stride_m * int64_t{sizeof(DTYPE)};
+  row.mailbox = buffers.inbox.own + int64_t{buffers.rank} *
+                                        buffers.inbox.stride_slot *
+                                        int64_t{sizeof(DTYPE)};
+  return row;
+}
+
+// THE ROW'S SUM of each of these values, a whole row's: within each wave (lane
+// to lane), then across the waves through the block's shared memory.
+template <int WAVE_SIZE, int THREADS, int VALUES>
+DINLINE void row_sum(float (&values)[VALUES], WholeRow&, int thread) {
+  constexpr int kSumWaves = (THREADS + WAVE_SIZE - 1) / WAVE_SIZE;
+  __shared__ float shared_partial[VALUES][kSumWaves];
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = wave_sum(values[value]);
+  if (thread % WAVE_SIZE == 0) {
+#pragma unroll
+    for (int value = 0; value < VALUES; ++value)
+      shared_partial[value][thread / WAVE_SIZE] = values[value];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value) {
+    float total = shared_partial[value][0];
+#pragma unroll
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      total = total + shared_partial[value][wave];
+    values[value] = total;
+  }
+  __syncthreads();
+}
+
+// The same of a row in parts: the block's sum, then every part's. A thread of
+// the first wave a value. A message is freed by its reader, and a sender is at
+// most one message ahead of it, so kSlots are never all in use.
+template <int WAVE_SIZE, int THREADS, int VALUES>
+DINLINE void row_sum(float (&values)[VALUES], RowPart& row, int thread) {
+  static_assert(VALUES <= RowPart::kWords && VALUES <= WAVE_SIZE,
+                "a message holds the values, a thread each");
+  constexpr int kSumWaves = (THREADS + WAVE_SIZE - 1) / WAVE_SIZE;
+  constexpr uint32_t kEmpty = 0xffffffffu;
+  __shared__ float shared_partial[VALUES][kSumWaves];
+  __shared__ float shared_total[VALUES];
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = wave_sum(values[value]);
+  if (thread % WAVE_SIZE == 0) {
+#pragma unroll
+    for (int value = 0; value < VALUES; ++value)
+      shared_partial[value][thread / WAVE_SIZE] = values[value];
+  }
+  __syncthreads();
+  if (thread < VALUES) {
+    float own = shared_partial[thread][0];
+#pragma unroll
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      own = own + shared_partial[thread][wave];
+    uint32_t bits = __builtin_bit_cast(uint32_t, own);
+    if (bits == kEmpty) bits = 0x7fc00000u;  // a NaN still
+    const auto word = [&](int block, int sender) {
+      return reinterpret_cast<uint32_t*>(row.mailbox +
+                                         int64_t{row.first_block + block} *
+                                             row.row_bytes) +
+             (sender * RowPart::kSlots + row.sums % RowPart::kSlots) *
+                 RowPart::kWords +
+             thread;
+    };
+    for (int other = 0; other < row.parts; ++other)
+      if (other != row.part)
+        __builtin_nontemporal_store(bits, word(other, row.part));
+    float total = 0.0f;
+    for (int other = 0; other < row.parts; ++other) {
+      uint32_t got = bits;
+      if (other != row.part) {
+        uint32_t* const from = word(row.part, other);
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(from);
+        } while (got == kEmpty);
+        __builtin_nontemporal_store(kEmpty, from);
+      }
+      const float theirs = __builtin_bit_cast(float, got);
+      total = other == 0 ? theirs : total + theirs;
+    }
+    shared_total[thread] = total;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = shared_total[value];
+  ++row.sums;
+}
 
 // Calls f with the integral_constant that equals value, of those below COUNT:
 // a run-time number picks the code built for it.
@@ -44,8 +208,8 @@ DINLINE void one_below(int value, F&& f) {
 // THE OP'S STEP on a row in registers (every thread holds its packs of the
 // whole row): the prefix added and stored, the softmax over the earlier
 // blocks and the new prefix, the output's norm, the output stored.
-template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, bool SHARED_ROW,
-          typename DTYPE, int K, int P>
+template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename DTYPE,
+          int K, int P, typename ROW>
 DINLINE void row_in_registers(
     const DTYPE (&sum)[1][K][P], const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -54,7 +218,7 @@ DINLINE void row_in_registers(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
     int64_t output_stride_m, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int input_size_m, int input_size_n,
-    int offs_m, int num_blocks, float eps, float output_eps, RowPart& row) {
+    int offs_m, int num_blocks, float eps, float output_eps, ROW& row) {
   // The block's threads counted flat, row after row of threads: a Simple
   // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
@@ -63,9 +227,8 @@ DINLINE void row_in_registers(
       static_cast<int>(threadIdx.x) +
       (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
   constexpr int ROWS = 1;
-  // The row's columns that are this block's: all of them, or its part's.
-  const int offs_n = SHARED_ROW ? row.first : 0;
-  const int end_n = SHARED_ROW ? row.last : input_size_n;
+  // The row's columns that are this block's.
+  const int offs_n = row.first, end_n = row.last;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
   (void)input_size_m;
   const int lane = thread;
@@ -316,7 +479,7 @@ DINLINE void row_in_registers(
           sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
-      row_sum<WAVE_SIZE, kThreads, SHARED_ROW>(sums[0], row, thread);
+      row_sum<WAVE_SIZE, kThreads>(sums[0], row, thread);
 #pragma unroll
       for (int m = 0; m < ROWS; ++m) {
         float logit[N];
@@ -347,16 +510,12 @@ DINLINE void row_in_registers(
         }
       }
     };
-    // A shared row's last step holds up to TILE_K blocks beside the prefix, so
-    // a multiple of TILE_K blocks takes no step more for the prefix alone.
-    constexpr int kLast = SHARED_ROW ? TILE_K + 1 : TILE_K;
-    const int full =
-        (SHARED_ROW ? num_blocks - 1 : num_blocks) / TILE_K * TILE_K;
+    // ceil(num_blocks / TILE_K) tiles, the prefix beside the last one's blocks.
+    const int full = (num_blocks - 1) / TILE_K * TILE_K;
     for (int src0 = 0; src0 < full; src0 += TILE_K)
       softmax_step(src0, std::integral_constant<int, TILE_K>{},
                    std::false_type{});
-    // The blocks left over go with the prefix.
-    one_below<kLast>(num_blocks - full, [&](auto left) {
+    one_below<TILE_K + 1>(num_blocks - full, [&](auto left) {
       softmax_step(full, left, std::true_type{});
     });
     float inv_den[ROWS];
@@ -408,7 +567,7 @@ DINLINE void row_in_registers(
       for (int j = 0; j < P; ++j) ss_k = fmaf(acc[0][k][j], acc[0][k][j], ss_k);
       ss[0][0] += offs_n / P + lane + k * kThreads < end_n / P ? ss_k : 0.0f;
     }
-    row_sum<WAVE_SIZE, kThreads, SHARED_ROW>(ss[0], row, thread);
+    row_sum<WAVE_SIZE, kThreads>(ss[0], row, thread);
     const float scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
 #pragma unroll
     for (int k = 0; k < K; ++k)
@@ -455,16 +614,16 @@ DINLINE void row_in_registers(
 
 // !TILED_K: the AttnRes blocks are one register tile, 1 to TILE_K of them. It
 // is a kernel of its own, which the host picks: in one kernel, each way costs
-// the other registers. Built for a shared row alone. The op on this block's
-// part of a shared row with BLOCKS earlier blocks, few: all in registers, one
-// softmax step. The row's message holds each source's sum of squares and its
-// product with the weight. With kProducts it also holds the product of every
-// two sources: the output is their weighted sum, so its sum of squares is
-// theirs, weighted, and needs no second message. Of more blocks the products
-// cost more than that message.
-template <int BLOCKS, int THREADS, int WAVE_SIZE, typename DTYPE, int K, int P>
+// the other registers. The op on this block's part of a row with BLOCKS earlier
+// blocks: all in registers, one softmax step. The row's message holds each
+// source's sum of squares and its product with the weight. With kProducts it
+// also holds the product of every two sources: the output is their weighted
+// sum, so its sum of squares is theirs, weighted, and needs no second message.
+// Of more blocks the products cost more than that message.
+template <int BLOCKS, int THREADS, int WAVE_SIZE, typename DTYPE, int K, int P,
+          typename ROW>
 DINLINE void row_of_one_k_tile(
-    const DTYPE (&sum)[K][P], int row_m, RowPart& row, int thread,
+    const DTYPE (&sum)[K][P], int row_m, ROW& row, int thread,
     const DTYPE* prefix_ptr, int64_t prefix_stride_m, const DTYPE* blocks_ptr,
     int64_t blocks_stride_m, int64_t blocks_stride_r,
     const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
@@ -559,7 +718,7 @@ DINLINE void row_of_one_k_tile(
       }
     }
   }
-  shared_row_sum<WAVE_SIZE, THREADS>(sums, row, thread);
+  row_sum<WAVE_SIZE, THREADS>(sums, row, thread);
 
   // The softmax's share of each source.
   const float inv_hidden = 1.0f / static_cast<float>(size_n);
@@ -616,7 +775,7 @@ DINLINE void row_of_one_k_tile(
 #pragma unroll
           for (int j = 0; j < P; ++j)
             squares[0] = fmaf(mixed[k][j], mixed[k][j], squares[0]);
-      shared_row_sum<WAVE_SIZE, THREADS>(squares, row, thread);
+      row_sum<WAVE_SIZE, THREADS>(squares, row, thread);
     }
     const float scale = rsqrtf(squares[0] * inv_hidden + output_eps);
 #pragma unroll
@@ -642,7 +801,7 @@ DINLINE void row_of_one_k_tile(
 // the prefix, the softmax's logits over the tiles (kept in the block's
 // shared memory), the output's norm over the tiles, the output.
 template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int K, int P,
-          bool TILED_N, bool SHARED_ROW, bool TILED_K, typename DTYPE>
+          bool TILED_N, bool TILED_K, typename DTYPE, typename ROW>
 DINLINE void row_staged(
     const DTYPE* shared_row, float* shared_logits, const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -651,7 +810,7 @@ DINLINE void row_staged(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
     int64_t output_stride_m, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int input_size_m, int input_size_n,
-    int offs_m, int num_blocks, float eps, float output_eps, RowPart& row) {
+    int offs_m, int num_blocks, float eps, float output_eps, ROW& row) {
   // The block's threads counted flat, row after row of threads: a Simple
   // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
@@ -908,7 +1067,7 @@ DINLINE void row_staged(
               }
           }
         }
-        block_sum<WAVE_SIZE, kThreads>(sums[0], thread);
+        row_sum<WAVE_SIZE, kThreads>(sums[0], row, thread);
 #pragma unroll
         for (int m = 0; m < ROWS; ++m)
 #pragma unroll
@@ -1056,7 +1215,7 @@ DINLINE void row_staged(
           ss[0][0] += ((c) / P + lane + k * kThreads) < n_all / P ? ss_k : 0.0f;
         }
       }
-      block_sum<WAVE_SIZE, kThreads>(ss[0], thread);
+      row_sum<WAVE_SIZE, kThreads>(ss[0], row, thread);
       scale = rsqrtf(ss[0][0] * inv_hidden + output_eps);
     }
     for (int c = 0; c < n_all; c += tile_n) {
@@ -1273,7 +1432,7 @@ DINLINE void row_staged(
             output_eps);
       });
     else
-      row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, SHARED_ROW>(
+      row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE>(
           sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
           blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
           output_norm_weight_ptr, prefix_output_ptr, prefix_output_stride_m,
@@ -1284,9 +1443,9 @@ DINLINE void row_staged(
 
 template <int TILE_K, bool TILED_N, typename DTYPE, int ELEMS_PER_BLOCK,
           int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES,
-          bool SHARED_ROW = false, bool TILED_K = true>
+          bool TILED_K = true, typename ROW>
 DINLINE void add_attn_res_rms_norm(
-    int row0, int row1, RowPart& row_part, const DTYPE* shared_stage,
+    int row0, int row1, ROW& row_part, const DTYPE* shared_stage,
     float* shared_logits, const DTYPE* prefix_ptr, int64_t prefix_stride_m,
     const DTYPE* blocks_ptr, int64_t blocks_stride_m, int64_t blocks_stride_r,
     const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
@@ -1306,14 +1465,14 @@ DINLINE void add_attn_res_rms_norm(
   // thread sees them.
   __syncthreads();
   for (int row = row0; row < row1; ++row)
-    row_staged<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, TILED_N, SHARED_ROW,
-               TILED_K, DTYPE>(
-        shared_stage + (row - row0) * size_n, shared_logits, prefix_ptr,
-        prefix_stride_m, blocks_ptr, blocks_stride_m, blocks_stride_r,
-        norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
-        prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
-        block_output_ptr, block_output_stride_m, size_m, size_n, row,
-        num_blocks, eps, output_eps, row_part);
+    row_staged<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, K, P, TILED_N, TILED_K,
+               DTYPE>(shared_stage + (row - row0) * size_n, shared_logits,
+                      prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+                      blocks_stride_r, norm_weight_ptr, qk_weight_ptr,
+                      output_norm_weight_ptr, prefix_output_ptr,
+                      prefix_output_stride_m, output_ptr, output_stride_m,
+                      block_output_ptr, block_output_stride_m, size_m, size_n,
+                      row, num_blocks, eps, output_eps, row_part);
   // Every thread's reads of the stage done: the next range may store into it.
   __syncthreads();
 }

@@ -34,8 +34,8 @@ namespace hip_custom_communicator::kernels::all_reduce_add_attn_res_rms_norm {
 using namespace primitives::types;
 using namespace primitives::constants;
 using primitives::add_attn_res_rms_norm::add_attn_res_rms_norm;
-using primitives::common::RowPart;
-using primitives::common::whole_row;
+using primitives::add_attn_res_rms_norm::RowPart;
+using primitives::add_attn_res_rms_norm::WholeRow;
 namespace recv = primitives::recv;
 namespace recv_reduce = primitives::recv_reduce;
 namespace recv_reduce_send = primitives::recv_reduce_send;
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "an INT4 part is quantized on the send, so it is not the "
                 "source");
-  RowPart row = whole_row(n);
+  WholeRow row{0, n};
   // A step: the exchange of its rows, their sums into the stage, one sync
   // round; then the op on them.
   for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
@@ -300,7 +300,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   static_assert(!ZERO_COPY || !QUANTIZE_INT4,
                 "an INT4 part is quantized on the send, so it is not the "
                 "source");
-  RowPart row = whole_row(n);
+  WholeRow row{0, n};
   // A step: the exchange of its rows, their sums into the stage, one sync
   // round; then the op on them.
   for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
@@ -459,7 +459,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   // The block's last step, the two-shot's: read by the first leaf, advanced by
   // the recvs.
   [[maybe_unused]] uint32_t last_step = kStepNotRead;
-  RowPart row = whole_row(n);
+  WholeRow row{0, n};
   // A step: the exchanges of its rows, their sums into the stage; then the op
   // on them.
   for (int r0 = row0; r0 < row1; r0 += rows_per_shared_memory_tile) {
@@ -553,7 +553,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
           int THREADS_PER_BLOCK, int ATTN_RES_BLOCKS_PER_REGISTER_TILE,
           int WAVES_PER_EU, int BYTES_PER_SHARED_MEMORY_TILE, int WORLD,
-          typename DTYPE, bool TILED_N, bool SHARED_ROW, bool TILED_K>
+          typename DTYPE, bool TILED_N, bool TILED_K>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_lamport(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
@@ -602,27 +602,22 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
   (void)output_norm_weight_stride_n;
   (void)prefix_output_stride_n;
   (void)block_output_stride_n;
-  // The block takes a band of rows, of each the columns of its part. A row a
-  // step holds is one block's, and a step is as many rows of the band as it
-  // holds. A longer one is SHARED by `parts` blocks, a step at most each: they
-  // take a band together, a row a step, so none waits for itself.
+  // The block takes a band of rows, of each the columns of its part, a shared
+  // memory tile a step: as many rows of the band as it holds, or its part of
+  // one. A row's `parts` blocks take a band together, so none waits for itself.
   const int grid = static_cast<int>(gridDim.x);
   const int block = static_cast<int>(blockIdx.x);
-  RowPart row = whole_row(n);
-  if constexpr (SHARED_ROW)
-    row = primitives::common::row_part<DTYPE>(n, kElemsPerSharedMemoryTile,
-                                              kUnitN<DTYPE, QUANTIZE_INT4>,
-                                              block, buffers);
+  RowPart row = primitives::add_attn_res_rms_norm::row_part<DTYPE>(
+      n, kElemsPerSharedMemoryTile, kUnitN<DTYPE, QUANTIZE_INT4>, block,
+      buffers);
   const int bands = grid / row.parts;
   const int rows_per_band = (m + bands - 1) / bands;
   const int row0 = min(m, block / row.parts * rows_per_band);
   const int row1 = min(m, row0 + rows_per_band);
   const int rows_per_shared_memory_tile =
-      SHARED_ROW
-          ? 1
-          : min(rows_per_band, primitives::common::rows_per_shared_memory_tile(
-                                   BYTES_PER_SHARED_MEMORY_TILE,
-                                   n * static_cast<int>(sizeof(DTYPE))));
+      max(1, min(rows_per_band, primitives::common::rows_per_shared_memory_tile(
+                                    BYTES_PER_SHARED_MEMORY_TILE,
+                                    n * static_cast<int>(sizeof(DTYPE)))));
   // The block's last step: read by the first leaf, advanced by the recvs.
   uint32_t last_step = kStepNotRead;
   // A step: the exchanges of its elements, their sums into the stage; then the
@@ -643,7 +638,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     // THE OP, on the step's elements, their sums in the stage.
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_REGISTER_TILE, TILED_N, DTYPE,
                           kElemsPerBlock, THREADS_PER_BLOCK / WORLD, WORLD,
-                          kWaveSize, kPackBytes, SHARED_ROW, TILED_K>(
+                          kWaveSize, kPackBytes, TILED_K>(
         r0, r1, row, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,

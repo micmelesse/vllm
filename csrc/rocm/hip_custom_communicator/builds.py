@@ -1306,7 +1306,7 @@ class AllReduceAddAttnResRmsNormLamportBuild:
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
         return [
             AllReduceAddAttnResRmsNormLamportInstance(
-                self, world, dtype, tiled_n, shared_row, tiled_k
+                self, world, dtype, tiled_n, tiled_k
             )
             for dtype in DTYPES
             for world in WORLDS
@@ -1316,12 +1316,7 @@ class AllReduceAddAttnResRmsNormLamportBuild:
                 self.threads_per_block,
                 self.quantization == "int4",
             )
-            for tiled_n, shared_row, tiled_k in (
-                (True, False, True),
-                (False, False, True),
-                (False, True, True),
-                (False, True, False),
-            )
+            for tiled_n, tiled_k in ((True, True), (False, True), (False, False))
         ]
 
     @staticmethod
@@ -1352,7 +1347,6 @@ class AllReduceAddAttnResRmsNormLamportInstance:
     world: int
     dtype: str
     tiled_n: bool
-    shared_row: bool
     tiled_k: bool
 
     def format_template(self) -> str:
@@ -1368,7 +1362,6 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.tiled_n).lower(),
-            str(self.shared_row).lower(),
             str(self.tiled_k).lower(),
         )
         return (
@@ -1395,7 +1388,6 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
             f".tiled_n = {str(self.tiled_n).lower()}, "
-            f".shared_row = {str(self.shared_row).lower()}, "
             f".tiled_k = {str(self.tiled_k).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"

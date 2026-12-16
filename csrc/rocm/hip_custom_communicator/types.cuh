@@ -119,7 +119,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
       waves_per_eu, bytes_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
-  bool tiled_n, shared_row, tiled_k;
+  bool tiled_n, tiled_k;
   void* kernel;
 };
 
