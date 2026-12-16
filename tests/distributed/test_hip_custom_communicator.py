@@ -13,8 +13,10 @@ from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.hip_custom_communicator import (
     AllReduceAddAttnResRmsNormAlgorithm,
     AllReduceAddAttnResRmsNormConfig,
+    AllReduceAddAttnResRmsNormLamportConfig,
     AllReduceAddRmsNormAlgorithm,
     AllReduceAddRmsNormConfig,
+    AllReduceAddRmsNormLamportConfig,
     AllReduceAlgorithm,
     AllReduceConfig,
     AllReduceLamportConfig,
@@ -354,6 +356,96 @@ def test_all_reduce_add_rms_norm_correctness(monkeypatch, tp_size, quantization)
                             _compare(g_, w_, used, (rows, dtype, with_residual))
 
     _on_ranks(monkeypatch, tp_size, quantization, body)
+
+
+@pytest.mark.parametrize("tp_size", TP_SIZES)
+def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
+    # Every Lamport build of the fused ops in the table that runs at this
+    # world, whether or not an input picks it (the tests by op run only the
+    # configs nearest a pick), and a row shared by blocks (a step shorter than
+    # the row) on grids its parts do and do not divide, few enough that a group
+    # takes many rows. Every case runs: a refusal fails the test.
+    def body(comm, group, device, rank):
+        from vllm.ir.ops import rms_norm
+        from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+
+        world = comm.arguments.world
+        dtype = torch.bfloat16
+        kinds = (
+            AllReduceAddRmsNormLamportConfig | AllReduceAddAttnResRmsNormLamportConfig
+        )
+        builds: dict[
+            object,
+            AllReduceAddRmsNormLamportConfig | AllReduceAddAttnResRmsNormLamportConfig,
+        ] = {}
+        for c in comm.state.tuned_table.configs:
+            if isinstance(c, kinds) and c.quantization == "exact" and c.runs_at(world):
+                builds.setdefault(replace(c, blocks_per_grid=1), c)
+        configs = list(builds.values())
+        for c in builds.values():
+            if c.bytes_per_step < HIDDEN * 2:
+                configs += [replace(c, blocks_per_grid=g) for g in (4, 5)]
+        assert configs, "no fused Lamport build at this world"
+
+        def draw(seed, *shape):
+            g = torch.Generator(device=device).manual_seed(seed)
+            return torch.randint(-8, 8, shape, generator=g, device=device).to(dtype)
+
+        def weight(seed, mean):
+            g = torch.Generator(device=device).manual_seed(seed)
+            return torch.empty(HIDDEN, dtype=dtype, device=device).normal_(
+                mean=mean, std=0.1, generator=g
+            )
+
+        norm_weight, qk_weight, out_weight = (
+            weight(1, 1.0),
+            weight(2, 0.0),
+            weight(3, 1.0),
+        )
+
+        def check(got, want, config, where):
+            _compare(got, want, config, where)
+            every = [torch.empty_like(got) for _ in range(world)]
+            dist.all_gather(every, got.contiguous(), group=group.device_group)
+            assert all(torch.equal(t, every[0]) for t in every), (
+                where, config, "ranks hold different bits",
+            )  # fmt: skip
+
+        for rows in (1, 5, 16, 20, 33, 64):
+            x = draw(100 + rank, rows, HIDDEN)
+            summed = x.clone()
+            dist.all_reduce(summed, group=group.device_group)
+            prefix, blocks = draw(0, rows, HIDDEN), draw(4, rows, 10, HIDDEN)
+            for config in configs:
+                if isinstance(config, AllReduceAddRmsNormLamportConfig):
+                    got = comm.all_reduce_add_rms_norm(
+                        x, out_weight, EPS, config=config
+                    )
+                    want = rms_norm(summed, out_weight, EPS)
+                    check(got, want, config, (rows,))
+                    continue
+                for num_blocks in (0, 1, 3, 4, 5, 8):
+                    for with_prefix in (True, False):
+                        write_index = -1 if with_prefix else num_blocks
+                        got_blocks, want_blocks = blocks.clone(), blocks.clone()
+                        got_prefix, got = comm.all_reduce_add_attn_res_rms_norm(
+                            x, prefix if with_prefix else None, got_blocks,
+                            norm_weight, qk_weight, out_weight, num_blocks,
+                            write_index, ATTN_RES_EPS, EPS, config=config,
+                        )  # fmt: skip
+                        want_prefix = prefix.clone() if with_prefix else summed.clone()
+                        want = attn_res(
+                            want_prefix, summed if with_prefix else None, want_blocks,
+                            norm_weight, qk_weight, out_weight, num_blocks,
+                            write_index, ATTN_RES_EPS, EPS,
+                        )  # fmt: skip
+                        where = (rows, num_blocks, with_prefix)
+                        check(got, want, config, where)
+                        check(got_prefix, want_prefix, config, where)
+                        check(got_blocks, want_blocks, config, where)
+                _check_state(comm, group, (rows, config))
+
+    _on_ranks(monkeypatch, tp_size, "exact", body)
 
 
 @pytest.mark.parametrize("tp_size", TP_SIZES)

@@ -72,11 +72,88 @@ DINLINE void one_below(int value, F&& f) {
   }
 }
 
+// A SHARED ROW: a row of `parts` blocks, a part each, taken in step. Columns
+// [first, last) are this block's; the row's sums are every part's, added in the
+// parts' order, so the blocks of a row (and every rank) hold the same bits.
+// A part's sums go to the row's other blocks through `mailbox`, this rank's own
+// slot of its own Lamport inbox, which no exchange uses: a row a block, armed
+// with the sentinel, a column a sender, kSlots messages of kWords each.
+struct RowPart {
+  static constexpr int kMaxParts = 4, kSlots = 8, kWords = 32;
+  int first, last;
+  int part, parts, first_block;
+  char* mailbox;
+  int64_t row_bytes;
+  int sums;
+};
+
+// The row's sum of each of these values: the block's (wave by wave, then the
+// waves' through shared memory), then the parts'. A thread of the first wave a
+// value. A message is freed by its reader, and a sender is at most one message
+// ahead of it, so kSlots are never all in use.
+template <int WAVE_SIZE, int THREADS, int VALUES>
+DINLINE void shared_row_sum(float (&values)[VALUES], RowPart& row, int thread) {
+  static_assert(VALUES <= RowPart::kWords && VALUES <= WAVE_SIZE,
+                "a message holds the values, a thread each");
+  constexpr int kSumWaves = (THREADS + WAVE_SIZE - 1) / WAVE_SIZE;
+  constexpr uint32_t kEmpty = 0xffffffffu;
+  __shared__ float shared_partial[VALUES][kSumWaves];
+  __shared__ float shared_total[VALUES];
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = wave_sum(values[value]);
+  if (thread % WAVE_SIZE == 0) {
+#pragma unroll
+    for (int value = 0; value < VALUES; ++value)
+      shared_partial[value][thread / WAVE_SIZE] = values[value];
+  }
+  __syncthreads();
+  if (thread < VALUES) {
+    float own = shared_partial[thread][0];
+#pragma unroll
+    for (int wave = 1; wave < kSumWaves; ++wave)
+      own = own + shared_partial[thread][wave];
+    uint32_t bits = __builtin_bit_cast(uint32_t, own);
+    if (bits == kEmpty) bits = 0x7fc00000u;  // a NaN still
+    const auto word = [&](int block, int sender) {
+      return reinterpret_cast<uint32_t*>(row.mailbox +
+                                         int64_t{row.first_block + block} *
+                                             row.row_bytes) +
+             (sender * RowPart::kSlots + row.sums % RowPart::kSlots) *
+                 RowPart::kWords +
+             thread;
+    };
+    for (int other = 0; other < row.parts; ++other)
+      if (other != row.part)
+        __builtin_nontemporal_store(bits, word(other, row.part));
+    float total = 0.0f;
+    for (int other = 0; other < row.parts; ++other) {
+      uint32_t got = bits;
+      if (other != row.part) {
+        uint32_t* const from = word(row.part, other);
+        do {
+          asm volatile("" ::: "memory");
+          got = __builtin_nontemporal_load(from);
+        } while (got == kEmpty);
+        __builtin_nontemporal_store(kEmpty, from);
+      }
+      const float theirs = __builtin_bit_cast(float, got);
+      total = other == 0 ? theirs : total + theirs;
+    }
+    shared_total[thread] = total;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int value = 0; value < VALUES; ++value)
+    values[value] = shared_total[value];
+  ++row.sums;
+}
+
 // THE OP'S STEP on a row in registers (every thread holds its packs of the
 // whole row): the prefix added and stored, the softmax over the earlier
 // blocks and the new prefix, the output's norm, the output stored.
-template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, typename DTYPE,
-          int K, int P>
+template <int TILE_K, int BLOCK_X, int BLOCK_Y, int WAVE_SIZE, bool SHARED_ROW,
+          typename DTYPE, int K, int P>
 DINLINE void row_in_registers(
     const DTYPE (&sum)[1][K][P], const DTYPE* prefix_ptr,
     int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
@@ -85,7 +162,7 @@ DINLINE void row_in_registers(
     DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
     int64_t output_stride_m, DTYPE* block_output_ptr,
     int64_t block_output_stride_m, int input_size_m, int input_size_n,
-    int offs_m, int num_blocks, float eps, float output_eps) {
+    int offs_m, int num_blocks, float eps, float output_eps, RowPart& row) {
   // The block's threads counted flat, row after row of threads: a Simple
   // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
@@ -94,7 +171,9 @@ DINLINE void row_in_registers(
       static_cast<int>(threadIdx.x) +
       (BLOCK_Y == 1 ? 0 : static_cast<int>(threadIdx.y) * BLOCK_X);
   constexpr int ROWS = 1;
-  constexpr int offs_n = 0;
+  // The row's columns that are this block's: all of them, or its part's.
+  const int offs_n = SHARED_ROW ? row.first : 0;
+  const int end_n = SHARED_ROW ? row.last : input_size_n;
   const float inv_hidden = 1.0f / static_cast<float>(input_size_n);
   (void)input_size_m;
   const int lane = thread;
@@ -109,8 +188,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int q = 0; q < K; ++q) {
         const int column = (offs_n) / P + lane + q * kThreads;
-        const int at_pack =
-            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        const int at_pack = column < (end_n) / P ? column : (end_n) / P - 1;
         int64_t at_elem = int64_t{offs_m} * ((prefix_stride_m) / P) + at_pack;
         asm volatile("" : "+v"(at_elem));
         Pack loaded;
@@ -151,7 +229,7 @@ DINLINE void row_in_registers(
 #pragma unroll
     for (int q = 0; q < K; ++q) {
       const int column = (offs_n) / P + lane + q * kThreads;
-      if (column >= (input_size_n) / P) continue;
+      if (column >= (end_n) / P) continue;
       uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
       asm volatile("" : "+v"(at_byte));
       Pack* const to =
@@ -176,7 +254,7 @@ DINLINE void row_in_registers(
 #pragma unroll
     for (int q = 0; q < K; ++q) {
       const int column = (offs_n) / P + lane + q * kThreads;
-      if (column >= (input_size_n) / P) continue;
+      if (column >= (end_n) / P) continue;
       uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
       asm volatile("" : "+v"(at_byte));
       Pack* const to =
@@ -212,8 +290,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int q = 0; q < K; ++q) {
         const int column = (offs_n) / P + lane + q * kThreads;
-        const int at_pack =
-            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        const int at_pack = column < (end_n) / P ? column : (end_n) / P - 1;
         int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
         asm volatile("" : "+v"(at_elem));
         Pack loaded;
@@ -236,8 +313,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int q = 0; q < K; ++q) {
         const int column = (offs_n) / P + lane + q * kThreads;
-        const int at_pack =
-            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        const int at_pack = column < (end_n) / P ? column : (end_n) / P - 1;
         int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
         asm volatile("" : "+v"(at_elem));
         Pack loaded;
@@ -293,8 +369,7 @@ DINLINE void row_in_registers(
 #pragma unroll
         for (int q = 0; q < K; ++q) {
           const int column = (offs_n) / P + lane + q * kThreads;
-          const int at_pack =
-              column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+          const int at_pack = column < (end_n) / P ? column : (end_n) / P - 1;
           int64_t at_elem = int64_t{offs_m} * ((blocks_stride_m) / P) + at_pack;
           asm volatile("" : "+v"(at_elem));
           Pack loaded;
@@ -338,7 +413,7 @@ DINLINE void row_in_registers(
             // Packs past the row are loaded clamped and may hold data another
             // thread has not stored yet. Select, never multiply, so it cannot
             // reach the sums.
-            const bool in_row = (lane + k * kThreads) < input_size_n / P;
+            const bool in_row = offs_n / P + lane + k * kThreads < end_n / P;
             ss[m] += in_row ? ss_k : 0.0f;
             dw[m] += in_row ? dw_k : 0.0f;
           }
@@ -349,7 +424,9 @@ DINLINE void row_in_registers(
           sums[0][(m * N + s) * 2 + 1] = dw[m];
         }
       }
-      {
+      if constexpr (SHARED_ROW) {
+        shared_row_sum<WAVE_SIZE, kThreads>(sums[0], row, thread);
+      } else {
         // THE BLOCK'S SUM of each of these values: within each wave (lane to
         // lane, then the wave's last lane holds it), then across the waves
         // through the block's shared memory.
@@ -439,8 +516,7 @@ DINLINE void row_in_registers(
 #pragma unroll
       for (int q = 0; q < K; ++q) {
         const int column = (offs_n) / P + lane + q * kThreads;
-        const int at_pack =
-            column < (input_size_n) / P ? column : (input_size_n) / P - 1;
+        const int at_pack = column < (end_n) / P ? column : (end_n) / P - 1;
         int64_t at_elem = int64_t{0} * ((0) / P) + at_pack;
         asm volatile("" : "+v"(at_elem));
         Pack loaded;
@@ -464,9 +540,11 @@ DINLINE void row_in_registers(
       float ss_k = 0.0f;
 #pragma unroll
       for (int j = 0; j < P; ++j) ss_k = fmaf(acc[0][k][j], acc[0][k][j], ss_k);
-      ss[0][0] += (lane + k * kThreads) < input_size_n / P ? ss_k : 0.0f;
+      ss[0][0] += offs_n / P + lane + k * kThreads < end_n / P ? ss_k : 0.0f;
     }
-    {
+    if constexpr (SHARED_ROW) {
+      shared_row_sum<WAVE_SIZE, kThreads>(ss[0], row, thread);
+    } else {
       // THE BLOCK'S SUM of each of these values: within each wave (lane to
       // lane, then the wave's last lane holds it), then across the waves
       // through the block's shared memory.
@@ -521,7 +599,7 @@ DINLINE void row_in_registers(
 #pragma unroll
     for (int q = 0; q < K; ++q) {
       const int column = (offs_n) / P + lane + q * kThreads;
-      if (column >= (input_size_n) / P) continue;
+      if (column >= (end_n) / P) continue;
       uint32_t at_byte = static_cast<uint32_t>(column) * uint32_t{sizeof(Pack)};
       asm volatile("" : "+v"(at_byte));
       Pack* const to =
@@ -1222,12 +1300,13 @@ DINLINE void row_staged(
       asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
     }
-    row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE>(
+    RowPart whole{};
+    row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, false>(
         sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
         blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
         prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
         block_output_ptr, block_output_stride_m, input_size_m, input_size_n,
-        offs_m, num_blocks, eps, output_eps);
+        offs_m, num_blocks, eps, output_eps, whole);
   }
 }
 
@@ -1262,6 +1341,46 @@ DINLINE void add_attn_res_rms_norm(
         block_output_ptr, block_output_stride_m, size_m, size_n, row,
         num_blocks, eps, output_eps);
   // Every thread's reads of the stage done: the next range may store into it.
+  __syncthreads();
+}
+
+// The op on this block's part of row `row_m`, whose sums are in the stage from
+// its start: the part is in the block's registers (the host checks it), and the
+// row's sums are the row's blocks' (A SHARED ROW).
+template <int TILE_K, typename DTYPE, int ELEMS_PER_BLOCK, int BLOCK_X,
+          int BLOCK_Y, int WAVE_SIZE, int PACK_BYTES>
+DINLINE void add_attn_res_rms_norm_shared_row(
+    int row_m, RowPart& row, const DTYPE* shared_stage, const DTYPE* prefix_ptr,
+    int64_t prefix_stride_m, const DTYPE* blocks_ptr, int64_t blocks_stride_m,
+    int64_t blocks_stride_r, const DTYPE* norm_weight_ptr,
+    const DTYPE* qk_weight_ptr, const DTYPE* output_norm_weight_ptr,
+    DTYPE* prefix_output_ptr, int64_t prefix_output_stride_m, DTYPE* output_ptr,
+    int64_t output_stride_m, DTYPE* block_output_ptr,
+    int64_t block_output_stride_m, int size_m, int size_n, int num_blocks,
+    float eps, float output_eps) {
+  constexpr int kThreads = BLOCK_X * BLOCK_Y;
+  constexpr int P = traits<DTYPE, PACK_BYTES>::N;
+  constexpr int K =
+      common::elems_per_span(ELEMS_PER_BLOCK, kThreads, P) / (P * kThreads);
+  const int thread =
+      static_cast<int>(threadIdx.x) + static_cast<int>(threadIdx.y) * BLOCK_X;
+  __syncthreads();
+  DTYPE sum[1][K][P];
+  const int packs = (row.last - row.first) / P;
+#pragma unroll
+  for (int q = 0; q < K; ++q) {
+    const int column = thread + q * kThreads;
+    const vec<DTYPE, P> loaded = reinterpret_cast<const vec<DTYPE, P>*>(
+        shared_stage)[column < packs ? column : packs - 1];
+    __builtin_memcpy(sum[0][q], &loaded, sizeof(loaded));
+  }
+  row_in_registers<TILE_K, BLOCK_X, BLOCK_Y, WAVE_SIZE, true>(
+      sum, prefix_ptr, prefix_stride_m, blocks_ptr, blocks_stride_m,
+      blocks_stride_r, norm_weight_ptr, qk_weight_ptr, output_norm_weight_ptr,
+      prefix_output_ptr, prefix_output_stride_m, output_ptr, output_stride_m,
+      block_output_ptr, block_output_stride_m, size_m, size_n, row_m,
+      num_blocks, eps, output_eps, row);
+  // Every thread's reads of the stage done: the next row may store into it.
   __syncthreads();
 }
 

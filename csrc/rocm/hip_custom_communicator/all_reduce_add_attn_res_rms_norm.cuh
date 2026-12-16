@@ -943,7 +943,29 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
       algorithm ==
       kernels::all_reduce_add_attn_res_rms_norm::Algorithm::two_shot;
   // CHUNKED: a row past the op's span (kernels/primitives/common.cuh).
+  // SHARED: a row past a step is several blocks', a part each (the kernel's A
+  // SHARED ROW); a part is in the block's registers.
+  if (bytes_per_step < pack || bytes_per_step % pack != 0)
+    return common::error_code(Error::row_past_step);
+  const bool shared_row = bytes_per_step < n * e;
+  if (shared_row) {
+    const int64_t unit =
+        quantization == Quantization::int4
+            ? kernels::primitives::constants::kUnitN<c10::Half, true>
+            : kernels::primitives::constants::kUnitN<c10::Half, false>;
+    const int64_t step_n = bytes_per_step / e;
+    const int64_t parts = (n + step_n - 1) / step_n;
+    const int64_t part_n = ((n + parts - 1) / parts + unit - 1) / unit * unit;
+    if (parts >
+            kernels::primitives::add_attn_res_rms_norm::RowPart::kMaxParts ||
+        part_n > step_n || part_n * (parts - 1) >= n || grid_x < parts ||
+        part_n > kernels::primitives::common::elems_per_span(
+                     static_cast<int>(tile_n), static_cast<int>(threads),
+                     static_cast<int>(kPackBytes / e)))
+      return common::error_code(Error::row_past_step);
+  }
   const bool chunked =
+      !shared_row &&
       n > kernels::primitives::common::elems_per_span(
               static_cast<int>(tile_n), static_cast<int>(threads),
               static_cast<int>(kPackBytes / e));
@@ -961,15 +983,10 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         i.attn_res_blocks_per_step == attn_res_blocks_per_step &&
         i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
-        i.dtype == dtype && i.chunked == chunked)
+        i.dtype == dtype && i.chunked == chunked && i.shared_row == shared_row)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
-  // static shared memory; a row fits it.
-  if (kernels::primitives::common::rows_per_step(
-          static_cast<int>(bytes_per_step), static_cast<int>(n * e)) < 1)
-    return common::error_code(Error::row_past_step);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;
 

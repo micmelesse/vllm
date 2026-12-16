@@ -1298,7 +1298,9 @@ class AllReduceAddAttnResRmsNormLamportBuild:
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
         return [
-            AllReduceAddAttnResRmsNormLamportInstance(self, world, dtype, chunked)
+            AllReduceAddAttnResRmsNormLamportInstance(
+                self, world, dtype, chunked, shared_row
+            )
             for dtype in DTYPES
             for world in WORLDS
             if lamport_block_fits(
@@ -1307,7 +1309,7 @@ class AllReduceAddAttnResRmsNormLamportBuild:
                 self.threads_per_block,
                 self.quantization == "int4",
             )
-            for chunked in (True, False)
+            for chunked, shared_row in ((True, False), (False, False), (False, True))
         ]
 
     @staticmethod
@@ -1338,6 +1340,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
     world: int
     dtype: str
     chunked: bool
+    shared_row: bool
 
     def format_template(self) -> str:
         b = self.build
@@ -1352,6 +1355,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.chunked).lower(),
+            str(self.shared_row).lower(),
         )
         return (
             "kernels::all_reduce_add_attn_res_rms_norm::"
@@ -1374,7 +1378,8 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
-            f".chunked = {str(self.chunked).lower()},\n"
+            f".chunked = {str(self.chunked).lower()}, "
+            f".shared_row = {str(self.shared_row).lower()},\n"
             "     .kernel = reinterpret_cast<void*>(\n"
             f"         static_cast<{self.format_pointer_type()}>(\n"
             f"             &{self.format_template()}))}},"

@@ -119,7 +119,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
       waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
-  bool chunked;
+  bool chunked, shared_row;
   void* kernel;
 };
 

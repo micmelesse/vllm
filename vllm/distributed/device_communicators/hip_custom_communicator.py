@@ -404,6 +404,10 @@ class AllReduceAddRmsNormLLConfig:
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: RMSNorm on Lamport's
 # knobs, and its softmax's AttnRes blocks a step.
+# On Lamport alone, a bytes_per_step shorter than a row shares the row: its
+# blocks, ceil(bytes_per_row / bytes_per_step) of them (at most 4), take a part
+# each, exchange their parts' sums for the softmax and the norm, and one
+# exchange is saved where attn_res_blocks_per_step is past num_blocks.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLamportConfig:
     algorithm: AllReduceAddAttnResRmsNormAlgorithm
