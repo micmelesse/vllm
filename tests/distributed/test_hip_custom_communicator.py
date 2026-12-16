@@ -1000,9 +1000,13 @@ def test_hip_custom_communicator_refusal(monkeypatch):
             comm.all_reduce(x, config=groups_of_8)
 
         # A Lamport grid past the inbox's 1024 rows is refused, not capped; 4
-        # blocks cover 128 by HIDDEN, each taking 448 of its 1792 ranges.
-        lamport = AllReduceLamportConfig(
-            "one_shot", "exact", 16, 64 * comm.arguments.world, 1, 2048
+        # blocks cover 128 by HIDDEN, each taking many of its ranges.
+        lamport = next(
+            replace(c, blocks_per_grid=2048)
+            for c in comm.state.tuned_table.configs
+            if isinstance(c, AllReduceLamportConfig)
+            and (c.algorithm, c.quantization) == ("one_shot", "exact")
+            and c.runs_at(comm.arguments.world)
         )
         wide = torch.ones(128, HIDDEN, dtype=torch.bfloat16, device=device)
         with pytest.raises(RuntimeError, match="^inbox_too_small:"):
