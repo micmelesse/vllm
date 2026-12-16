@@ -494,14 +494,48 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
   }
 }
 
+// When the op's own rows are brought near: 1 before the first sends, 2 after.
+constexpr int kWarm = 1;
+
+// THE OP'S OWN ROWS BROUGHT INTO THE CACHE, the values dropped: a load a
+// 128-byte line of each tensor the op reads after the exchange. A wave takes a
+// tensor, or two: the prefix, the three weights, the earlier blocks.
+template <typename DTYPE>
+DINLINE void warm(const DTYPE* prefix_ptr, int64_t prefix_stride_m,
+                  const DTYPE* norm_weight_ptr, const DTYPE* qk_weight_ptr,
+                  const DTYPE* output_norm_weight_ptr, const DTYPE* blocks_ptr,
+                  int64_t blocks_stride_m, int64_t blocks_stride_r,
+                  int num_blocks, int row, int n) {
+  constexpr int kLineElems = 128 / static_cast<int>(sizeof(DTYPE));
+  const int lane = static_cast<int>(threadIdx.x);
+  const int wave =
+      __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
+  for (int source = wave; source < 4 + num_blocks;
+       source += static_cast<int>(blockDim.y)) {
+    const DTYPE* from =
+        source == 0   ? (prefix_ptr == nullptr
+                             ? nullptr
+                             : prefix_ptr + int64_t{row} * prefix_stride_m)
+        : source == 1 ? norm_weight_ptr
+        : source == 2 ? qk_weight_ptr
+        : source == 3 ? output_norm_weight_ptr
+                      : blocks_ptr + int64_t{source - 4} * blocks_stride_r +
+                            int64_t{row} * blocks_stride_m;
+    if (from == nullptr) continue;
+    for (int at = lane * kLineElems; at < n; at += kWaveSize * kLineElems)
+      (void)*reinterpret_cast<const volatile uint32_t*>(from + at);
+  }
+}
+
 // LAMPORT, TWO-SHOT, of rows r0 to r1, an exchange (a part a peer) at a time:
 // every rank its part, the parts that came summed and the sum to every rank,
 // the sums into the stage. Exact or INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE,
+          typename AFTER_SEND>
 DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, const LamportBuffers& buffers,
-    uint32_t& last_step, int r0, int r1) {
+    uint32_t& last_step, int r0, int r1, const AFTER_SEND& after_send) {
   constexpr int kElemsPerPart =
       kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   constexpr int kElemsPerExchange =
@@ -514,6 +548,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
     send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
         part);
+    if (offset == r0 * n) after_send();
     primitives::common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD> own;
     recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
         input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
@@ -595,6 +630,13 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
   // on them.
   for (int r0 = row0; r0 < row1; r0 += rows_per_step) {
     const int r1 = min(row1, r0 + rows_per_step);
+    const auto warm_rows = [&] {
+      for (int row = r0; row < r1; ++row)
+        warm(prefix_ptr, prefix_stride_m, norm_weight_ptr, qk_weight_ptr,
+             output_norm_weight_ptr, blocks_ptr, blocks_stride_m,
+             blocks_stride_r, num_blocks, row, n);
+    };
+    if constexpr (kWarm == 1) warm_rows();
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_attn_res_rms_norm_lamport_one_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
@@ -604,7 +646,9 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
       all_reduce_add_attn_res_rms_norm_lamport_two_shot<
           QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
-          buffers, last_step, r0, r1);
+          buffers, last_step, r0, r1, [&] {
+            if constexpr (kWarm == 2) warm_rows();
+          });
     // THE OP, on the step's rows, their sums in the stage.
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
                           kElemsPerBlock, kWaveSize, WORLD, kWaveSize,
