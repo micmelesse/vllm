@@ -544,7 +544,7 @@ AllReduceInstance = (
 # THE ALL-REDUCE WITH RMSNORM: a build class a protocol, as the all-reduce's.
 # A block is one row of threads_per_block threads, a tile threads_per_block by
 # bytes_per_thread of a row; blocks_per_grid is the launch's,
-# bytes_per_shared_memory_tile (a step's bytes, the stage, a static array:
+# rows_per_shared_memory_tile by cols_per_ (a step, the stage, a static array:
 # kernels/primitives/common.cuh) the build's. Each instance takes a residual or
 # not, and a weight of the input's dtype or f32. An exact two-shot's first shot
 # reads its peers' registered inputs where they are when captured (ZERO_COPY),
@@ -559,13 +559,15 @@ class AllReduceAddRmsNormSimplePushBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_simple_push_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePushInstance"]:
@@ -625,7 +627,8 @@ class AllReduceAddRmsNormSimplePushInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
@@ -654,7 +657,8 @@ class AllReduceAddRmsNormSimplePushInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -678,13 +682,15 @@ class AllReduceAddRmsNormSimplePullBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_simple_pull_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormSimplePullInstance"]:
@@ -744,7 +750,8 @@ class AllReduceAddRmsNormSimplePullInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
@@ -773,7 +780,8 @@ class AllReduceAddRmsNormSimplePullInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -799,13 +807,15 @@ class AllReduceAddRmsNormLamportBuild:
     bytes_per_thread: int
     threads_per_block: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormLamportInstance"]:
@@ -864,7 +874,8 @@ class AllReduceAddRmsNormLamportInstance:
             str(b.bytes_per_thread),
             str(b.threads_per_block),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
@@ -891,7 +902,8 @@ class AllReduceAddRmsNormLamportInstance:
             f".bytes_per_thread = {b.bytes_per_thread}, "
             f".threads_per_block = {b.threads_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -917,14 +929,16 @@ class AllReduceAddRmsNormLlBuild:
     threads_per_block: int
     peers_per_group: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_p{self.peers_per_group}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormLlInstance"]:
@@ -985,7 +999,8 @@ class AllReduceAddRmsNormLlInstance:
             str(b.threads_per_block),
             str(b.peers_per_group),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             format_cpp_type(self.weight_dtype),
@@ -1013,7 +1028,8 @@ class AllReduceAddRmsNormLlInstance:
             f".threads_per_block = {b.threads_per_block}, "
             f".peers_per_group = {b.peers_per_group}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -1044,11 +1060,11 @@ AllReduceAddRmsNormInstance = (
 # THE ALL-REDUCE WITH ATTNRES AND RMSNORM: a build class a protocol, as the
 # all-reduce's. A block is one row of threads_per_block threads, a tile
 # threads_per_block by bytes_per_thread of a row; its softmax takes
-# attn_res_blocks_per_register_tile AttnRes blocks a step; blocks_per_grid is the
-# launch's, bytes_per_shared_memory_tile (the stage) the build's. Its weights are the
-# input's dtype. An exact two-shot's first shot reads its peers' registered
-# inputs where they are when captured (ZERO_COPY), so it has a zero-copy
-# twin; the host picks it, the table does not.
+# attn_res_blocks_per_register_tile AttnRes blocks a step; blocks_per_grid is
+# the launch's, rows_per_shared_memory_tile by cols_per_ (the stage) the
+# build's. Its weights are the input's dtype. An exact two-shot's first shot
+# reads its peers' registered inputs where they are when captured (ZERO_COPY),
+# so it has a zero-copy twin; the host picks it, the table does not.
 
 
 # The all-reduce with AttnRes and RMSNorm on simple_push.
@@ -1060,14 +1076,16 @@ class AllReduceAddAttnResRmsNormSimplePushBuild:
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_push_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePushInstance"]:
@@ -1125,7 +1143,8 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
             str(b.threads_per_block),
             str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.tiled_n).lower(),
@@ -1153,7 +1172,8 @@ class AllReduceAddAttnResRmsNormSimplePushInstance:
             ".attn_res_blocks_per_register_tile = "
             f"{b.attn_res_blocks_per_register_tile}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -1175,14 +1195,16 @@ class AllReduceAddAttnResRmsNormSimplePullBuild:
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_simple_pull_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormSimplePullInstance"]:
@@ -1240,7 +1262,8 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
             str(b.threads_per_block),
             str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.tiled_n).lower(),
@@ -1268,7 +1291,8 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
             ".attn_res_blocks_per_register_tile = "
             f"{b.attn_res_blocks_per_register_tile}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -1294,13 +1318,15 @@ class AllReduceAddAttnResRmsNormLamportBuild:
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
@@ -1358,7 +1384,8 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             str(b.threads_per_block),
             str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.tiled_n).lower(),
@@ -1383,7 +1410,8 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             ".attn_res_blocks_per_register_tile = "
             f"{b.attn_res_blocks_per_register_tile}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -1408,14 +1436,16 @@ class AllReduceAddAttnResRmsNormLlBuild:
     peers_per_group: int
     attn_res_blocks_per_register_tile: int
     waves_per_eu: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_ll_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
             f"t{self.threads_per_block}_p{self.peers_per_group}_"
-            f"s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_st{self.bytes_per_shared_memory_tile}.hip"
+            f"s{self.attn_res_blocks_per_register_tile}_w{self.waves_per_eu}_"
+            f"st{self.rows_per_shared_memory_tile}x{self.cols_per_shared_memory_tile}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLlInstance"]:
@@ -1471,7 +1501,8 @@ class AllReduceAddAttnResRmsNormLlInstance:
             str(b.peers_per_group),
             str(b.attn_res_blocks_per_register_tile),
             str(b.waves_per_eu),
-            str(b.bytes_per_shared_memory_tile),
+            str(b.rows_per_shared_memory_tile),
+            str(b.cols_per_shared_memory_tile),
             str(self.world),
             format_cpp_type(self.dtype),
             str(self.tiled_n).lower(),
@@ -1496,7 +1527,8 @@ class AllReduceAddAttnResRmsNormLlInstance:
             ".attn_res_blocks_per_register_tile = "
             f"{b.attn_res_blocks_per_register_tile}, "
             f".waves_per_eu = {b.waves_per_eu}, "
-            f".bytes_per_shared_memory_tile = {b.bytes_per_shared_memory_tile}, "
+            f".rows_per_shared_memory_tile = {b.rows_per_shared_memory_tile}, "
+            f".cols_per_shared_memory_tile = {b.cols_per_shared_memory_tile}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)}, "
@@ -1998,7 +2030,8 @@ def decode_all_reduce_add_rms_norm_simple_push(
 ) -> AllReduceAddRmsNormSimplePushBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
@@ -2028,14 +2061,22 @@ def decode_all_reduce_add_rms_norm_simple_push(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2057,7 +2098,8 @@ def decode_all_reduce_add_rms_norm_simple_push(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2066,7 +2108,8 @@ def decode_all_reduce_add_rms_norm_simple_pull(
 ) -> AllReduceAddRmsNormSimplePullBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu",
         "blocks_per_grid",
     )  # fmt: skip
@@ -2096,14 +2139,22 @@ def decode_all_reduce_add_rms_norm_simple_pull(
             pass
         case value:
             return ConfigFieldRefusedError(at, "threads_per_block", value)
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2125,7 +2176,8 @@ def decode_all_reduce_add_rms_norm_simple_pull(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2135,7 +2187,9 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2173,14 +2227,22 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
             return ConfigFieldRefusedError(
                 at, "attn_res_blocks_per_register_tile", value
             )
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2203,7 +2265,8 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_push(
         threads_per_block,
         attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2213,7 +2276,9 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2251,14 +2316,22 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
             return ConfigFieldRefusedError(
                 at, "attn_res_blocks_per_register_tile", value
             )
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2281,7 +2354,8 @@ def decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         threads_per_block,
         attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2293,7 +2367,8 @@ def decode_all_reduce_add_rms_norm_lamport(
 ) -> AllReduceAddRmsNormLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2327,14 +2402,22 @@ def decode_all_reduce_add_rms_norm_lamport(
     )
     if block_error is not None:
         return block_error
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2348,7 +2431,8 @@ def decode_all_reduce_add_rms_norm_lamport(
         bytes_per_thread,
         threads_per_block,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2358,7 +2442,9 @@ def decode_all_reduce_add_rms_norm_ll(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2393,14 +2479,22 @@ def decode_all_reduce_add_rms_norm_ll(
             pass
         case value:
             return ConfigFieldRefusedError(at, "peers_per_group", value)
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2420,7 +2514,8 @@ def decode_all_reduce_add_rms_norm_ll(
         return error
     return AllReduceAddRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
-        peers_per_group, waves_per_eu, bytes_per_shared_memory_tile,
+        peers_per_group, waves_per_eu,
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile,
     )  # fmt: skip
 
 
@@ -2430,7 +2525,8 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile",
+        "rows_per_shared_memory_tile",
+        "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2474,14 +2570,22 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
             return ConfigFieldRefusedError(
                 at, "attn_res_blocks_per_register_tile", value
             )
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2496,7 +2600,8 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
         threads_per_block,
         attn_res_blocks_per_register_tile,
         waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )
 
 
@@ -2506,7 +2611,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "attn_res_blocks_per_register_tile", "bytes_per_shared_memory_tile",
+        "attn_res_blocks_per_register_tile",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2552,14 +2658,22 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
             return ConfigFieldRefusedError(
                 at, "attn_res_blocks_per_register_tile", value
             )
-    match config["bytes_per_shared_memory_tile"]:
-        case int(bytes_per_shared_memory_tile) if (
-            not isinstance(bytes_per_shared_memory_tile, bool)
-            and bytes_per_shared_memory_tile >= 1
+    match config["rows_per_shared_memory_tile"]:
+        case int(rows_per_shared_memory_tile) if (
+            not isinstance(rows_per_shared_memory_tile, bool)
+            and rows_per_shared_memory_tile >= 1
         ):
             pass
         case value:
-            return ConfigFieldRefusedError(at, "bytes_per_shared_memory_tile", value)
+            return ConfigFieldRefusedError(at, "rows_per_shared_memory_tile", value)
+    match config["cols_per_shared_memory_tile"]:
+        case int(cols_per_shared_memory_tile) if (
+            not isinstance(cols_per_shared_memory_tile, bool)
+            and cols_per_shared_memory_tile >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "cols_per_shared_memory_tile", value)
     match config["waves_per_eu"]:
         case int(waves_per_eu) if (
             not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
@@ -2580,7 +2694,8 @@ def decode_all_reduce_add_attn_res_rms_norm_ll(
     return AllReduceAddAttnResRmsNormLlBuild(
         algorithm, quantization, bytes_per_thread, threads_per_block,
         peers_per_group, attn_res_blocks_per_register_tile, waves_per_eu,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
     )  # fmt: skip
 
 

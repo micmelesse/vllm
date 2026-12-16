@@ -86,12 +86,12 @@ struct RowPart {
 // The part of a row that is `block`'s: a shared memory tile at most, whole
 // units.
 template <typename DTYPE>
-DINLINE RowPart row_part(int elems_per_row, int elems_per_shared_memory_tile,
+DINLINE RowPart row_part(int elems_per_row, int cols_per_shared_memory_tile,
                          int elems_per_unit, int block,
                          const LamportBuffers& buffers) {
   RowPart row{};
-  row.parts = (elems_per_row + elems_per_shared_memory_tile - 1) /
-              elems_per_shared_memory_tile;
+  row.parts = (elems_per_row + cols_per_shared_memory_tile - 1) /
+              cols_per_shared_memory_tile;
   const int part_n =
       ((elems_per_row + row.parts - 1) / row.parts + elems_per_unit - 1) /
       elems_per_unit * elems_per_unit;

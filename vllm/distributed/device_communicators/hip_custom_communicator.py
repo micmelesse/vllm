@@ -115,6 +115,8 @@ _INT4_SCALE_BYTES = 2
 _LL_ROW_BYTES = 2048
 # A wave: the gfx9 wave the builds compile for (builds.py's WAVE_SIZE).
 _WAVE_SIZE = 64
+# The blocks that share a row at most (RowPart::kMaxParts).
+_ROW_PARTS = 4
 _LINE_PAYLOAD_BYTES = 8
 _INT4_GROUP_LINES = 4
 
@@ -246,14 +248,13 @@ class Error(IntEnum):
 #   register tile        one pass, bytes_per_block = bytes_per_thread x
 #                        threads_per_block; of the AttnRes blocks,
 #                        attn_res_blocks_per_register_tile
-#   shared memory tile   bytes_per_shared_memory_tile (the fused ops'): whole
-#                        rows, or a part of one that its blocks share (Lamport)
+#   shared memory tile   rows_per_shared_memory_tile by cols_per_ (the fused
+#                        ops'): whole rows, or a part of one that its blocks
+#                        share (Lamport)
 #   inbox tile           bytes_per_inbox_tile (plain Simple's): whole passes
 # and, derived:
 #   passes_per_inbox_tile = bytes_per_inbox_tile / bytes_per_block
 #   bytes_per_round = bytes_per_inbox_tile x blocks_per_grid
-#   rows_per_shared_memory_tile =
-#       floor(bytes_per_shared_memory_tile / bytes_per_row)
 #   rows_per_band = ceil(rows_per_call / blocks_per_grid)
 #   two-shot: bytes_per_part = bytes_per_inbox_tile / world, a rank's part;
 #       bytes_per_lane_group = bytes_per_block / world, a pass of a part
@@ -293,15 +294,16 @@ class AllReduceSimplePullConfig:
 # INT4. A block is one row of threads_per_block threads, a pass
 # threads_per_block by bytes_per_thread; the grid is blocks_per_grid blocks,
 # each a region of the Simple inbox and a band of whole rows; a step is
-# bytes_per_shared_memory_tile of input, the stage, as many whole rows as it
-# holds, one sync round (all_reduce_add_rms_norm_simple_push).
+# rows_per_shared_memory_tile rows of cols_per_shared_memory_tile, the stage,
+# one sync round (all_reduce_add_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddRmsNormSimplePushConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -315,7 +317,8 @@ class AllReduceAddRmsNormSimplePullConfig:
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -326,8 +329,8 @@ class AllReduceAddRmsNormSimplePullConfig:
 # softmax takes attn_res_blocks_per_register_tile AttnRes blocks a step
 # (add_attn_res_rms_norm.cuh); the grid is blocks_per_grid blocks, each a
 # region of the Simple inbox and a band of whole rows; a step is
-# bytes_per_shared_memory_tile of input, the stage, as many whole rows as it
-# holds, one sync round (all_reduce_add_attn_res_rms_norm_simple_push).
+# rows_per_shared_memory_tile rows of cols_per_shared_memory_tile, the stage,
+# one sync round (all_reduce_add_attn_res_rms_norm_simple_push).
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormSimplePushConfig:
     algorithm: AllReduceAddAttnResRmsNormAlgorithm
@@ -335,7 +338,8 @@ class AllReduceAddAttnResRmsNormSimplePushConfig:
     bytes_per_thread: int
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -350,7 +354,8 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
     bytes_per_thread: int
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -358,15 +363,16 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
 # The all-reduce with RMSNorm on Lamport: one-shot or two-shot, exact or
 # INT4. The knobs are the all-reduce's Lamport's, the grid's blocks a band of
 # whole rows each; the op's threads move bytes_per_thread each too.
-# bytes_per_shared_memory_tile is a step's bytes of input, the stage, as many
-# whole rows as it holds, several of the protocol's exchanges.
+# A step is rows_per_shared_memory_tile rows of cols_per_shared_memory_tile,
+# the stage, several of the protocol's exchanges.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLamportConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
     threads_per_block: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -386,8 +392,8 @@ class AllReduceAddRmsNormLamportConfig:
 # peers_per_group peers', its threads moving a pass of bytes_per_thread
 # each; the grid is blocks_per_grid blocks, a band of whole
 # rows each.
-# bytes_per_shared_memory_tile is a step's bytes of input, the stage, as many
-# whole rows as it holds, several of the protocol's exchanges.
+# A step is rows_per_shared_memory_tile rows of cols_per_shared_memory_tile,
+# the stage, several of the protocol's exchanges.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLLConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
@@ -395,7 +401,8 @@ class AllReduceAddRmsNormLLConfig:
     bytes_per_thread: int
     threads_per_block: int
     peers_per_group: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -412,8 +419,8 @@ class AllReduceAddRmsNormLLConfig:
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: RMSNorm on Lamport's
 # knobs, and its softmax's AttnRes blocks a step.
-# On Lamport alone, a bytes_per_shared_memory_tile shorter than a row shares the
-# row: its blocks, ceil(bytes_per_row / bytes_per_shared_memory_tile) of them
+# On Lamport alone, a cols_per_shared_memory_tile shorter than a row shares the
+# row: its blocks, ceil(cols_per_row / cols_per_shared_memory_tile) of them
 # (at most 4), take a part each, exchange their parts' sums for the softmax and
 # the norm, and one exchange is saved where attn_res_blocks_per_register_tile is
 # past num_blocks.
@@ -424,7 +431,8 @@ class AllReduceAddAttnResRmsNormLamportConfig:
     bytes_per_thread: int
     threads_per_block: int
     attn_res_blocks_per_register_tile: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -448,7 +456,8 @@ class AllReduceAddAttnResRmsNormLLConfig:
     threads_per_block: int
     peers_per_group: int
     attn_res_blocks_per_register_tile: int
-    bytes_per_shared_memory_tile: int
+    rows_per_shared_memory_tile: int
+    cols_per_shared_memory_tile: int
     waves_per_eu: int
     blocks_per_grid: int
 
@@ -537,6 +546,27 @@ AllReduceAddAttnResRmsNormConfig = (
 Config = AllReduceConfig | AllReduceAddRmsNormConfig | AllReduceAddAttnResRmsNormConfig
 
 
+def _holds_row(config: Config, cols: int) -> bool:
+    """Its shared memory tile holds a row of `cols`, or its blocks share one
+    (AttnRes on Lamport, at most _ROW_PARTS of them). A plain all-reduce has no
+    such tile."""
+    match config:
+        case AllReduceAddAttnResRmsNormLamportConfig():
+            return cols <= _ROW_PARTS * config.cols_per_shared_memory_tile
+        case (
+            AllReduceAddRmsNormSimplePushConfig()
+            | AllReduceAddRmsNormSimplePullConfig()
+            | AllReduceAddRmsNormLamportConfig()
+            | AllReduceAddRmsNormLLConfig()
+            | AllReduceAddAttnResRmsNormSimplePushConfig()
+            | AllReduceAddAttnResRmsNormSimplePullConfig()
+            | AllReduceAddAttnResRmsNormLLConfig()
+        ):
+            return cols <= config.cols_per_shared_memory_tile
+        case _:
+            return True
+
+
 @dataclass(frozen=True)
 class TunedInput:
     op: Op
@@ -552,7 +582,7 @@ class TunedInput:
 class TunedTable:
     picks: dict[TunedInput, Config]
     configs: tuple[Config, ...]
-    answers: dict[tuple, tuple[TunedInput, Config]] = field(
+    answers: dict[tuple, tuple[TunedInput, Config] | None] = field(
         default_factory=dict, compare=False, repr=False
     )
 
@@ -564,8 +594,9 @@ class TunedTable:
         world: int,
         rows: int,
         cols: int,
-    ) -> tuple[TunedInput, Config]:
-        """The config tuned for the input nearest to this call."""
+    ) -> tuple[TunedInput, Config] | None:
+        """The config tuned for the input nearest to this call, of those that
+        hold its rows. None: none does."""
         question = (op, residual, quantization, world, rows, cols)
         if question in self.answers:
             return self.answers[question]
@@ -576,7 +607,11 @@ class TunedTable:
             and i.residual == residual
             and i.mode == _MODES[quantization]
             and i.world == world
+            and _holds_row(c, cols)
         ]
+        if not tuned:
+            self.answers[question] = None
+            return None
         width = min((i.hidden for i, _ in tuned), key=lambda h: abs(h - cols))
         answer = min(
             ((i, c) for i, c in tuned if i.hidden == width),
@@ -633,6 +668,7 @@ class TunedTable:
                 and c.algorithm == algorithm
                 and c.quantization == moving
                 and runs
+                and _holds_row(c, cols)
                 and strip_launch(replace(c, quantization=quantization)) in builds
             )
 
@@ -713,6 +749,7 @@ class TunedTable:
                 and c.algorithm == algorithm
                 and c.quantization == moving
                 and runs
+                and _holds_row(c, cols)
                 and strip_launch(replace(c, quantization=quantization)) in builds
             )
 
@@ -801,6 +838,7 @@ class TunedTable:
                 and c.algorithm == algorithm
                 and c.quantization == moving
                 and runs
+                and _holds_row(c, cols)
                 and strip_launch(replace(c, quantization=quantization)) in builds
             )
 
@@ -1318,7 +1356,8 @@ def _decode_all_reduce_add_rms_norm_simple_push(
     number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
@@ -1340,7 +1379,8 @@ def _decode_all_reduce_add_rms_norm_simple_push(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
@@ -1349,7 +1389,8 @@ def _decode_all_reduce_add_rms_norm_simple_push(
     (
         bytes_per_thread,
         threads_per_block,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1358,7 +1399,8 @@ def _decode_all_reduce_add_rms_norm_simple_push(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1372,7 +1414,8 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
     number from 1; or what is wrong with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu",
         "blocks_per_grid",
     ]  # fmt: skip
@@ -1394,7 +1437,8 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"], c["blocks_per_grid"],
     ]  # fmt: skip
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
@@ -1403,7 +1447,8 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
     (
         bytes_per_thread,
         threads_per_block,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1412,7 +1457,8 @@ def _decode_all_reduce_add_rms_norm_simple_pull(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1427,7 +1473,9 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1447,7 +1495,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["attn_res_blocks_per_register_tile"], c["bytes_per_shared_memory_tile"],
+        c["attn_res_blocks_per_register_tile"], c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
@@ -1456,7 +1505,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
         return f"simple_push's knobs are whole numbers from 1, not {knobs}"
     (
         bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks,
+
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu, blocks,
     ) = ints  # fmt: skip
     return AllReduceAddAttnResRmsNormSimplePushConfig(
         algorithm=algorithm,
@@ -1464,7 +1514,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_push(
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         attn_res_blocks_per_register_tile=attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1479,7 +1530,9 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1499,7 +1552,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
             return f"no quantization {other}"
     knobs = [
         c["bytes_per_thread"], c["threads_per_block"],
-        c["attn_res_blocks_per_register_tile"], c["bytes_per_shared_memory_tile"],
+        c["attn_res_blocks_per_register_tile"], c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]  # fmt: skip
@@ -1508,7 +1562,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         return f"simple_pull's knobs are whole numbers from 1, not {knobs}"
     (
         bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks,
+
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu, blocks,
     ) = ints  # fmt: skip
     return AllReduceAddAttnResRmsNormSimplePullConfig(
         algorithm=algorithm,
@@ -1516,7 +1571,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         attn_res_blocks_per_register_tile=attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1531,7 +1587,8 @@ def _decode_all_reduce_add_rms_norm_lamport(
     with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "threads_per_block", "bytes_per_shared_memory_tile",
+        "bytes_per_thread", "threads_per_block",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1553,7 +1610,8 @@ def _decode_all_reduce_add_rms_norm_lamport(
     knobs = [
         c["bytes_per_thread"],
         c["threads_per_block"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
@@ -1563,7 +1621,8 @@ def _decode_all_reduce_add_rms_norm_lamport(
     (
         bytes_per_thread,
         threads_per_block,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1572,7 +1631,8 @@ def _decode_all_reduce_add_rms_norm_lamport(
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1593,7 +1653,9 @@ def _decode_all_reduce_add_rms_norm_ll(
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "bytes_per_shared_memory_tile", "waves_per_eu", "blocks_per_grid",
+
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
+        "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1615,7 +1677,8 @@ def _decode_all_reduce_add_rms_norm_ll(
         c["bytes_per_thread"],
         c["threads_per_block"],
         c["peers_per_group"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
@@ -1626,7 +1689,8 @@ def _decode_all_reduce_add_rms_norm_ll(
         bytes_per_thread,
         threads_per_block,
         peers_per_group,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1638,7 +1702,8 @@ def _decode_all_reduce_add_rms_norm_ll(
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         peers_per_group=peers_per_group,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1654,7 +1719,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_register_tile",
-        "bytes_per_shared_memory_tile",
+        "rows_per_shared_memory_tile",
+        "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1679,7 +1745,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
         c["bytes_per_thread"],
         c["threads_per_block"],
         c["attn_res_blocks_per_register_tile"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
@@ -1690,7 +1757,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
         bytes_per_thread,
         threads_per_block,
         attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1700,7 +1768,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
         bytes_per_thread=bytes_per_thread,
         threads_per_block=threads_per_block,
         attn_res_blocks_per_register_tile=attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1721,7 +1790,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
         "bytes_per_thread", "threads_per_block", "peers_per_group",
-        "attn_res_blocks_per_register_tile", "bytes_per_shared_memory_tile",
+        "attn_res_blocks_per_register_tile",
+        "rows_per_shared_memory_tile", "cols_per_shared_memory_tile",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1745,7 +1815,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         c["threads_per_block"],
         c["peers_per_group"],
         c["attn_res_blocks_per_register_tile"],
-        c["bytes_per_shared_memory_tile"],
+        c["rows_per_shared_memory_tile"],
+        c["cols_per_shared_memory_tile"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
     ]
@@ -1757,7 +1828,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         threads_per_block,
         peers_per_group,
         attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile,
         waves_per_eu,
         blocks,
     ) = ints
@@ -1770,7 +1842,8 @@ def _decode_all_reduce_add_attn_res_rms_norm_ll(
         threads_per_block=threads_per_block,
         peers_per_group=peers_per_group,
         attn_res_blocks_per_register_tile=attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile=bytes_per_shared_memory_tile,
+        rows_per_shared_memory_tile=rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile=cols_per_shared_memory_tile,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
@@ -1836,7 +1909,9 @@ def simple_regions(table: TunedTable, world: int) -> tuple[int, int]:
                     if isinstance(
                         c, AllReduceSimplePushConfig | AllReduceSimplePullConfig
                     )
-                    else c.bytes_per_shared_memory_tile
+                    else c.rows_per_shared_memory_tile
+                    * c.cols_per_shared_memory_tile
+                    * elem_bytes
                 )
                 two_shot = c.algorithm == "two_shot"
                 parts = world if two_shot else 1
@@ -2167,7 +2242,7 @@ class HipCustomCommunicator:
 
         if config is None:
             rows, cols = input.shape
-            _, picked = self.state.tuned_table.nearest(
+            nearest = self.state.tuned_table.nearest(
                 "all_reduce",
                 None,
                 self.arguments.quantization,
@@ -2175,6 +2250,11 @@ class HipCustomCommunicator:
                 rows,
                 cols,
             )
+            if nearest is None:
+                raise RuntimeError(
+                    f"{Error.row_past_step.name}: no config holds {input.shape}"
+                )
+            _, picked = nearest
             assert isinstance(picked, AllReduceConfig), picked
             config = picked
         if self.arguments.quantization == "exact" and config.quantization != "exact":
@@ -2284,6 +2364,14 @@ class HipCustomCommunicator:
             and input.shape[1] * input.element_size() % _PACK_BYTES == 0
             and input.shape[0] <= self.arguments.max_rows
             and input.shape[1] <= self.arguments.max_cols
+            and self.state.tuned_table.nearest(
+                "all_reduce_add_rms_norm",
+                residual is not None,
+                self.arguments.quantization,
+                self.arguments.world,
+                *input.shape,
+            )
+            is not None
         )
 
     @final
@@ -2319,7 +2407,7 @@ class HipCustomCommunicator:
 
         if config is None:
             rows, cols = input.shape
-            _, picked = self.state.tuned_table.nearest(
+            nearest = self.state.tuned_table.nearest(
                 "all_reduce_add_rms_norm",
                 add,
                 self.arguments.quantization,
@@ -2327,6 +2415,11 @@ class HipCustomCommunicator:
                 rows,
                 cols,
             )
+            if nearest is None:
+                raise RuntimeError(
+                    f"{Error.row_past_step.name}: no config holds {input.shape}"
+                )
+            _, picked = nearest
             assert isinstance(picked, AllReduceAddRmsNormConfig), picked
             config = picked
         if self.arguments.quantization == "exact" and config.quantization != "exact":
@@ -2352,7 +2445,8 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2369,7 +2463,8 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2386,7 +2481,8 @@ class HipCustomCommunicator:
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2404,7 +2500,8 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     peers_per_group=config.peers_per_group,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2481,6 +2578,14 @@ class HipCustomCommunicator:
                 )
             )
             and not overlaps
+            and self.state.tuned_table.nearest(
+                "all_reduce_add_attn_res_rms_norm",
+                None,
+                self.arguments.quantization,
+                self.arguments.world,
+                *input.shape,
+            )
+            is not None
         )
 
     @final
@@ -2520,7 +2625,7 @@ class HipCustomCommunicator:
 
         if config is None:
             rows, cols = input.shape
-            _, picked = self.state.tuned_table.nearest(
+            nearest = self.state.tuned_table.nearest(
                 "all_reduce_add_attn_res_rms_norm",
                 None,
                 self.arguments.quantization,
@@ -2528,6 +2633,11 @@ class HipCustomCommunicator:
                 rows,
                 cols,
             )
+            if nearest is None:
+                raise RuntimeError(
+                    f"{Error.row_past_step.name}: no config holds {input.shape}"
+                )
+            _, picked = nearest
             assert isinstance(picked, AllReduceAddAttnResRmsNormConfig), picked
             config = picked
         if self.arguments.quantization == "exact" and config.quantization != "exact":
@@ -2563,7 +2673,8 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_register_tile=config.attn_res_blocks_per_register_tile,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2587,7 +2698,8 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_register_tile=config.attn_res_blocks_per_register_tile,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2611,7 +2723,8 @@ class HipCustomCommunicator:
                     bytes_per_thread=config.bytes_per_thread,
                     threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_register_tile=config.attn_res_blocks_per_register_tile,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2636,7 +2749,8 @@ class HipCustomCommunicator:
                     threads_per_block=config.threads_per_block,
                     peers_per_group=config.peers_per_group,
                     attn_res_blocks_per_register_tile=config.attn_res_blocks_per_register_tile,
-                    bytes_per_shared_memory_tile=config.bytes_per_shared_memory_tile,
+                    rows_per_shared_memory_tile=config.rows_per_shared_memory_tile,
+                    cols_per_shared_memory_tile=config.cols_per_shared_memory_tile,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2718,10 +2832,11 @@ class HipCustomCommunicator:
         self, op: Op, rows: int, cols: int, residual: bool | None = None
     ) -> Config:
         assert self.state is not None, "an open communicator has its state"
-        _, config = self.state.tuned_table.nearest(
+        nearest = self.state.tuned_table.nearest(
             op, residual, self.arguments.quantization, self.arguments.world, rows, cols
         )
-        return config
+        assert nearest is not None, f"{op}: no config holds {cols} columns"
+        return nearest[1]
 
     @final
     def all_reduce_kernel_config(

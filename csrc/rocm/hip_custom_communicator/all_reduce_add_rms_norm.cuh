@@ -22,7 +22,8 @@ using namespace constants;
 // The op on simple_push: its algorithm, quantization and knobs. A block is one
 // row of threads_per_block threads, a tile threads_per_block by
 // bytes_per_thread of a row; the grid is blocks_per_grid blocks, each a region
-// of the Simple inbox; a step is bytes_per_shared_memory_tile bytes of input
+// of the Simple inbox; a step is rows_per_shared_memory_tile rows of
+// cols_per_shared_memory_tile columns of input
 // (REGIONS: the inbox holds one a bank).
 ErrorCode all_reduce_add_rms_norm_simple_push(
     int64_t state, torch::Tensor& input,
@@ -30,8 +31,9 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
     torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
     double eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t bytes_per_shared_memory_tile,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t rows_per_shared_memory_tile,
+    int64_t cols_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
@@ -56,8 +58,8 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
               residual_output->scalar_type() != input.scalar_type()))
     return common::error_code(Error::dtype_mismatch);
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, bytes_per_shared_memory_tile,
-        waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -217,7 +219,8 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
         i.residual == add && i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.weight_dtype == weight_dtype &&
         i.tiled_n == tiled_n && i.tail == tail && i.zero_copy == zero_copy)
@@ -240,13 +243,13 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_shared_memory_tile / e),
+          0,
+          static_cast<int>(rows_per_shared_memory_tile *
+                           cols_per_shared_memory_tile),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot
@@ -312,7 +315,8 @@ ErrorCode all_reduce_add_rms_norm_simple_push(
 // The op on simple_pull: its algorithm, quantization and knobs. A block is one
 // row of threads_per_block threads, a tile threads_per_block by
 // bytes_per_thread of a row; the grid is blocks_per_grid blocks, each a region
-// of the Simple inbox; a step is bytes_per_shared_memory_tile bytes of input
+// of the Simple inbox; a step is rows_per_shared_memory_tile rows of
+// cols_per_shared_memory_tile columns of input
 // (REGIONS: the inbox holds one a bank).
 ErrorCode all_reduce_add_rms_norm_simple_pull(
     int64_t state, torch::Tensor& input,
@@ -320,8 +324,9 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
     torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
     double eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t bytes_per_shared_memory_tile,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t rows_per_shared_memory_tile,
+    int64_t cols_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
@@ -346,8 +351,8 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
               residual_output->scalar_type() != input.scalar_type()))
     return common::error_code(Error::dtype_mismatch);
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, bytes_per_shared_memory_tile,
-        waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -507,7 +512,8 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
         i.residual == add && i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.weight_dtype == weight_dtype &&
         i.tiled_n == tiled_n && i.tail == tail && i.zero_copy == zero_copy)
@@ -530,13 +536,13 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_shared_memory_tile / e),
+          0,
+          static_cast<int>(rows_per_shared_memory_tile *
+                           cols_per_shared_memory_tile),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm == kernels::all_reduce_add_rms_norm::Algorithm::two_shot
@@ -609,8 +615,9 @@ ErrorCode all_reduce_add_rms_norm_lamport(
     torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
     double eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t threads_per_block, int64_t bytes_per_shared_memory_tile,
-    int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t rows_per_shared_memory_tile,
+    int64_t cols_per_shared_memory_tile, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
@@ -635,8 +642,8 @@ ErrorCode all_reduce_add_rms_norm_lamport(
               residual_output->scalar_type() != input.scalar_type()))
     return common::error_code(Error::dtype_mismatch);
   for (const int64_t v :
-       {bytes_per_thread, threads_per_block, bytes_per_shared_memory_tile,
-        waves_per_eu, blocks_per_grid})
+       {bytes_per_thread, threads_per_block, rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -771,7 +778,8 @@ ErrorCode all_reduce_add_rms_norm_lamport(
         i.residual == add && i.bytes_per_thread == bytes_per_thread &&
         i.threads_per_block == threads_per_block &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.weight_dtype == weight_dtype &&
         i.tiled_n == tiled_n)
@@ -780,9 +788,7 @@ ErrorCode all_reduce_add_rms_norm_lamport(
 
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int shared_memory_bytes = 0;
 
@@ -852,8 +858,8 @@ ErrorCode all_reduce_add_rms_norm_ll(
     double eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t peers_per_group,
-    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t rows_per_shared_memory_tile, int64_t cols_per_shared_memory_tile,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
@@ -879,7 +885,8 @@ ErrorCode all_reduce_add_rms_norm_ll(
     return common::error_code(Error::dtype_mismatch);
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, peers_per_group,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu,
+        blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -1023,7 +1030,8 @@ ErrorCode all_reduce_add_rms_norm_ll(
         i.threads_per_block == threads_per_block &&
         i.peers_per_group == peers_per_group &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.weight_dtype == weight_dtype &&
         i.tiled_n == tiled_n)
@@ -1032,9 +1040,7 @@ ErrorCode all_reduce_add_rms_norm_ll(
 
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int shared_memory_bytes = 0;
 

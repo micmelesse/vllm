@@ -385,7 +385,7 @@ def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
                 builds.setdefault(replace(c, blocks_per_grid=1), c)
         configs = list(builds.values())
         for c in builds.values():
-            if c.bytes_per_shared_memory_tile < HIDDEN * 2:
+            if c.cols_per_shared_memory_tile < HIDDEN:
                 configs += [replace(c, blocks_per_grid=g) for g in (4, 5)]
         assert configs, "no fused Lamport build at this world"
 
@@ -420,11 +420,15 @@ def test_fused_lamport_builds_correctness(monkeypatch, tp_size):
             prefix, blocks = draw(0, rows, HIDDEN), draw(4, rows, 10, HIDDEN)
             for config in configs:
                 if isinstance(config, AllReduceAddRmsNormLamportConfig):
+                    # A tile narrower than the row is another hidden size's.
+                    cols = min(HIDDEN, config.cols_per_shared_memory_tile)
                     got = comm.all_reduce_add_rms_norm(
-                        x, out_weight, EPS, config=config
+                        x[:, :cols].contiguous(), out_weight[:cols], EPS, config=config
                     )
-                    want = rms_norm(summed, out_weight, EPS)
-                    check(got, want, config, (rows,))
+                    want = rms_norm(
+                        summed[:, :cols].contiguous(), out_weight[:cols], EPS
+                    )
+                    check(got, want, config, (rows, cols))
                     continue
                 for num_blocks in (0, 1, 2, 3, 4, 5, 8):
                     for with_prefix in (True, False):

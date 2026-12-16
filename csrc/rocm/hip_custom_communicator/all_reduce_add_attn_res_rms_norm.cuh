@@ -24,7 +24,8 @@ using namespace constants;
 // bytes_per_thread of a row; the softmax takes
 // attn_res_blocks_per_register_tile AttnRes blocks a step; the grid is
 // blocks_per_grid blocks, each a region of the Simple inbox; a step is
-// bytes_per_shared_memory_tile bytes of input (REGIONS: the inbox holds one a
+// rows_per_shared_memory_tile rows of
+// cols_per_shared_memory_tile columns of input (REGIONS: the inbox holds one a
 // bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     int64_t state, torch::Tensor& input,
@@ -36,8 +37,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
-    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t rows_per_shared_memory_tile, int64_t cols_per_shared_memory_tile,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -123,7 +124,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu,
+        blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -277,7 +279,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
         i.attn_res_blocks_per_register_tile ==
             attn_res_blocks_per_register_tile &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.tiled_n == tiled_n && i.tail == tail &&
         i.zero_copy == zero_copy)
@@ -299,13 +302,13 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_shared_memory_tile / e),
+          0,
+          static_cast<int>(rows_per_shared_memory_tile *
+                           cols_per_shared_memory_tile),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm ==
@@ -382,7 +385,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_push(
 // bytes_per_thread of a row; the softmax takes
 // attn_res_blocks_per_register_tile AttnRes blocks a step; the grid is
 // blocks_per_grid blocks, each a region of the Simple inbox; a step is
-// bytes_per_shared_memory_tile bytes of input (REGIONS: the inbox holds one a
+// rows_per_shared_memory_tile rows of
+// cols_per_shared_memory_tile columns of input (REGIONS: the inbox holds one a
 // bank).
 ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     int64_t state, torch::Tensor& input,
@@ -394,8 +398,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
-    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t rows_per_shared_memory_tile, int64_t cols_per_shared_memory_tile,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -481,7 +485,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu,
+        blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -635,7 +640,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
         i.attn_res_blocks_per_register_tile ==
             attn_res_blocks_per_register_tile &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.tiled_n == tiled_n && i.tail == tail &&
         i.zero_copy == zero_copy)
@@ -657,13 +663,13 @@ ErrorCode all_reduce_add_attn_res_rms_norm_simple_pull(
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it. The inbox's rows are a whole
   // step's parts' passes (PART), its bytes what they take a peer.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   const int64_t passes_per_part =
       kernels::primitives::common::part(
-          0, static_cast<int>(bytes_per_shared_memory_tile / e),
+          0,
+          static_cast<int>(rows_per_shared_memory_tile *
+                           cols_per_shared_memory_tile),
           static_cast<int>(quantization == Quantization::int4 ? kInt4Group
                                                               : kPackBytes / e),
           algorithm ==
@@ -749,8 +755,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     double eps, double output_eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t attn_res_blocks_per_register_tile,
-    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t rows_per_shared_memory_tile, int64_t cols_per_shared_memory_tile,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -836,7 +842,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-        bytes_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
+        rows_per_shared_memory_tile, cols_per_shared_memory_tile, waves_per_eu,
+        blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -956,19 +963,21 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
   // TILED_N: a row past the op's register tile (kernels/primitives/common.cuh).
   // A row past the shared memory tile is several blocks', a part each (the
   // primitive's A ROW'S PARTS); a part is in the block's registers.
-  if (bytes_per_shared_memory_tile < pack ||
-      bytes_per_shared_memory_tile % pack != 0)
+  if (rows_per_shared_memory_tile < 1 || cols_per_shared_memory_tile < 1 ||
+      cols_per_shared_memory_tile * e % pack != 0)
     return common::error_code(Error::row_past_step);
-  const bool shared_row = bytes_per_shared_memory_tile < n * e;
+  const bool shared_row = n > cols_per_shared_memory_tile;
   if (shared_row) {
     const int64_t unit =
         quantization == Quantization::int4
             ? kernels::primitives::constants::kUnitN<c10::Half, true>
             : kernels::primitives::constants::kUnitN<c10::Half, false>;
-    const int64_t step_n = bytes_per_shared_memory_tile / e;
+    const int64_t step_n = cols_per_shared_memory_tile;
     const int64_t parts = (n + step_n - 1) / step_n;
     const int64_t part_n = ((n + parts - 1) / parts + unit - 1) / unit * unit;
-    if (parts >
+    // A step of a part is one row of it.
+    if (rows_per_shared_memory_tile != 1 ||
+        parts >
             kernels::primitives::add_attn_res_rms_norm::RowPart::kMaxParts ||
         part_n > step_n || part_n * (parts - 1) >= n || grid_x < parts ||
         part_n > kernels::primitives::common::elems_per_register_tile(
@@ -998,7 +1007,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_lamport(
         i.attn_res_blocks_per_register_tile ==
             attn_res_blocks_per_register_tile &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.tiled_n == tiled_n && i.tiled_k == tiled_k)
       kernel = i.kernel;
@@ -1085,8 +1095,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     const std::string& quantization_name, int64_t bytes_per_thread,
     int64_t threads_per_block, int64_t peers_per_group,
     int64_t attn_res_blocks_per_register_tile,
-    int64_t bytes_per_shared_memory_tile, int64_t waves_per_eu,
-    int64_t blocks_per_grid) {
+    int64_t rows_per_shared_memory_tile, int64_t cols_per_shared_memory_tile,
+    int64_t waves_per_eu, int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
 
   if (!input.is_cuda() || !norm_weight.is_cuda() || !qk_weight.is_cuda() ||
@@ -1172,8 +1182,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
     }
   for (const int64_t v :
        {bytes_per_thread, threads_per_block, peers_per_group,
-        attn_res_blocks_per_register_tile, bytes_per_shared_memory_tile,
-        waves_per_eu, blocks_per_grid})
+        attn_res_blocks_per_register_tile, rows_per_shared_memory_tile,
+        cols_per_shared_memory_tile, waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -1313,7 +1323,8 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
         i.attn_res_blocks_per_register_tile ==
             attn_res_blocks_per_register_tile &&
         i.waves_per_eu == waves_per_eu &&
-        i.bytes_per_shared_memory_tile == bytes_per_shared_memory_tile &&
+        i.rows_per_shared_memory_tile == rows_per_shared_memory_tile &&
+        i.cols_per_shared_memory_tile == cols_per_shared_memory_tile &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.tiled_n == tiled_n)
       kernel = i.kernel;
@@ -1321,9 +1332,7 @@ ErrorCode all_reduce_add_attn_res_rms_norm_ll(
 
   // THE STAGE (kernels/primitives/common.cuh): one step, the kernel's
   // static shared memory; a row fits it.
-  if (kernels::primitives::common::rows_per_shared_memory_tile(
-          static_cast<int>(bytes_per_shared_memory_tile),
-          static_cast<int>(n * e)) < 1)
+  if (n > cols_per_shared_memory_tile)
     return common::error_code(Error::row_past_step);
   // The launch's dynamic shared memory: a wide row's logits.
   const int shared_memory_bytes = logits_bytes;

@@ -90,7 +90,7 @@ struct AllReduceAddAttnResRmsNormSimplePushInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-      waves_per_eu, bytes_per_shared_memory_tile;
+      waves_per_eu, rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
   bool tiled_n, tail, zero_copy;
@@ -104,7 +104,7 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-      waves_per_eu, bytes_per_shared_memory_tile;
+      waves_per_eu, rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
   bool tiled_n, tail, zero_copy;
@@ -116,7 +116,7 @@ struct AllReduceAddAttnResRmsNormLamportInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, attn_res_blocks_per_register_tile,
-      waves_per_eu, bytes_per_shared_memory_tile;
+      waves_per_eu, rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
   bool tiled_n, tiled_k;
@@ -130,7 +130,7 @@ struct AllReduceAddAttnResRmsNormLlInstance {
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group,
       attn_res_blocks_per_register_tile, waves_per_eu,
-      bytes_per_shared_memory_tile;
+      rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype;
   bool tiled_n;
@@ -146,7 +146,7 @@ struct AllReduceAddRmsNormSimplePushInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, waves_per_eu,
-      bytes_per_shared_memory_tile;
+      rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool tiled_n, tail, residual, zero_copy;
@@ -159,7 +159,7 @@ struct AllReduceAddRmsNormSimplePullInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, waves_per_eu,
-      bytes_per_shared_memory_tile;
+      rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool tiled_n, tail, residual, zero_copy;
@@ -171,7 +171,7 @@ struct AllReduceAddRmsNormLamportInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, waves_per_eu,
-      bytes_per_shared_memory_tile;
+      rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool tiled_n, residual;
@@ -184,7 +184,7 @@ struct AllReduceAddRmsNormLlInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
   int bytes_per_thread, threads_per_block, peers_per_group, waves_per_eu,
-      bytes_per_shared_memory_tile;
+      rows_per_shared_memory_tile, cols_per_shared_memory_tile;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool tiled_n, residual;

@@ -190,14 +190,13 @@ __host__ __device__ constexpr int64_t int4_payload_bytes(int64_t m, int64_t n) {
 //   register tile        one pass, bytes_per_block = bytes_per_thread x
 //                        threads_per_block; of the AttnRes blocks,
 //                        attn_res_blocks_per_register_tile
-//   shared memory tile   bytes_per_shared_memory_tile (the fused ops'): whole
-//                        rows, or a part of one that its blocks share (Lamport)
+//   shared memory tile   rows_per_shared_memory_tile by cols_per_ (the fused
+//                        ops'): whole rows, or a part of one that its blocks
+//                        share (Lamport)
 //   inbox tile           bytes_per_inbox_tile (plain Simple's): whole passes
 // and, derived:
 //   passes_per_inbox_tile = bytes_per_inbox_tile / bytes_per_block
 //   bytes_per_round = bytes_per_inbox_tile x blocks_per_grid
-//   rows_per_shared_memory_tile =
-//       floor(bytes_per_shared_memory_tile / bytes_per_row)
 //   rows_per_band = ceil(rows_per_call / blocks_per_grid)
 //   two-shot: bytes_per_part = bytes_per_inbox_tile / world, a rank's part;
 //       bytes_per_lane_group = bytes_per_block / world, a pass of a part
@@ -312,17 +311,12 @@ __host__ __device__ constexpr int elems_per_register_tile(int elems_per_block,
 // THE STAGE: a fused op's sums on chip, one step. A fused leaf's last
 // primitive (recv, the two-shot's; recv_reduce, the one-shot's) stores a
 // step's sums into the block's stage, and the op reads its rows there. The
-// stage is a static array of bytes_per_shared_memory_tile (a template argument
-// of the kernel), every protocol's; a step is as many whole rows of the block's
-// band as it holds (rows_per_shared_memory_tile; the host refuses a row longer
-// than a step: row_past_step). Simple: a step is one sync round, its parts the
-// rows' (PART), the inbox's rows a whole step's passes. LL and Lamport: a
-// step is as many of their exchanges as cover its rows (their inboxes hold
-// one, the flag in the data).
-__host__ __device__ constexpr int rows_per_shared_memory_tile(
-    int bytes_per_shared_memory_tile, int bytes_per_row) {
-  return bytes_per_shared_memory_tile / bytes_per_row;
-}
+// stage is a static array of rows_per_shared_memory_tile by cols_per_ (template
+// arguments of the kernel), every protocol's; a step is that many rows of the
+// block's band (the host refuses a row longer than it: row_past_step). Simple:
+// a step is one sync round, its parts the rows' (PART), the inbox's rows a
+// whole step's passes. LL and Lamport: a step is as many of their exchanges as
+// cover its rows (their inboxes hold one, the flag in the data).
 
 // AN EXCHANGE, in elements: what LL's or Lamport's round moves. LL: a
 // group's pass, whole packs (INT4: whole groups); Lamport: a wave's part

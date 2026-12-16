@@ -186,7 +186,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block,"
-      " int bytes_per_shared_memory_tile, int waves_per_eu, int "
+      " int rows_per_shared_memory_tile, "
+      "int cols_per_shared_memory_tile, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_push",
                 torch::kCUDA,
@@ -197,7 +198,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int "
-      "bytes_per_shared_memory_tile,"
+      "rows_per_shared_memory_tile, int "
+      "cols_per_shared_memory_tile,"
       " int waves_per_eu, int blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_simple_pull",
                 torch::kCUDA,
@@ -211,7 +213,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
       " float output_eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int"
-      " attn_res_blocks_per_register_tile, int bytes_per_shared_memory_tile, "
+      " attn_res_blocks_per_register_tile, int rows_per_shared_memory_tile, "
+      "int cols_per_shared_memory_tile, "
       "int waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl(
@@ -227,7 +230,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor! output, Tensor!? block_output, int num_blocks, float eps,"
       " float output_eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int"
-      " attn_res_blocks_per_register_tile, int bytes_per_shared_memory_tile, "
+      " attn_res_blocks_per_register_tile, int rows_per_shared_memory_tile, "
+      "int cols_per_shared_memory_tile, "
       "int waves_per_eu,"
       " int blocks_per_grid) -> int?");
   rocm_ops.impl(
@@ -240,7 +244,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int "
-      "bytes_per_shared_memory_tile, int "
+      "rows_per_shared_memory_tile, int "
+      "cols_per_shared_memory_tile, int "
       "waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_lamport",
@@ -252,7 +257,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " Tensor input, Tensor? residual, Tensor weight, Tensor! output,"
       " Tensor!? residual_output, float eps, str algorithm, str quantization,"
       " int bytes_per_thread, int threads_per_block, int peers_per_group,"
-      " int bytes_per_shared_memory_tile, int waves_per_eu, int "
+      " int rows_per_shared_memory_tile, "
+      "int cols_per_shared_memory_tile, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl("hip_custom_communicator_all_reduce_add_rms_norm_ll",
                 torch::kCUDA,
@@ -266,7 +272,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " int num_blocks, float eps, float output_eps, str algorithm,"
       " str quantization, int bytes_per_thread, int threads_per_block, int "
       "attn_res_blocks_per_register_tile,"
-      " int bytes_per_shared_memory_tile, int waves_per_eu, int "
+      " int rows_per_shared_memory_tile, "
+      "int cols_per_shared_memory_tile, int waves_per_eu, int "
       "blocks_per_grid) -> int?");
   rocm_ops.impl(
       "hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport",
@@ -281,7 +288,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       " int num_blocks, float eps, float output_eps, str algorithm,"
       " str quantization, int bytes_per_thread, int threads_per_block,"
       " int peers_per_group, int attn_res_blocks_per_register_tile, int "
-      "bytes_per_shared_memory_tile, "
+      "rows_per_shared_memory_tile, int "
+      "cols_per_shared_memory_tile, "
       "int "
       "waves_per_eu,"
       " int blocks_per_grid) -> int?");
