@@ -1350,13 +1350,14 @@ DINLINE void add_attn_res_rms_norm(
 
 // A shared row of 1 to this many earlier blocks is FEW_BLOCKS: a kernel of its
 // own, which the host picks. In one kernel, each way costs the other registers.
-inline constexpr int kFewBlocks = 5;
+inline constexpr int kFewBlocks = 8;
 
 // The op on this block's part of a shared row with BLOCKS earlier blocks, few:
-// the row's one message holds each source's sum of squares and its product with
-// the weight, and the product of every two sources. The output is the sources'
-// weighted sum, so its sum of squares is theirs, weighted, and needs no second
-// message. Of more blocks the products cost more than that message.
+// all in registers, one softmax step. The row's message holds each source's sum
+// of squares and its product with the weight. With kProducts it also holds the
+// product of every two sources: the output is their weighted sum, so its sum of
+// squares is theirs, weighted, and needs no second message. Of more blocks the
+// products cost more than that message.
 template <int BLOCKS, int THREADS, int WAVE_SIZE, typename DTYPE, int K, int P>
 DINLINE void shared_row_of_few_blocks(
     const DTYPE (&sum)[K][P], int row_m, RowPart& row, int thread,
@@ -1369,6 +1370,7 @@ DINLINE void shared_row_of_few_blocks(
     float eps, float output_eps) {
   using Pack = vec<DTYPE, P>;
   constexpr int N = BLOCKS + 1;  // the sources: the blocks, then the prefix
+  constexpr bool kProducts = BLOCKS <= 4;
   const int packs = (row.last - row.first) / P;
   // This thread's packs of a row; one past the part reads the part's last, and
   // is neither summed nor stored.
@@ -1427,7 +1429,7 @@ DINLINE void shared_row_of_few_blocks(
 
   // For each source, its squares, then its product with the weight; then the
   // product of each two.
-  float sums[2 * N + N * (N - 1) / 2];
+  float sums[2 * N + (kProducts ? N * (N - 1) / 2 : 0)];
 #pragma unroll
   for (float& value : sums) value = 0.0f;
 #pragma unroll
@@ -1444,11 +1446,12 @@ DINLINE void shared_row_of_few_blocks(
         const float x = in_row ? static_cast<float>(source[s][k][j]) : 0.0f;
         sums[2 * s] = fmaf(x, x, sums[2 * s]);
         sums[2 * s + 1] = fmaf(x, in_row ? weight : 0.0f, sums[2 * s + 1]);
+        if constexpr (kProducts)
 #pragma unroll
-        for (int t = 0; t < s; ++t, ++pair)
-          sums[pair] =
-              fmaf(x, in_row ? static_cast<float>(source[t][k][j]) : 0.0f,
-                   sums[pair]);
+          for (int t = 0; t < s; ++t, ++pair)
+            sums[pair] =
+                fmaf(x, in_row ? static_cast<float>(source[t][k][j]) : 0.0f,
+                     sums[pair]);
       }
     }
   }
@@ -1487,14 +1490,16 @@ DINLINE void shared_row_of_few_blocks(
     DTYPE output_norm_weight[K][P];
     load(output_norm_weight, output_norm_weight_ptr);
     float squares[1] = {0.0f}, alone = 0.0f;
-    int pair = 2 * N;
+    if constexpr (kProducts) {
+      int pair = 2 * N;
 #pragma unroll
-    for (int s = 0; s < N; ++s) {
-      float with = share[s] * sums[2 * s];
-      alone = fmaf(share[s], with, alone);
+      for (int s = 0; s < N; ++s) {
+        float with = share[s] * sums[2 * s];
+        alone = fmaf(share[s], with, alone);
 #pragma unroll
-      for (int t = 0; t < s; ++t) with += 2.0f * share[t] * sums[pair++];
-      squares[0] = fmaf(share[s], with, squares[0]);
+        for (int t = 0; t < s; ++t) with += 2.0f * share[t] * sums[pair++];
+        squares[0] = fmaf(share[s], with, squares[0]);
+      }
     }
     // Sources that cancel leave the rounding of what cancelled: their output is
     // summed itself. Every block of the row holds these same sums, so all of
