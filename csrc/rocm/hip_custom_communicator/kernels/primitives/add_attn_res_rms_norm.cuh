@@ -272,6 +272,9 @@ DINLINE void row_in_registers(
     // before any of it is used, the prefix comes from the registers that hold
     // it and not from the memory it was just stored to, and a tile holds no
     // padding: the last one is built for the blocks that are left.
+    // One place in shared memory for every softmax step's sums, the widest's.
+    __shared__ float shared_partial[2 * TILE_K]
+                                   [(kThreads + WAVE_SIZE - 1) / WAVE_SIZE];
     const auto softmax_step = [&](int src0, auto blocks, auto prefix,
                                   auto held) {
       constexpr int BLOCKS = decltype(blocks)::value;
@@ -333,7 +336,6 @@ DINLINE void row_in_registers(
         // through the block's shared memory.
         constexpr int kValues = sizeof((sums)[0]) / sizeof(float);
         constexpr int kSumWaves = (kThreads + WAVE_SIZE - 1) / WAVE_SIZE;
-        __shared__ float shared_partial[kValues][kSumWaves];
 #pragma unroll
         for (int value = 0; value < kValues; ++value) {
           float total = (sums)[0][value];
