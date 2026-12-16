@@ -495,7 +495,7 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
 }
 
 // When the op's own rows are brought near: 1 before the first sends, 2 after.
-constexpr int kWarm = 1;
+constexpr int kWarm = 2;
 
 // THE OP'S OWN ROWS BROUGHT INTO THE CACHE, the values dropped: a load a
 // 128-byte line of each tensor the op reads after the exchange. A wave takes a
