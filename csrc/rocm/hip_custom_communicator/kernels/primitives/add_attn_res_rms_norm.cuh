@@ -75,7 +75,7 @@ DINLINE void one_below(int value, F&& f) {
 // WHEN THE OP'S OWN ROWS ARE READ (the prefix, the first tile of earlier
 // blocks, the weights), none of which depends on the exchange. 0: after it. 1:
 // after the block's first sends. 2: before them.
-constexpr int kEarly = 1;
+constexpr int kEarly = 2;
 
 // A row's packs of this thread, from a tensor of this rank's (a pack past the
 // row reads the row's last).
