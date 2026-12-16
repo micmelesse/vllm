@@ -397,8 +397,8 @@ ErrorCode all_reduce_simple_pull(
 }
 
 // The all-reduce's Lamport case: its algorithm and its knobs, the bytes a
-// thread moves of a part and the compiler's waves an EU. Its launch is
-// derived: a block is a wave a peer (64 by world threads), and the grid
+// thread moves of a part, the block's threads (whole waves a peer), the
+// compiler's waves an EU and the grid's blocks. The grid
 // covers the tensor with a part a peer a block, at most a block an inbox row
 // and as many blocks as are resident (a block waits on its peers, so every
 // one of them runs at once); past that, each block takes ranges b, b + grid,
@@ -408,7 +408,8 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
                              torch::Tensor& output,
                              const std::string& algorithm_name,
                              const std::string& quantization_name,
-                             int64_t bytes_per_thread, int64_t waves_per_eu,
+                             int64_t bytes_per_thread,
+                             int64_t threads_per_block, int64_t waves_per_eu,
                              int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
@@ -451,9 +452,10 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
       return common::error_code(Error::inputs_overlap_outputs);
   }
 
-  // A thread moves whole packs; past an inbox row a part would not fit.
-  if (!common::lamport_part_fits(s, bytes_per_thread,
-                                 quantization == Quantization::int4))
+  // A thread moves whole units and a peer's threads are whole waves; past an
+  // inbox row a part would not fit.
+  if (!common::lamport_block_fits(s, bytes_per_thread, threads_per_block,
+                                  quantization == Quantization::int4))
     return common::error_code(Error::not_built);
   // The grid, blocks_per_grid blocks: a block covers a range (a part a peer)
   // a step and takes ranges b, b + grid, ...; one with none idles. A block
@@ -466,12 +468,13 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   for (const auto& i : kAllReduceLamportInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
         i.waves_per_eu == waves_per_eu && i.world == s.world &&
         i.wave_size == s.device.wave_size && i.dtype == dtype)
       kernel = i.kernel;
   if (kernel == nullptr) return common::error_code(Error::not_built);
 
-  const int64_t threads = s.device.wave_size * s.world;
+  const int64_t threads = threads_per_block;
   hipFuncAttributes attributes;
   if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
     return common::error_code(Error::hip_failed);
@@ -496,7 +499,7 @@ ErrorCode all_reduce_lamport(int64_t state, torch::Tensor& input,
   const LamportBuffers buffers = common::layout_lamport_buffers(s, e);
 
   const dim3 grid(static_cast<unsigned>(grid_x));
-  const dim3 block(static_cast<unsigned>(s.device.wave_size),
+  const dim3 block(static_cast<unsigned>(threads / s.world),
                    static_cast<unsigned>(s.world));
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto launch = [&]<typename T>() {

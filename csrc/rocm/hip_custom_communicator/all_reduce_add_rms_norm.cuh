@@ -594,9 +594,8 @@ ErrorCode all_reduce_add_rms_norm_simple_pull(
 }
 
 // The op on Lamport: its algorithm, quantization (exact or INT4)
-// and knobs, the bytes a thread moves of a part and the
-// compiler's waves an EU. Its launch is derived, as the all-reduce's: a block
-// is a wave a peer, the grid blocks_per_grid blocks, a band of whole rows
+// and knobs, the all-reduce's. A block is threads_per_block threads, whole
+// waves a peer, the grid blocks_per_grid blocks, a band of whole rows
 // each, every block resident.
 ErrorCode all_reduce_add_rms_norm_lamport(
     int64_t state, torch::Tensor& input,
@@ -604,7 +603,8 @@ ErrorCode all_reduce_add_rms_norm_lamport(
     torch::Tensor& output, const std::optional<torch::Tensor>& residual_output,
     double eps, const std::string& algorithm_name,
     const std::string& quantization_name, int64_t bytes_per_thread,
-    int64_t bytes_per_step, int64_t waves_per_eu, int64_t blocks_per_grid) {
+    int64_t threads_per_block, int64_t bytes_per_step, int64_t waves_per_eu,
+    int64_t blocks_per_grid) {
   if (state == 0) return common::error_code(Error::not_open);
   CommsState& s = *reinterpret_cast<CommsState*>(state);
   if (!input.is_cuda() || !weight.is_cuda() || !output.is_cuda())
@@ -628,8 +628,8 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   if (add && (residual->scalar_type() != input.scalar_type() ||
               residual_output->scalar_type() != input.scalar_type()))
     return common::error_code(Error::dtype_mismatch);
-  for (const int64_t v :
-       {bytes_per_thread, bytes_per_step, waves_per_eu, blocks_per_grid})
+  for (const int64_t v : {bytes_per_thread, threads_per_block, bytes_per_step,
+                          waves_per_eu, blocks_per_grid})
     if (v < std::numeric_limits<int>::min() ||
         v > std::numeric_limits<int>::max())
       return common::error_code(Error::field_out_of_range);
@@ -678,26 +678,23 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   else
     return common::error_code(Error::no_such_quantization);
 
-  // A thread moves whole packs; past an inbox row a part would not fit.
-  if (!common::lamport_part_fits(s, bytes_per_thread,
-                                 quantization == Quantization::int4))
+  // A thread moves whole units and a peer's threads are whole waves; past an
+  // inbox row a part would not fit.
+  if (!common::lamport_block_fits(s, bytes_per_thread, threads_per_block,
+                                  quantization == Quantization::int4))
     return common::error_code(Error::not_built);
-  // The block, a wave a peer (wave_size by world threads); the op's span, the
-  // block's threads by bytes_per_thread (tile_n elements); the grid,
+  // The block, threads_per_block / world threads a peer, whole waves; the op's
+  // span, the block's threads by bytes_per_thread (tile_n elements); the grid,
   // blocks_per_grid blocks, a band of rows each, at most a block an inbox
   // row.
   if (blocks_per_grid < 1) return common::error_code(Error::not_built);
   const int64_t grid_x = blocks_per_grid;
   if (grid_x > s.symmetric.lamport.blocks)
     return common::error_code(Error::inbox_too_small);
-  const int64_t threads = s.device.wave_size * s.world;
-  const int64_t tile_n =
-      threads *
-      kernels::primitives::common::lamport_op_bytes_per_thread(
-          static_cast<int>(bytes_per_thread)) /
-      e;
+  const int64_t threads = threads_per_block;
+  const int64_t tile_n = threads * bytes_per_thread / e;
   const dim3 grid(static_cast<unsigned>(grid_x));
-  const dim3 block(static_cast<unsigned>(s.device.wave_size),
+  const dim3 block(static_cast<unsigned>(threads / s.world),
                    static_cast<unsigned>(s.world));
   if (std::find(kDtypes.begin(), kDtypes.end(), dtype) == kDtypes.end())
     return common::error_code(Error::dtype_not_built);
@@ -765,6 +762,7 @@ ErrorCode all_reduce_add_rms_norm_lamport(
   for (const auto& i : kAllReduceAddRmsNormLamportInstances)
     if (i.algorithm == algorithm && i.quantization == quantization &&
         i.residual == add && i.bytes_per_thread == bytes_per_thread &&
+        i.threads_per_block == threads_per_block &&
         i.waves_per_eu == waves_per_eu && i.bytes_per_step == bytes_per_step &&
         i.world == s.world && i.wave_size == s.device.wave_size &&
         i.dtype == dtype && i.weight_dtype == weight_dtype &&

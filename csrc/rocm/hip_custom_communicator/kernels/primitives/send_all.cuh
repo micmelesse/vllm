@@ -264,14 +264,16 @@ DINLINE void ll(const DTYPE* input_ptr, int64_t input_stride_m,
   }
 }
 
-// A Lamport one-shot send_all. A wave a peer: wave w sends peer w the block's
-// range, loaded from the input, to this rank's slot of peer w's inbox, at the
-// block's own row, in the bank of the range's step: the next after the one
-// the block's last range left, read from its slot (STEPS). A thread moves
-// BYTES_PER_THREAD bytes of the range, whole packs, each a sentinel element
-// made 0x7fff: the data is the signal, so nothing is posted. Wave `rank` sends
-// nothing: recv_reduce_copy reads this rank's own copy from the input.
-template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int BYTES_PER_THREAD>
+// A Lamport one-shot send_all. Whole waves a peer: a thread of peer w sends
+// peer w the block's range, loaded from the input, to this rank's slot of peer
+// w's inbox, at the block's own row, in the bank of the range's step: the next
+// after the one the block's last range left, read from its slot (STEPS). A
+// thread moves BYTES_PER_THREAD bytes of the range, whole packs, each a
+// sentinel element made 0x7fff: the data is the signal, so nothing is posted. A
+// thread of peer `rank` sends nothing: recv_reduce_copy reads this rank's own
+// copy from the input.
+template <bool QUANTIZE_INT4, typename DTYPE, int WORLD, int BYTES_PER_THREAD,
+          int THREADS_PER_BLOCK>
 DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                      int64_t input_stride_n, int size_m, int size_n,
                      const LamportBuffers& protocol_buffers,
@@ -279,10 +281,12 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   static_assert(sizeof(DTYPE) == 2, "the sentinel is a 2-byte NaN");
   static_assert(
       common::lamport_bytes_per_thread_fits(QUANTIZE_INT4, BYTES_PER_THREAD),
-      "a thread moves one or two packs, or an INT4 group");
+      "a thread moves whole packs, or whole INT4 groups");
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
   static_assert(__AMDGCN_WAVEFRONT_SIZE == kWaveSize, "a wave is 64 threads");
 #endif
+  // THE BLOCK: kLanes threads a peer, whole waves.
+  constexpr int kLanes = THREADS_PER_BLOCK / WORLD;
   // A thread's units (common.cuh, LAMPORT'S UNIT): an exact pack, or an INT4
   // group of kPacks.
   constexpr int kUnits =
@@ -293,22 +297,23 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   using Unit =
       common::LamportUnit<common::kPackWords<DTYPE, QUANTIZE_INT4, kUnitElems>>;
   (void)size_m;
-  // The range is a wave's units, an INT4 range's last one cut at its end.
+  // The range is a peer's threads' units, an INT4 range's last one cut at its
+  // end.
   const int units =
-      min(kWaveSize * kUnits, (count + kUnitElems - kPackElems) / kUnitElems);
+      min(kLanes * kUnits, (count + kUnitElems - kPackElems) / kUnitElems);
   const int lane = static_cast<int>(threadIdx.x);
   const int peer =
       __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.y));
   const int self = protocol_buffers.rank;
   // A debug build's checks: this rank's slot, and the block's row and step
-  // slots, exist; the range is whole packs and fits what a wave moves.
+  // slots, exist; the range is whole packs and fits what a peer's threads move.
   if (HIP_CUSTOM_COMMUNICATOR_DEBUG &&
       (self < 0 || self >= protocol_buffers.inbox.size_slot ||
        static_cast<int>(blockIdx.x) >=
            protocol_buffers.inbox.size_m / kLamportBanks ||
        static_cast<int>(blockIdx.x) >= protocol_buffers.steps.size_block ||
        protocol_buffers.steps.size_wave != kStepWaves ||
-       count > kWaveSize * kUnits * kUnitElems || count % kPackElems != 0))
+       count > kLanes * kUnits * kUnitElems || count % kPackElems != 0))
     common::report_error(__FILE__, __LINE__);
 
   // This thread's packs of the range, read where they lie in the tensor:
@@ -317,7 +322,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
   DTYPE mine[kUnits][kUnitElems] = {};
 #pragma unroll
   for (int u = 0; u < kUnits; ++u) {
-    const int col = lane + u * kWaveSize;
+    const int col = lane + u * kLanes;
     if (peer != self && col < units) {
 #pragma unroll
       for (int q = 0; q < kPacks; ++q) {
@@ -369,7 +374,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
                    int64_t{self} * slot_bytes + in_slot;
 #pragma unroll
   for (int u = 0; u < kUnits; ++u) {
-    const int col = lane + u * kWaveSize;
+    const int col = lane + u * kLanes;
     if (col < units) {
       // Encoded (no sentinel), then a plain store, not a non-temporal one:
       // 0.35 to 0.5 us a call.
@@ -377,8 +382,7 @@ DINLINE void lamport(const DTYPE* input_ptr, int64_t input_stride_m,
       common::encode_pack<DTYPE, QUANTIZE_INT4, kUnitElems, true>(mine[u],
                                                                   unit.words);
       store<QUANTIZE_INT4>(unit.words, to + col * common::kLamportWordsBytes,
-                           to +
-                               kUnits * kWaveSize * common::kLamportWordsBytes +
+                           to + kUnits * kLanes * common::kLamportWordsBytes +
                                col * kInt4ScaleBytes);
     }
   }

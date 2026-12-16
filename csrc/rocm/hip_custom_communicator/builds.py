@@ -289,6 +289,40 @@ def ll_groups_fit(
     )
 
 
+# LAMPORT'S BLOCK: whole waves a peer, each thread moving whole units (a pack,
+# or INT4 a group), a peer's threads' units within an inbox row
+# (LAMPORT_ROW_BYTES, open.cuh's lamport_slot_bytes; the host's
+# lamport_block_fits, common.h). A build is built at the worlds it fits.
+LAMPORT_ROW_BYTES = 4096
+
+
+def lamport_block_fits(
+    world: int, bytes_per_thread: int, threads_per_block: int, int4: bool
+) -> bool:
+    unit = INT4_GROUP_BYTES if int4 else PACK_BYTES
+    if bytes_per_thread % unit or threads_per_block % (WAVE_SIZE * world):
+        return False
+    row_bytes_per_thread = (
+        bytes_per_thread // 4 + bytes_per_thread // INT4_GROUP_BYTES * 2
+        if int4
+        else bytes_per_thread
+    )
+    return threads_per_block // world * row_bytes_per_thread <= LAMPORT_ROW_BYTES
+
+
+def lamport_block_error(
+    at: "ConfigAt", bytes_per_thread: int, threads_per_block: int, int4: bool
+) -> "BuildsError | None":
+    """None if the block fits at some world; else the knob that is wrong."""
+    if bytes_per_thread % (INT4_GROUP_BYTES if int4 else PACK_BYTES):
+        return ConfigFieldRefusedError(at, "bytes_per_thread", bytes_per_thread)
+    if any(
+        lamport_block_fits(w, bytes_per_thread, threads_per_block, int4) for w in WORLDS
+    ):
+        return None
+    return ConfigFieldRefusedError(at, "threads_per_block", threads_per_block)
+
+
 def ll_groups_error(
     at: "ConfigAt",
     peers_per_group: int,
@@ -407,21 +441,23 @@ class AllReduceLlInstance:
         )
 
 
-# The all-reduce on Lamport: 16-byte packs, a block a wave a peer (64 by world
-# threads), so it is built at each world. A part (64 threads by
-# bytes_per_thread, 16 or 32, INT4 64) fits an inbox row of 2048 bytes; waves_per_eu is
-# 1; blocks_per_grid is the launch's. Exact or INT4.
+# The all-reduce on Lamport: 16-byte packs, a block of
+# threads_per_block threads, whole waves a peer (LAMPORT'S BLOCK), so it is
+# built at the worlds it fits. A part is a peer's threads by bytes_per_thread;
+# blocks_per_grid is the launch's. Exact or INT4.
 @dataclass(frozen=True)
 class AllReduceLamportBuild:
     algorithm: str
     quantization: str
     bytes_per_thread: int
+    threads_per_block: int
     waves_per_eu: int
 
     def format_file_name(self) -> str:
         return (
             f"hip_custom_communicator_all_reduce_lamport_{self.algorithm}_"
-            f"{self.quantization}__b{self.bytes_per_thread}_w{self.waves_per_eu}.hip"
+            f"{self.quantization}__b{self.bytes_per_thread}_"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}.hip"
         )
 
     def list_instances(self) -> list["AllReduceLamportInstance"]:
@@ -429,6 +465,12 @@ class AllReduceLamportBuild:
             AllReduceLamportInstance(self, world, dtype)
             for dtype in DTYPES
             for world in WORLDS
+            if lamport_block_fits(
+                world,
+                self.bytes_per_thread,
+                self.threads_per_block,
+                self.quantization == "int4",
+            )
         ]
 
     @staticmethod
@@ -459,6 +501,7 @@ class AllReduceLamportInstance:
             f"kernels::all_reduce::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
+            str(b.threads_per_block),
             str(b.waves_per_eu),
             str(self.world),
             format_cpp_type(self.dtype),
@@ -474,6 +517,7 @@ class AllReduceLamportInstance:
             f"    {{.algorithm = kernels::all_reduce::Algorithm::{b.algorithm}, "
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, .world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
             f".dtype = at::ScalarType::{format_scalar_type(self.dtype)},\n"
@@ -745,15 +789,14 @@ class AllReduceAddRmsNormSimplePullInstance:
 
 
 # The all-reduce with RMSNorm on Lamport: as the all-reduce's, 16-byte packs, a
-# block a wave a peer (64 by world threads), a part 64 threads by
-# bytes_per_thread (16 or 32, an inbox row of 2048 bytes); the op's span is
-# the block's threads by bytes_per_thread. Exact, or INT4 with a
-# group (64 bytes) a thread.
+# block of threads_per_block threads, whole waves a peer (LAMPORT'S BLOCK); the
+# op's span is the block's threads by bytes_per_thread. Exact or INT4.
 @dataclass(frozen=True)
 class AllReduceAddRmsNormLamportBuild:
     algorithm: str
     quantization: str
     bytes_per_thread: int
+    threads_per_block: int
     waves_per_eu: int
     bytes_per_step: int
 
@@ -761,7 +804,7 @@ class AllReduceAddRmsNormLamportBuild:
         return (
             f"hip_custom_communicator_all_reduce_add_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddRmsNormLamportInstance"]:
@@ -771,6 +814,12 @@ class AllReduceAddRmsNormLamportBuild:
             )
             for dtype in DTYPES
             for world in WORLDS
+            if lamport_block_fits(
+                world,
+                self.bytes_per_thread,
+                self.threads_per_block,
+                self.quantization == "int4",
+            )
             for weight_dtype in (dtype, WEIGHT_DTYPE)
             for chunked in (True, False)
             for residual in (True, False)
@@ -812,6 +861,7 @@ class AllReduceAddRmsNormLamportInstance:
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
+            str(b.threads_per_block),
             str(b.waves_per_eu),
             str(b.bytes_per_step),
             str(self.world),
@@ -838,6 +888,7 @@ class AllReduceAddRmsNormLamportInstance:
             f"kernels::all_reduce_add_rms_norm::Algorithm::{b.algorithm}, "
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
             f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
             f".world = {self.world}, "
             f".wave_size = {WAVE_SIZE}, "
@@ -1224,16 +1275,16 @@ class AllReduceAddAttnResRmsNormSimplePullInstance:
 
 
 # The all-reduce with AttnRes and RMSNorm on Lamport: as the all-reduce's,
-# 16-byte packs, a block a wave a peer (64 by world threads), a part 64 threads
-# by bytes_per_thread (16 or 32, an inbox row of 2048 bytes); the op's span is
-# the block's threads by bytes_per_thread; its softmax takes
-# attn_res_blocks_per_step AttnRes blocks a step. Exact, or INT4 with
-# a group (64 bytes) a thread.
+# 16-byte packs, a block of threads_per_block threads, whole waves a peer
+# (LAMPORT'S BLOCK); the op's span is the block's threads by bytes_per_thread;
+# its softmax takes attn_res_blocks_per_step AttnRes blocks a step. Exact or
+# INT4.
 @dataclass(frozen=True)
 class AllReduceAddAttnResRmsNormLamportBuild:
     algorithm: str
     quantization: str
     bytes_per_thread: int
+    threads_per_block: int
     attn_res_blocks_per_step: int
     waves_per_eu: int
     bytes_per_step: int
@@ -1242,7 +1293,7 @@ class AllReduceAddAttnResRmsNormLamportBuild:
         return (
             f"hip_custom_communicator_all_reduce_add_attn_res_rms_norm_lamport_"
             f"{self.algorithm}_{self.quantization}__b{self.bytes_per_thread}_"
-            f"s{self.attn_res_blocks_per_step}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
+            f"t{self.threads_per_block}_s{self.attn_res_blocks_per_step}_w{self.waves_per_eu}_st{self.bytes_per_step}.hip"
         )
 
     def list_instances(self) -> list["AllReduceAddAttnResRmsNormLamportInstance"]:
@@ -1250,6 +1301,12 @@ class AllReduceAddAttnResRmsNormLamportBuild:
             AllReduceAddAttnResRmsNormLamportInstance(self, world, dtype, chunked)
             for dtype in DTYPES
             for world in WORLDS
+            if lamport_block_fits(
+                world,
+                self.bytes_per_thread,
+                self.threads_per_block,
+                self.quantization == "int4",
+            )
             for chunked in (True, False)
         ]
 
@@ -1288,6 +1345,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}",
             str(b.quantization == "int4").lower(),
             str(b.bytes_per_thread),
+            str(b.threads_per_block),
             str(b.attn_res_blocks_per_step),
             str(b.waves_per_eu),
             str(b.bytes_per_step),
@@ -1310,6 +1368,7 @@ class AllReduceAddAttnResRmsNormLamportInstance:
             f"kernels::all_reduce_add_attn_res_rms_norm::Algorithm::{b.algorithm}, "
             f".quantization = {format_quantization(b.quantization)}, "
             f".bytes_per_thread = {b.bytes_per_thread}, "
+            f".threads_per_block = {b.threads_per_block}, "
             f".attn_res_blocks_per_step = {b.attn_res_blocks_per_step}, "
             f".waves_per_eu = {b.waves_per_eu}, .bytes_per_step = {b.bytes_per_step}, "
             f".world = {self.world}, "
@@ -1873,7 +1932,7 @@ def decode_all_reduce_lamport(
 ) -> AllReduceLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -1888,19 +1947,33 @@ def decode_all_reduce_lamport(
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
+        case int(bytes_per_thread) if (
+            not isinstance(bytes_per_thread, bool) and bytes_per_thread >= 1
+        ):
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)
+    match config["threads_per_block"]:
+        case int(threads_per_block) if (
+            not isinstance(threads_per_block, bool) and threads_per_block >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "threads_per_block", value)
+    block_error = lamport_block_error(
+        at, bytes_per_thread, threads_per_block, quantization == "int4"
+    )
+    if block_error is not None:
+        return block_error
     match config["waves_per_eu"]:
-        case 1 as waves_per_eu:
+        case int(waves_per_eu) if (
+            not isinstance(waves_per_eu, bool) and waves_per_eu >= 1
+        ):
             pass
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
     return AllReduceLamportBuild(
-        algorithm, quantization, bytes_per_thread, waves_per_eu
+        algorithm, quantization, bytes_per_thread, threads_per_block, waves_per_eu
     )
 
 
@@ -2194,7 +2267,8 @@ def decode_all_reduce_add_rms_norm_lamport(
 ) -> AllReduceAddRmsNormLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step",
+        "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
         return ConfigKeysWrongError(at, tuple(config), keys)
@@ -2209,12 +2283,24 @@ def decode_all_reduce_add_rms_norm_lamport(
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
+        case int(bytes_per_thread) if (
+            not isinstance(bytes_per_thread, bool) and bytes_per_thread >= 1
+        ):
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)
+    match config["threads_per_block"]:
+        case int(threads_per_block) if (
+            not isinstance(threads_per_block, bool) and threads_per_block >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "threads_per_block", value)
+    block_error = lamport_block_error(
+        at, bytes_per_thread, threads_per_block, quantization == "int4"
+    )
+    if block_error is not None:
+        return block_error
     match config["bytes_per_step"]:
         case int(bytes_per_step) if (
             not isinstance(bytes_per_step, bool) and bytes_per_step >= 1
@@ -2230,7 +2316,12 @@ def decode_all_reduce_add_rms_norm_lamport(
         case value:
             return ConfigFieldRefusedError(at, "waves_per_eu", value)
     return AllReduceAddRmsNormLamportBuild(
-        algorithm, quantization, bytes_per_thread, waves_per_eu, bytes_per_step
+        algorithm,
+        quantization,
+        bytes_per_thread,
+        threads_per_block,
+        waves_per_eu,
+        bytes_per_step,
     )
 
 
@@ -2310,7 +2401,8 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
 ) -> AllReduceAddAttnResRmsNormLamportBuild | BuildsError:
     keys = (
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "attn_res_blocks_per_step", "bytes_per_step",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
+        "bytes_per_step",
         "waves_per_eu", "blocks_per_grid",
     )  # fmt: skip
     if tuple(config) != keys:
@@ -2326,12 +2418,24 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
         case value:
             return ConfigFieldRefusedError(at, "quantization", value)
     match config["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
+        case int(bytes_per_thread) if (
+            not isinstance(bytes_per_thread, bool) and bytes_per_thread >= 1
+        ):
             pass
         case value:
             return ConfigFieldRefusedError(at, "bytes_per_thread", value)
+    match config["threads_per_block"]:
+        case int(threads_per_block) if (
+            not isinstance(threads_per_block, bool) and threads_per_block >= 1
+        ):
+            pass
+        case value:
+            return ConfigFieldRefusedError(at, "threads_per_block", value)
+    block_error = lamport_block_error(
+        at, bytes_per_thread, threads_per_block, quantization == "int4"
+    )
+    if block_error is not None:
+        return block_error
     match config["attn_res_blocks_per_step"]:
         case int(attn_res_blocks_per_step) if (
             not isinstance(attn_res_blocks_per_step, bool)
@@ -2358,6 +2462,7 @@ def decode_all_reduce_add_attn_res_rms_norm_lamport(
         algorithm,
         quantization,
         bytes_per_thread,
+        threads_per_block,
         attn_res_blocks_per_step,
         waves_per_eu,
         bytes_per_step,

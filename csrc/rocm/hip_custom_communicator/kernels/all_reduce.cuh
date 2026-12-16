@@ -414,24 +414,27 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 }
 
 // LAMPORT, ONE-SHOT, of the block's exchanges, a part each. Exact or INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_lamport_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, DTYPE* output_ptr,
     int64_t output_stride_m, int64_t output_stride_n,
     const LamportBuffers& buffers, uint32_t& last_step) {
-  constexpr int kElemsPerPart =
-      kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kElemsPerPart = THREADS_PER_BLOCK / WORLD * BYTES_PER_THREAD /
+                                static_cast<int>(sizeof(DTYPE));
   constexpr int kRange = kElemsPerPart;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
   for (int offset = static_cast<int>(blockIdx.x) * kRange; offset < total;
        offset += grid * kRange) {
     const int count = min(kRange, total - offset);
-    send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+    send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                      THREADS_PER_BLOCK>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         buffers, last_step, offset, count);
-    recv_reduce_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+    recv_reduce_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                              THREADS_PER_BLOCK>(
         input_ptr, input_stride_m, input_stride_n, output_ptr, output_stride_m,
         output_stride_n, input_size_m, input_size_n, buffers, last_step, offset,
         count);
@@ -440,14 +443,15 @@ DINLINE void all_reduce_lamport_one_shot(
 
 // LAMPORT, TWO-SHOT, of the block's exchanges, WORLD parts each. Exact or
 // INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_lamport_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int input_size_m, int input_size_n, DTYPE* output_ptr,
     int64_t output_stride_m, int64_t output_stride_n,
     const LamportBuffers& buffers, uint32_t& last_step) {
-  constexpr int kElemsPerPart =
-      kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kElemsPerPart = THREADS_PER_BLOCK / WORLD * BYTES_PER_THREAD /
+                                static_cast<int>(sizeof(DTYPE));
   constexpr int kRange = WORLD * kElemsPerPart;
   const int grid = static_cast<int>(gridDim.x);
   const int total = input_size_m * input_size_n;
@@ -456,30 +460,33 @@ DINLINE void all_reduce_lamport_two_shot(
     const int count = min(kRange, total - offset);
     const primitives::common::Part part = primitives::common::part(
         offset, count, kUnitN<DTYPE, QUANTIZE_INT4>, WORLD, kElemsPerPart);
-    send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
-        buffers, last_step, part);
+    send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                  THREADS_PER_BLOCK>(input_ptr, input_stride_m, input_stride_n,
+                                     input_size_m, input_size_n, buffers,
+                                     last_step, part);
     // This rank's own part is read from the input and its sum kept in
     // registers, then stored with the peers': a rank's own part crosses no
     // inbox.
     primitives::common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD> own;
-    recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+    recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                              THREADS_PER_BLOCK>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         buffers, last_step, part, own);
-    recv_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+    recv_copy::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                       THREADS_PER_BLOCK>(
         output_ptr, output_stride_m, output_stride_n, input_size_m,
         input_size_n, buffers, last_step, part, own);
   }
 }
 
-// LAMPORT: exact, 16-byte packs, or INT4, a group a thread; a block a wave a
-// peer (64 by WORLD threads). A part is what a wave moves, 64 threads by
-// bytes_per_thread (16 or 32, an inbox row of 2048 bytes; INT4 64); the host's
+// LAMPORT: exact, 16-byte packs, or INT4 groups; a block
+// THREADS_PER_BLOCK / WORLD threads a peer, whole waves. A part is what a
+// peer's threads move, by bytes_per_thread, within an inbox row; the host's
 // grid covers the tensor with ranges of a part (one-shot) or WORLD parts
 // (two-shot).
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
-          int WAVES_PER_EU, int WORLD, typename DTYPE>
-__global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
+          int THREADS_PER_BLOCK, int WAVES_PER_EU, int WORLD, typename DTYPE>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_lamport(const DTYPE* __restrict__ input_ptr,
                        int64_t input_stride_m, int64_t input_stride_n,
                        int input_size_m, int input_size_n,
@@ -488,7 +495,10 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
                        int output_size_n, LamportBuffers buffers) {
   static_assert(primitives::common::lamport_bytes_per_thread_fits(
                     QUANTIZE_INT4, BYTES_PER_THREAD),
-                "a Lamport part is 64 threads of 16 or 32 bytes, INT4 of 64");
+                "a Lamport thread moves whole packs, or whole INT4 groups");
+  static_assert(primitives::common::lamport_threads_per_block_fits(
+                    THREADS_PER_BLOCK, WORLD),
+                "a Lamport block is whole waves a peer");
   // The block's last step: read by the first leaf, advanced by the recvs.
   uint32_t last_step = kStepNotRead;
   // The kernel's arguments its leaves use, named here so that their loads
@@ -501,11 +511,13 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
                "r"(buffers.inbox.size_m), "r"(buffers.steps.ptr),
                "r"(buffers.steps.stride_block));
   if constexpr (ALGORITHM == Algorithm::one_shot)
-    all_reduce_lamport_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
+    all_reduce_lamport_one_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
+                                THREADS_PER_BLOCK, WORLD>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, buffers, last_step);
   else
-    all_reduce_lamport_two_shot<QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
+    all_reduce_lamport_two_shot<QUANTIZE_INT4, BYTES_PER_THREAD,
+                                THREADS_PER_BLOCK, WORLD>(
         input_ptr, input_stride_m, input_stride_n, input_size_m, input_size_n,
         output_ptr, output_stride_m, output_stride_n, buffers, last_step);
 }

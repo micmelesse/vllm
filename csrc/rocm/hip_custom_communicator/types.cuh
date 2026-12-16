@@ -111,11 +111,12 @@ struct AllReduceAddAttnResRmsNormSimplePullInstance {
   void* kernel;
 };
 
-// The all-reduce with AttnRes and RMSNorm on Lamport: a wave a peer, exact.
+// The all-reduce with AttnRes and RMSNorm on Lamport, exact or INT4.
 struct AllReduceAddAttnResRmsNormLamportInstance {
   kernels::all_reduce_add_attn_res_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, attn_res_blocks_per_step, waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, attn_res_blocks_per_step,
+      waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype;
   bool chunked;
@@ -162,11 +163,11 @@ struct AllReduceAddRmsNormSimplePullInstance {
   void* kernel;
 };
 
-// The all-reduce with RMSNorm on Lamport: a wave a peer, exact.
+// The all-reduce with RMSNorm on Lamport, exact or INT4.
 struct AllReduceAddRmsNormLamportInstance {
   kernels::all_reduce_add_rms_norm::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, waves_per_eu, bytes_per_step;
+  int bytes_per_thread, threads_per_block, waves_per_eu, bytes_per_step;
   int world, wave_size;
   at::ScalarType dtype, weight_dtype;
   bool chunked, residual;
@@ -226,7 +227,7 @@ struct AllReduceLlInstance {
 struct AllReduceLamportInstance {
   kernels::all_reduce::Algorithm algorithm;
   Quantization quantization;
-  int bytes_per_thread, waves_per_eu;
+  int bytes_per_thread, threads_per_block, waves_per_eu;
   int world, wave_size;
   at::ScalarType dtype;
   void* kernel;

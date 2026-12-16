@@ -339,8 +339,10 @@ __host__ __device__ constexpr int ll_elems_per_op(bool two_shot, int world,
   return two_shot ? world * elems_per_group : elems_per_group;
 }
 __host__ __device__ constexpr int lamport_elems_per_exchange(
-    bool two_shot, int world, int bytes_per_thread, int elem_bytes) {
-  const int elems_per_part = kWaveSize * bytes_per_thread / elem_bytes;
+    bool two_shot, int world, int bytes_per_thread, int threads_per_block,
+    int elem_bytes) {
+  const int elems_per_part =
+      threads_per_block / world * bytes_per_thread / elem_bytes;
   return two_shot ? world * elems_per_part : elems_per_part;
 }
 
@@ -718,8 +720,10 @@ DINLINE void ll_send(const LlPacks<PACKS>& unit, const LlBuffers& buffers,
 // LAMPORT'S UNIT, what its data is seen to arrive by: an exact pack
 // (kPackBytes), or an INT4 group (kInt4Group values: a word a pack, then the
 // scale), so a thread has the whole of each of its units. A thread's unit u is
-// the part's unit lane + u * kWaveSize. A row of an inbox holds the units'
-// packs (INT4: words), 16 bytes a unit, then INT4's scales, 2 bytes a unit.
+// the part's unit lane + u * LANES, LANES the block's
+// threads a peer (threads_per_block / world). A row of an inbox holds the
+// units' packs (INT4: words), 16 bytes a unit, then INT4's scales, 2 bytes a
+// unit.
 template <bool QUANTIZE_INT4>
 inline constexpr int kLamportUnitBytes =
     QUANTIZE_INT4 ? kInt4GroupPacks * kPackBytes : kPackBytes;
@@ -735,30 +739,32 @@ struct LamportUnits {
       units[BYTES_PER_THREAD / kLamportUnitBytes<QUANTIZE_INT4>];
 };
 __host__ __device__ constexpr int lamport_row_bytes(bool quantize_int4,
-                                                    int bytes_per_thread) {
-  return kWaveSize * (quantize_int4 ? bytes_per_thread / kInt4GroupPacks +
-                                          bytes_per_thread / (2 * kInt4Group) *
-                                              kInt4ScaleBytes
-                                    : bytes_per_thread);
+                                                    int bytes_per_thread,
+                                                    int lanes) {
+  return lanes * (quantize_int4 ? bytes_per_thread / kInt4GroupPacks +
+                                      bytes_per_thread / (2 * kInt4Group) *
+                                          kInt4ScaleBytes
+                                : bytes_per_thread);
 }
+// A Lamport thread moves whole units.
 __host__ __device__ constexpr bool lamport_bytes_per_thread_fits(
     bool quantize_int4, int bytes_per_thread) {
-  return quantize_int4 ? bytes_per_thread == 2 * kInt4Group
-                       : bytes_per_thread == 16 || bytes_per_thread == 32;
+  const int unit =
+      quantize_int4 ? kLamportUnitBytes<true> : kLamportUnitBytes<false>;
+  return bytes_per_thread >= unit && bytes_per_thread % unit == 0;
 }
-
-// A fused op's bytes a thread on Lamport: what its span is made of. An INT4
-// thread moves 64 bytes of the all-reduce, more than the op's trip wants.
-__host__ __device__ constexpr int lamport_op_bytes_per_thread(
-    int bytes_per_thread) {
-  return bytes_per_thread > 32 ? 32 : bytes_per_thread;
+// A Lamport block is whole waves a peer.
+__host__ __device__ constexpr bool lamport_threads_per_block_fits(
+    int threads_per_block, int world) {
+  return threads_per_block >= kWaveSize * world &&
+         threads_per_block % (kWaveSize * world) == 0;
 }
 
 // THE POLL (Lamport's): a thread's units of the row at `from`, those of the
 // `units` there are, loaded again until no 2-byte half of any is the sentinel:
 // the data is the signal. No limit and no abort, as AITER's. `polls` false
 // (the wave of this rank's own part) loads nothing.
-template <bool QUANTIZE_INT4, int UNITS, int WORDS>
+template <bool QUANTIZE_INT4, int LANES, int UNITS, int WORDS>
 DINLINE void polled_load(LamportUnit<WORDS> (&got)[UNITS], const char* from,
                          bool polls, int units, int lane) {
   bool missing;
@@ -768,7 +774,7 @@ DINLINE void polled_load(LamportUnit<WORDS> (&got)[UNITS], const char* from,
     if (polls) {
 #pragma unroll
       for (int u = 0; u < UNITS; ++u) {
-        const int col = lane + u * kWaveSize;
+        const int col = lane + u * LANES;
         if (col < units) {
           const u32x4 words = __builtin_nontemporal_load(
               reinterpret_cast<const u32x4*>(from) + col);
@@ -776,7 +782,7 @@ DINLINE void polled_load(LamportUnit<WORDS> (&got)[UNITS], const char* from,
           if constexpr (QUANTIZE_INT4)
             got[u].words[WORDS - 1] = __builtin_nontemporal_load(
                 reinterpret_cast<const uint16_t*>(
-                    from + UNITS * kWaveSize * kLamportWordsBytes) +
+                    from + UNITS * LANES * kLamportWordsBytes) +
                 col);
 #pragma unroll
           for (int w = 0; w < WORDS; ++w) {
@@ -791,21 +797,21 @@ DINLINE void polled_load(LamportUnit<WORDS> (&got)[UNITS], const char* from,
 
 // THE RE-ARM, after a poll: what it read is the sentinel again, so the bank's
 // next use waits for new data (Lamport's slot freed: no counters).
-template <bool QUANTIZE_INT4, int UNITS>
+template <bool QUANTIZE_INT4, int LANES, int UNITS>
 DINLINE void rearm(char* from, bool polls, int units, int lane) {
   const u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
   if (polls) {
 #pragma unroll
     for (int u = 0; u < UNITS; ++u) {
-      const int col = lane + u * kWaveSize;
+      const int col = lane + u * LANES;
       if (col < units) {
         __builtin_nontemporal_store(sentinel,
                                     reinterpret_cast<u32x4*>(from) + col);
         if constexpr (QUANTIZE_INT4)
           __builtin_nontemporal_store(
               uint16_t{0xffffu},
-              reinterpret_cast<uint16_t*>(from + UNITS * kWaveSize *
-                                                     kLamportWordsBytes) +
+              reinterpret_cast<uint16_t*>(from +
+                                          UNITS * LANES * kLamportWordsBytes) +
                   col);
       }
     }

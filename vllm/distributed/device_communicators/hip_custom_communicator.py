@@ -147,6 +147,28 @@ def _ll_groups_fit(
     return lines <= _LL_ROW_BYTES // _LINE_PAYLOAD_BYTES
 
 
+# A LAMPORT ROW: a block's in each bank, lamport_slot_bytes (open.cuh) a writer,
+# all data.
+_LAMPORT_ROW_BYTES = 4096
+
+
+def _lamport_block_fits(
+    world: int, bytes_per_thread: int, threads_per_block: int, int4: bool
+) -> bool:
+    """Lamport's block at `world`: whole waves a peer, each thread moving whole
+    units (a pack, or INT4 a group), a peer's threads' units within an inbox
+    row (the host's lamport_block_fits, common.h)."""
+    unit = 2 * _INT4_GROUP if int4 else _PACK_BYTES
+    if bytes_per_thread % unit or threads_per_block % (_WAVE_SIZE * world):
+        return False
+    row_bytes_per_thread = (
+        bytes_per_thread // 4 + bytes_per_thread // unit * _INT4_SCALE_BYTES
+        if int4
+        else bytes_per_thread
+    )
+    return threads_per_block // world * row_bytes_per_thread <= _LAMPORT_ROW_BYTES
+
+
 TORCH_COLLECTIVE_TIMEOUT_SECONDS = 600.0
 
 Status = Literal["disabled", "open", "capturing", "broken", "abandoned", "closed"]
@@ -326,9 +348,8 @@ class AllReduceAddAttnResRmsNormSimplePullConfig:
 
 
 # The all-reduce with RMSNorm on Lamport: one-shot or two-shot, exact or
-# INT4. A block is a wave a peer (64 by world threads), derived at launch; the
-# knobs are the all-reduce's Lamport's (bytes_per_thread 16 or 32, INT4's 64,
-# the compiler's waves an EU, the grid's blocks, a band of whole rows each).
+# INT4. The knobs are the all-reduce's Lamport's, the grid's blocks a band of
+# whole rows each; the op's threads move bytes_per_thread each too.
 # bytes_per_step is a step's bytes of input, the stage, as many whole rows as
 # it holds, several of the protocol's exchanges.
 @dataclass(frozen=True)
@@ -336,9 +357,19 @@ class AllReduceAddRmsNormLamportConfig:
     algorithm: AllReduceAddRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
+    threads_per_block: int
     bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
+
+    def runs_at(self, world: int) -> bool:
+        """Built and launched at the worlds its block fits (_lamport_block_fits)."""
+        return _lamport_block_fits(
+            world,
+            self.bytes_per_thread,
+            self.threads_per_block,
+            self.quantization == "int4",
+        )
 
 
 # The all-reduce with RMSNorm on LL: the one-shot, or the two-shot
@@ -378,10 +409,20 @@ class AllReduceAddAttnResRmsNormLamportConfig:
     algorithm: AllReduceAddAttnResRmsNormAlgorithm
     quantization: Quantization
     bytes_per_thread: int
+    threads_per_block: int
     attn_res_blocks_per_step: int
     bytes_per_step: int
     waves_per_eu: int
     blocks_per_grid: int
+
+    def runs_at(self, world: int) -> bool:
+        """Built and launched at the worlds its block fits (_lamport_block_fits)."""
+        return _lamport_block_fits(
+            world,
+            self.bytes_per_thread,
+            self.threads_per_block,
+            self.quantization == "int4",
+        )
 
 
 # The all-reduce with AttnRes and RMSNorm on LL: RMSNorm on LL's knobs, and
@@ -409,19 +450,30 @@ class AllReduceAddAttnResRmsNormLLConfig:
         )
 
 
-# The all-reduce on Lamport: 16-byte packs. A block is a wave a peer (64 by
-# world threads), derived at launch. The knobs: the bytes a thread moves of a
-# part (16 or 32: a part, 64 threads of it, fits an inbox row), the compiler's
-# waves an EU (1), and the grid's blocks, any whole number from 1, each taking
-# ranges b, b + grid, ... (a grid past the inbox's rows or the resident blocks
-# is refused). Exact, or INT4 at 64 bytes a thread.
+# The all-reduce on Lamport: 16-byte packs, exact or INT4. The knobs: the bytes
+# a thread moves of a part (whole packs; INT4 whole groups, 64 bytes), the
+# block's threads (whole waves a peer: a multiple of 64 by world; a peer's
+# threads' part fits an inbox row, _lamport_block_fits), the compiler's waves
+# an EU, and the grid's blocks, any whole number from 1, each taking ranges b,
+# b + grid, ... (a grid past the inbox's rows or the resident blocks is
+# refused).
 @dataclass(frozen=True)
 class AllReduceLamportConfig:
     algorithm: AllReduceAlgorithm
     quantization: Quantization
     bytes_per_thread: int
+    threads_per_block: int
     waves_per_eu: int
     blocks_per_grid: int
+
+    def runs_at(self, world: int) -> bool:
+        """Built and launched at the worlds its block fits (_lamport_block_fits)."""
+        return _lamport_block_fits(
+            world,
+            self.bytes_per_thread,
+            self.threads_per_block,
+            self.quantization == "int4",
+        )
 
 
 # The all-reduce on LL: the one-shot, or the two-shot (peers_per_group 1, a group
@@ -559,7 +611,7 @@ class TunedTable:
 
         def takes(c: AllReduceConfig, moving: Quantization) -> bool:
             match c:
-                case AllReduceLLConfig():
+                case AllReduceLLConfig() | AllReduceLamportConfig():
                     runs = c.runs_at(world)
                 case _:
                     runs = True
@@ -639,7 +691,7 @@ class TunedTable:
 
         def takes(c: AllReduceAddRmsNormConfig, moving: Quantization) -> bool:
             match c:
-                case AllReduceAddRmsNormLLConfig():
+                case AllReduceAddRmsNormLLConfig() | AllReduceAddRmsNormLamportConfig():
                     runs = c.runs_at(world)
                 case _:
                     runs = True
@@ -724,7 +776,10 @@ class TunedTable:
 
         def takes(c: AllReduceAddAttnResRmsNormConfig, moving: Quantization) -> bool:
             match c:
-                case AllReduceAddAttnResRmsNormLLConfig():
+                case (
+                    AllReduceAddAttnResRmsNormLLConfig()
+                    | AllReduceAddAttnResRmsNormLamportConfig()
+                ):
                     runs = c.runs_at(world)
                 case _:
                     runs = True
@@ -1189,15 +1244,15 @@ def _decode_all_reduce_lamport(
     c: Mapping[str, int | str],
 ) -> AllReduceLamportConfig | str:
     """An all-reduce config on Lamport: its op, kernel, protocol, algorithm,
-    quantization and knobs, in order: bytes_per_thread 16 or 32 (INT4 64),
-    waves_per_eu 1, blocks_per_grid a whole number from 1; or what is wrong with it."""
+    quantization and knobs, in order, each knob a
+    whole number from 1 and the block one some world fits; or what is wrong
+    with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
-    blocks = c["blocks_per_grid"]
     if c["op"] != _QUALIFIED + "all_reduce":
         return f"an all_reduce config, not {c['op']}'s"
     algorithm: AllReduceAlgorithm
@@ -1212,30 +1267,30 @@ def _decode_all_reduce_lamport(
             pass
         case other:
             return f"no quantization {other}"
-    match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
-            pass
-        case other:
-            return (
-                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
-                f"{other} ({quantization})"
-            )
-    match c["waves_per_eu"]:
-        case 1 as waves_per_eu:
-            pass
-        case other:
-            return f"Lamport's waves_per_eu is 1, not {other}"
-    if not isinstance(blocks, int) or isinstance(blocks, bool) or blocks < 1:
-        return f"Lamport's blocks_per_grid is a whole number from 1, not {blocks}"
-    return AllReduceLamportConfig(
+    knobs = [
+        c["bytes_per_thread"],
+        c["threads_per_block"],
+        c["waves_per_eu"],
+        c["blocks_per_grid"],
+    ]
+    ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
+    if len(ints) != len(knobs) or min(ints) < 1:
+        return f"Lamport's knobs are whole numbers from 1, not {knobs}"
+    bytes_per_thread, threads_per_block, waves_per_eu, blocks = ints
+    config = AllReduceLamportConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
+        threads_per_block=threads_per_block,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
+    if not any(config.runs_at(world) for world in (2, 4, 8)):
+        return (
+            "Lamport's block is whole waves a peer, its threads' whole units within "
+            f"an inbox row: no world fits {config}"
+        )
+    return config
 
 
 def _decode_all_reduce_add_rms_norm_simple_push(
@@ -1435,12 +1490,14 @@ def _decode_all_reduce_add_attn_res_rms_norm_simple_pull(
 def _decode_all_reduce_add_rms_norm_lamport(
     c: Mapping[str, int | str],
 ) -> AllReduceAddRmsNormLamportConfig | str:
-    """An all_reduce_add_rms_norm config on Lamport: its op, kernel,
-    protocol, algorithm, quantization and knobs, in order: bytes_per_thread 16
-    or 32, the others whole numbers from 1; or what is wrong with it."""
+    """An all_reduce_add_rms_norm config on Lamport: its op, kernel, protocol,
+    algorithm, quantization and knobs, in order, each knob a
+    whole number from 1 and the block one some world fits; or what is wrong
+    with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "bytes_per_step", "waves_per_eu", "blocks_per_grid",
+        "bytes_per_thread", "threads_per_block", "bytes_per_step",
+        "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
         return f"has keys {list(c)}, not {keys}"
@@ -1458,33 +1515,32 @@ def _decode_all_reduce_add_rms_norm_lamport(
             pass
         case other:
             return f"no quantization {other}"
-    match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
-            pass
-        case other:
-            return (
-                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
-                f"{other} ({quantization})"
-            )
     knobs = [
+        c["bytes_per_thread"],
+        c["threads_per_block"],
         c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
-    ]  # fmt: skip
+    ]
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"Lamport's knobs are whole numbers from 1, not {knobs}"
-    bytes_per_step, waves_per_eu, blocks = ints
-    return AllReduceAddRmsNormLamportConfig(
+    bytes_per_thread, threads_per_block, bytes_per_step, waves_per_eu, blocks = ints
+    config = AllReduceAddRmsNormLamportConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
+        threads_per_block=threads_per_block,
         bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
+    if not any(config.runs_at(world) for world in (2, 4, 8)):
+        return (
+            "Lamport's block is whole waves a peer, its threads' whole units within "
+            f"an inbox row: no world fits {config}"
+        )
+    return config
 
 
 def _decode_all_reduce_add_rms_norm_ll(
@@ -1550,13 +1606,14 @@ def _decode_all_reduce_add_rms_norm_ll(
 def _decode_all_reduce_add_attn_res_rms_norm_lamport(
     c: Mapping[str, int | str],
 ) -> AllReduceAddAttnResRmsNormLamportConfig | str:
-    """An all_reduce_add_attn_res_rms_norm config on Lamport: its op,
-    kernel, protocol, algorithm, quantization and knobs, in order:
-    bytes_per_thread 16 or 32, the others whole numbers from 1; or what is
-    wrong with it."""
+    """An all_reduce_add_attn_res_rms_norm config on Lamport: its op, kernel,
+    protocol, algorithm, quantization and knobs, in order, each knob a
+    whole number from 1 and the block one some world fits; or what is wrong
+    with it."""
     keys = [
         "op", "kernel", "protocol", "algorithm", "quantization",
-        "bytes_per_thread", "attn_res_blocks_per_step", "bytes_per_step",
+        "bytes_per_thread", "threads_per_block", "attn_res_blocks_per_step",
+        "bytes_per_step",
         "waves_per_eu", "blocks_per_grid",
     ]  # fmt: skip
     if list(c) != keys:
@@ -1577,35 +1634,41 @@ def _decode_all_reduce_add_attn_res_rms_norm_lamport(
             pass
         case other:
             return f"no quantization {other}"
-    match c["bytes_per_thread"]:
-        case 16 | 32 as bytes_per_thread if quantization == "exact":
-            pass
-        case 64 as bytes_per_thread if quantization == "int4":
-            pass
-        case other:
-            return (
-                "Lamport's bytes_per_thread is 16 or 32, INT4's 64, not "
-                f"{other} ({quantization})"
-            )
     knobs = [
+        c["bytes_per_thread"],
+        c["threads_per_block"],
         c["attn_res_blocks_per_step"],
         c["bytes_per_step"],
         c["waves_per_eu"],
         c["blocks_per_grid"],
-    ]  # fmt: skip
+    ]
     ints = [k for k in knobs if isinstance(k, int) and not isinstance(k, bool)]
     if len(ints) != len(knobs) or min(ints) < 1:
         return f"Lamport's knobs are whole numbers from 1, not {knobs}"
-    attn_res_blocks_per_step, bytes_per_step, waves_per_eu, blocks = ints
-    return AllReduceAddAttnResRmsNormLamportConfig(
+    (
+        bytes_per_thread,
+        threads_per_block,
+        attn_res_blocks_per_step,
+        bytes_per_step,
+        waves_per_eu,
+        blocks,
+    ) = ints
+    config = AllReduceAddAttnResRmsNormLamportConfig(
         algorithm=algorithm,
         quantization=quantization,
         bytes_per_thread=bytes_per_thread,
+        threads_per_block=threads_per_block,
         attn_res_blocks_per_step=attn_res_blocks_per_step,
         bytes_per_step=bytes_per_step,
         waves_per_eu=waves_per_eu,
         blocks_per_grid=blocks,
     )
+    if not any(config.runs_at(world) for world in (2, 4, 8)):
+        return (
+            "Lamport's block is whole waves a peer, its threads' whole units within "
+            f"an inbox row: no world fits {config}"
+        )
+    return config
 
 
 def _decode_all_reduce_add_attn_res_rms_norm_ll(
@@ -2124,6 +2187,7 @@ class HipCustomCommunicator:
                     algorithm=config.algorithm,
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
                 )
@@ -2272,6 +2336,7 @@ class HipCustomCommunicator:
                     algorithm=config.algorithm,
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
                     bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,
                     blocks_per_grid=config.blocks_per_grid,
@@ -2495,6 +2560,7 @@ class HipCustomCommunicator:
                     algorithm=config.algorithm,
                     quantization=config.quantization,
                     bytes_per_thread=config.bytes_per_thread,
+                    threads_per_block=config.threads_per_block,
                     attn_res_blocks_per_step=config.attn_res_blocks_per_step,
                     bytes_per_step=config.bytes_per_step,
                     waves_per_eu=config.waves_per_eu,

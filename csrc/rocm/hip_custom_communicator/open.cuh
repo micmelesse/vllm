@@ -79,18 +79,20 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   const int64_t counters_bytes =
       2 * max_blocks * world * int64_t{sizeof(uint32_t)};
 
-  // LL's rows and Lamport's: 2048 bytes of data a row, a row a block in each
-  // bank, a slot a writer. An LL line is half data, so its buffer is twice
+  // LL's rows: 2048 bytes of data a row, a row a block in each bank, a slot a
+  // writer. An LL line is half data, so its buffer is twice
   // its data.
   const int64_t slot_bytes = 2048;
   const int64_t ll_blocks = 128;
   const int64_t ll_bytes = kLlBanks * ll_blocks * world * slot_bytes *
                            (kLineBytes / kLinePayloadBytes);
-  // Lamport's lines are all data, so its inbox affords more rows: a block row
-  // each for a grid that covers 64 tokens of 7168 at a tile of 1024.
+  // Lamport's lines are all data, so its inbox affords longer rows and more: a
+  // row holds 1024 threads of 32 bytes at 8 ranks, and there is one for each
+  // block of a grid that covers 64 tokens of 7168 at a tile of 1024.
+  const int64_t lamport_slot_bytes = 4096;
   const int64_t lamport_blocks = 1024;
   const int64_t lamport_bytes =
-      kLamportBanks * lamport_blocks * world * slot_bytes;
+      kLamportBanks * lamport_blocks * world * lamport_slot_bytes;
   // The Simple inboxes' regions (REGIONS): no more blocks than the counters
   // hold, and each region where an INT4 payload's scales align.
   if (simple_blocks > max_blocks || simple_slot_bytes % kInt4ScalesAlign != 0)
@@ -133,7 +135,7 @@ OpenWire open(const std::string& group, int64_t device, int64_t max_rows,
   ll.bytes = ll_bytes;
   LamportMemory& lamport = symmetric.lamport;
   lamport.blocks = lamport_blocks;
-  lamport.slot_bytes = slot_bytes;
+  lamport.slot_bytes = lamport_slot_bytes;
   lamport.bytes = lamport_bytes;
   // A Simple inbox (REGIONS): a block's own region in each of its banks (a
   // step a bank, sync), a slot a writer; its counters after it.

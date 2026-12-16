@@ -166,14 +166,18 @@ inline std::optional<SimplePullBuffers> layout_simple_pull_buffers(
 // row keeps its place from launch to launch (the data is the signal); each
 // rank's inbox a slot a writer, every rank's address carried by value. The
 // launch checks that a part fits a row and the grid the rows.
-// Whether a Lamport thread's bytes are what its leaves move: exact, whole
-// packs, a wave's within an inbox row; INT4, a group, a wave's units within it.
-inline bool lamport_part_fits(const CommsState& s, int64_t bytes_per_thread,
-                              bool quantize_int4) {
+// Whether a Lamport launch's knobs are what its leaves move: whole units a
+// thread, whole waves a peer, and a peer's threads' units within an inbox row.
+inline bool lamport_block_fits(const CommsState& s, int64_t bytes_per_thread,
+                               int64_t threads_per_block, bool quantize_int4) {
+  constexpr int64_t kMost = std::numeric_limits<int>::max();
+  if (bytes_per_thread > kMost || threads_per_block > kMost) return false;
   const int bytes = static_cast<int>(bytes_per_thread);
-  return kernels::primitives::common::lamport_bytes_per_thread_fits(
-             quantize_int4, bytes) &&
-         kernels::primitives::common::lamport_row_bytes(quantize_int4, bytes) <=
+  const int threads = static_cast<int>(threads_per_block);
+  namespace shape = kernels::primitives::common;
+  return shape::lamport_bytes_per_thread_fits(quantize_int4, bytes) &&
+         shape::lamport_threads_per_block_fits(threads, s.world) &&
+         shape::lamport_row_bytes(quantize_int4, bytes, threads / s.world) <=
              s.symmetric.lamport.slot_bytes;
 }
 

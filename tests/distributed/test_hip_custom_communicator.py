@@ -220,10 +220,14 @@ def test_all_reduce_correctness(monkeypatch, tp_size, quantization):
         world = comm.arguments.world
         q = comm.arguments.quantization
         # Every build of the table at this world: a case's knobs but the
-        # launch's (a Lamport case is built at every world).
+        # launch's.
         builds: dict[object, AllReduceConfig] = {}
         for c in comm.state.tuned_table.configs:
-            if isinstance(c, AllReduceLamportConfig) and c.quantization == q:
+            if (
+                isinstance(c, AllReduceLamportConfig)
+                and c.quantization == q
+                and c.runs_at(world)
+            ):
                 builds.setdefault(c, c)
             elif (
                 isinstance(c, AllReduceLLConfig)
@@ -997,7 +1001,9 @@ def test_hip_custom_communicator_refusal(monkeypatch):
 
         # A Lamport grid past the inbox's 1024 rows is refused, not capped; 4
         # blocks cover 128 by HIDDEN, each taking 448 of its 1792 ranges.
-        lamport = AllReduceLamportConfig("one_shot", "exact", 16, 1, 2048)
+        lamport = AllReduceLamportConfig(
+            "one_shot", "exact", 16, 64 * comm.arguments.world, 1, 2048
+        )
         wide = torch.ones(128, HIDDEN, dtype=torch.bfloat16, device=device)
         with pytest.raises(RuntimeError, match="^inbox_too_small:"):
             comm.all_reduce(wide, config=lamport)

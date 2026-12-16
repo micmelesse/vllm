@@ -74,7 +74,7 @@ DINLINE void add_rms_norm(int row0, int row1, const DTYPE* shared_stage,
                           DTYPE* residual_output_ptr,
                           int64_t residual_output_stride_m, float eps) {
   // The block's threads counted flat, row after row of threads: a Simple
-  // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
+  // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   int thread = static_cast<int>(threadIdx.x) +

@@ -475,20 +475,24 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
 
 // LAMPORT, ONE-SHOT, of rows r0 to r1, an exchange (a wave's part) at a time:
 // to every rank, then every rank's copy summed into the stage. Exact or INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, const LamportBuffers& buffers,
     uint32_t& last_step, int r0, int r1) {
   constexpr int kElemsPerExchange =
       primitives::common::lamport_elems_per_exchange(
-          false, WORLD, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
+          false, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+          static_cast<int>(sizeof(DTYPE)));
   for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
     const int count = min(kElemsPerExchange, r1 * n - offset);
-    send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-        offset, count);
-    recv_reduce::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
+    send_all::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                      THREADS_PER_BLOCK>(input_ptr, input_stride_m,
+                                         input_stride_n, m, n, buffers,
+                                         last_step, offset, count);
+    recv_reduce::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                         THREADS_PER_BLOCK>(
         input_ptr, input_stride_m, input_stride_n, shared_stage,
         int64_t{r0} * n, m, n, buffers, last_step, offset, count);
   }
@@ -497,42 +501,46 @@ DINLINE void all_reduce_add_attn_res_rms_norm_lamport_one_shot(
 // LAMPORT, TWO-SHOT, of rows r0 to r1, an exchange (a part a peer) at a time:
 // every rank its part, the parts that came summed and the sum to every rank,
 // the sums into the stage. Exact or INT4.
-template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int WORLD, typename DTYPE>
+template <bool QUANTIZE_INT4, int BYTES_PER_THREAD, int THREADS_PER_BLOCK,
+          int WORLD, typename DTYPE>
 DINLINE void all_reduce_add_attn_res_rms_norm_lamport_two_shot(
     const DTYPE* input_ptr, int64_t input_stride_m, int64_t input_stride_n,
     int m, int n, DTYPE* shared_stage, const LamportBuffers& buffers,
     uint32_t& last_step, int r0, int r1) {
-  constexpr int kElemsPerPart =
-      kWaveSize * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
+  constexpr int kElemsPerPart = THREADS_PER_BLOCK / WORLD * BYTES_PER_THREAD /
+                                static_cast<int>(sizeof(DTYPE));
   constexpr int kElemsPerExchange =
       primitives::common::lamport_elems_per_exchange(
-          true, WORLD, BYTES_PER_THREAD, static_cast<int>(sizeof(DTYPE)));
+          true, WORLD, BYTES_PER_THREAD, THREADS_PER_BLOCK,
+          static_cast<int>(sizeof(DTYPE)));
   for (int offset = r0 * n; offset < r1 * n; offset += kElemsPerExchange) {
     const int count = min(kElemsPerExchange, r1 * n - offset);
     const primitives::common::Part part = primitives::common::part(
         offset, count, kUnitN<DTYPE, QUANTIZE_INT4>, WORLD, kElemsPerPart);
-    send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-        part);
+    send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                  THREADS_PER_BLOCK>(input_ptr, input_stride_m, input_stride_n,
+                                     m, n, buffers, last_step, part);
     primitives::common::LamportUnits<QUANTIZE_INT4, BYTES_PER_THREAD> own;
-    recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
-        input_ptr, input_stride_m, input_stride_n, m, n, buffers, last_step,
-        part, own);
-    recv::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD>(
-        shared_stage, int64_t{r0} * n, buffers, last_step, part, own);
+    recv_reduce_send::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                              THREADS_PER_BLOCK>(input_ptr, input_stride_m,
+                                                 input_stride_n, m, n, buffers,
+                                                 last_step, part, own);
+    recv::lamport<QUANTIZE_INT4, DTYPE, WORLD, BYTES_PER_THREAD,
+                  THREADS_PER_BLOCK>(shared_stage, int64_t{r0} * n, buffers,
+                                     last_step, part, own);
   }
 }
 
-// LAMPORT: exact, 16-byte packs, or INT4, a group a thread; a block a wave a
-// peer (64 by WORLD threads). A part is what a wave moves, 64 threads by
-// bytes_per_thread (16 or 32, an inbox row of 2048 bytes; INT4 64). A step is a
+// LAMPORT: exact, 16-byte packs, or INT4 groups; a block
+// THREADS_PER_BLOCK / WORLD threads a peer, whole waves. A part is what a
+// peer's threads move, by bytes_per_thread, within an inbox row. A step is a
 // part (one-shot) or WORLD parts (two-shot); a range, whole rows (common.cuh).
-// The op's step takes the block's threads flat, a tile of 64 by WORLD threads
-// by bytes_per_thread.
+// The op's step takes the block's threads flat, a tile of
+// THREADS_PER_BLOCK threads by bytes_per_thread.
 template <Algorithm ALGORITHM, bool QUANTIZE_INT4, int BYTES_PER_THREAD,
-          int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU, int BYTES_PER_STEP,
-          int WORLD, typename DTYPE, bool CHUNKED>
-__global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
+          int THREADS_PER_BLOCK, int ATTN_RES_BLOCKS_PER_STEP, int WAVES_PER_EU,
+          int BYTES_PER_STEP, int WORLD, typename DTYPE, bool CHUNKED>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, WAVES_PER_EU)
     all_reduce_add_attn_res_rms_norm_lamport(
         const DTYPE* __restrict__ input_ptr, int64_t input_stride_m,
         int64_t input_stride_n, int input_size_m, int input_size_n,
@@ -556,12 +564,13 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
         float eps, float output_eps) {
   static_assert(primitives::common::lamport_bytes_per_thread_fits(
                     QUANTIZE_INT4, BYTES_PER_THREAD),
-                "a Lamport part is 64 threads of 16 or 32 bytes, INT4 of 64");
+                "a Lamport thread moves whole packs, or whole INT4 groups");
+  static_assert(primitives::common::lamport_threads_per_block_fits(
+                    THREADS_PER_BLOCK, WORLD),
+                "a Lamport block is whole waves a peer");
   // The op's, the block's threads by its own bytes a thread.
   constexpr int kElemsPerBlock =
-      WORLD * kWaveSize *
-      primitives::common::lamport_op_bytes_per_thread(BYTES_PER_THREAD) /
-      static_cast<int>(sizeof(DTYPE));
+      THREADS_PER_BLOCK * BYTES_PER_THREAD / static_cast<int>(sizeof(DTYPE));
   const int m = input_size_m, n = input_size_n;
   // The block takes a band of whole rows, block b the b-th, so a row's
   // residual and norms are its block's.
@@ -597,18 +606,18 @@ __global__ void __launch_bounds__(kWaveSize* WORLD, WAVES_PER_EU)
     const int r1 = min(row1, r0 + rows_per_step);
     if constexpr (ALGORITHM == Algorithm::one_shot)
       all_reduce_add_attn_res_rms_norm_lamport_one_shot<
-          QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
+          QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, last_step, r0, r1);
     else
       all_reduce_add_attn_res_rms_norm_lamport_two_shot<
-          QUANTIZE_INT4, BYTES_PER_THREAD, WORLD>(
+          QUANTIZE_INT4, BYTES_PER_THREAD, THREADS_PER_BLOCK, WORLD>(
           input_ptr, input_stride_m, input_stride_n, m, n, shared_stage,
           buffers, last_step, r0, r1);
     // THE OP, on the step's rows, their sums in the stage.
     add_attn_res_rms_norm<ATTN_RES_BLOCKS_PER_STEP, CHUNKED, DTYPE,
-                          kElemsPerBlock, kWaveSize, WORLD, kWaveSize,
-                          kPackBytes>(
+                          kElemsPerBlock, THREADS_PER_BLOCK / WORLD, WORLD,
+                          kWaveSize, kPackBytes>(
         r0, r1, shared_stage, shared_logits, prefix_ptr, prefix_stride_m,
         blocks_ptr, blocks_stride_m, blocks_stride_r, norm_weight_ptr,
         qk_weight_ptr, output_norm_weight_ptr, prefix_output_ptr,

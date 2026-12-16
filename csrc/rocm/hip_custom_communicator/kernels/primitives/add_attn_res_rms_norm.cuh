@@ -87,7 +87,7 @@ DINLINE void row_in_registers(
     int64_t block_output_stride_m, int input_size_m, int input_size_n,
     int offs_m, int num_blocks, float eps, float output_eps) {
   // The block's threads counted flat, row after row of threads: a Simple
-  // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
+  // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   const int thread =
@@ -557,7 +557,7 @@ DINLINE void row_staged(
     int64_t block_output_stride_m, int input_size_m, int input_size_n,
     int offs_m, int num_blocks, float eps, float output_eps) {
   // The block's threads counted flat, row after row of threads: a Simple
-  // block is one row (BLOCK_Y 1), a Lamport block a wave a peer, an LL block
+  // block is one row (BLOCK_Y 1), a Lamport block waves a peer, an LL block
   // a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   const int thread =
@@ -1243,7 +1243,7 @@ DINLINE void add_attn_res_rms_norm(
     DTYPE* block_output_ptr, int64_t block_output_stride_m, int size_m,
     int size_n, int num_blocks, float eps, float output_eps) {
   // The block's threads: a Simple block is one row (BLOCK_Y 1), a Lamport
-  // block a wave a peer, an LL block a row a group.
+  // block waves a peer, an LL block a row a group.
   constexpr int kThreads = BLOCK_X * BLOCK_Y;
   constexpr int P = traits<DTYPE, PACK_BYTES>::N;
   // The op's span (common.cuh): K packs a thread, the block's threads.
